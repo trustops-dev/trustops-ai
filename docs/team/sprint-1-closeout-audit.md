@@ -19,7 +19,7 @@
 | Do the hand-validated fixtures pass? | **RAG fixture: passes, with notes. Procurement fixtures: do not pass** (5 written rules broken). |
 | Does each of the 8 failure classes have an app, mechanism and owner? | **Yes, all 8.** Three have no approved schedule. |
 | Are the four named decisions closed? | **2 of 4.** Provider and orchestration are chosen. MLflow-vs-fallback and split ratio are open. |
-| Gaps found | **18:** 2 Critical, 7 High, 6 Medium, 3 Low ([section 6](#6-gap-list)). |
+| Gaps found | **17:** 2 Critical, 7 High, 5 Medium, 3 Low ([section 6](#6-gap-list)). |
 
 All six Jira tasks (TAI-7 to TAI-12) show **Done**. The evidence below does not support that for any of them under its own TESTS section.
 
@@ -81,9 +81,11 @@ Schema document issues found while checking:
 
 The document's §7 calls the fixtures "Schema v1 Validated Drafts", and §9 marks the fixture item Completed. Nothing in the repository validates them, so that claim does not hold as written.
 
+**Proposal exit criterion.** Proposal §W, Weeks 1-2, requires that "one manual procurement trace and one RAG trace validate against schema". Result: **met for RAG, not met for procurement.** The same row also lists taxonomy v1, schema v1, policies and API contracts as frozen items (G-01, G-06, G-07, G-12).
+
 ## 4. Eight failure classes
 
-Source: [failure-planning-matrix.md](../architecture/reference-applications/failure-planning-matrix.md). All eight rows name an application, an injection mechanism, expected evidence and a scenario owner (Nour). Ahmed owns label adjudication and Alaa owns dataset admission.
+Source: [failure-planning-matrix.md](../architecture/reference-applications/failure-planning-matrix.md), checked against the class table in proposal §K (same eight classes and applications). All eight rows name an application, an injection mechanism, expected evidence and a scenario owner (Nour). Ahmed owns label adjudication and Alaa owns dataset admission.
 
 | Class | App | Injection mechanism | Scenario owner | Approved schedule |
 |---|---|---|---|---|
@@ -104,8 +106,8 @@ Source: [failure-planning-matrix.md](../architecture/reference-applications/fail
 |---|---|---|
 | LLM provider | **Chosen.** Gemini API, `gemini-3.8-flash`, selected 2026-10-07 | Follow-ups still open: effective configuration (OD-LLM-01, partial), quota and billing (OD-LLM-02, open), embedding model (OD-RAG-01, open). The live Gemini compatibility check is due at the start of Sprint 2 and has not run. |
 | Orchestration | **Chosen.** Explicit Python state machine ([ADR](../adr/reference-application-orchestration-and-llm.md)) | Reviewer acknowledgement pending. |
-| MLflow vs. PostgreSQL/JSON fallback | **Open.** Team decision, due Week 2 | [S1-05 §7](../requirements/S1-05-dataset-experiment-requirements.md) |
-| Split ratio | **Open.** Working assumption 70/15/15, Alaa and Ahmed, due before Week 7 | [S1-05 §7](../requirements/S1-05-dataset-experiment-requirements.md) |
+| MLflow vs. PostgreSQL/JSON fallback | **Open.** Team decision, due Week 2. The proposal prefers MLflow and names the fallback (§U, Open Decisions) | [S1-05 §7](../requirements/S1-05-dataset-experiment-requirements.md) |
+| Split ratio | **Not confirmed.** Proposal §L.3 gives a default of about 70/15/15. Alaa and Ahmed confirm before Week 7 | [S1-05 §7](../requirements/S1-05-dataset-experiment-requirements.md) |
 
 Other registers are still open: 14 of 16 items in [open-decisions.md](../architecture/reference-applications/open-decisions.md) (OD-01 is closed, OD-07 is selected but not validated), 17 governance decisions (GD-01 to GD-17, all proposed), and 15 dashboard questions (Q-01 to Q-15, with defaults in [open-decisions-both-options.md](../architecture/dashboard/open-decisions-both-options.md)).
 
@@ -115,24 +117,23 @@ Severity: **Critical** blocks Sprint 2 production work. **High** blocks a specif
 
 | ID | Sev | Gap | Owner | Evidence |
 |---|---|---|---|---|
-| G-01 | Critical | **S1-03 is not on `dev`.** The taxonomy exists only on PR #15, which targeted `main`, was never reviewed and was closed. It has nine class definitions but no worked examples, no expected evaluator signals, no six evaluator-family output contracts, no RCA cause set and no RQ metric plan, all of which TAI-9 requires. It says "approved" with no approval. It has no primary-label precedence rule (OD-09). The PR also carries stale copies of governance and acceptance files that would overwrite newer content if merged. The ticket says this blocks S2-03 and S3-02. | Ahmed | PR #15; TAI-9 |
+| G-01 | Critical | **S1-03 is not on `dev`.** The taxonomy exists only on PR #15, which targeted `main`, was never reviewed and was closed. It has nine class definitions but no worked examples, no expected evaluator signals, no six evaluator-family output contracts, no RCA cause set and no RQ metric plan, all of which TAI-9 requires. Its annotation guide has no worked examples, although proposal §O.3 requires examples for all eight classes. It says "approved" with no approval. It has no primary-label precedence rule (OD-09). The PR also carries stale copies of governance and acceptance files that would overwrite newer content if merged. The ticket says this blocks S2-03 and S3-02. | Ahmed | PR #15; TAI-9 |
 | G-02 | Critical | **S1-01 has 0 of 4 required written sign-offs** (Ahmed, Mohab, Mohamed, Alaa). | Ahmed, Mohab, Mohamed, Alaa; Nour coordinates | [handoffs.md](../architecture/reference-applications/handoffs.md#sign-off-record-template) |
 | G-03 | High | **S1-04 has 0 of 5 acknowledgements.** The contract is unreviewed by its own header. | Mohamed to circulate; Nour, Mohab, Ahmed, Alaa, Malak to reply | [governance-contract.md](../architecture/governance/governance-contract.md) |
 | G-04 | High | **S1-06 has 0 of 5 owner acknowledgements.** The review packet is ready and not sent. | Malak (send); Nour, Ahmed, Mohab, Mohamed, Alaa (reply) | [owner-review-packet.md](../architecture/dashboard/owner-review-packet.md) |
 | G-05 | High | **Procurement fixtures do not pass** the schema's own rules (F-1 to F-6). | Mohab, with Nour for app behavior | [section 3](#3-trace-fixture-validation) |
 | G-06 | High | **Enumerations conflict across the three contracts** and the Week 2 Pydantic models cannot be written until one set is chosen: workflow stages (S1-01 `APPROVAL_PENDING`, `PO_CREATION`; governance `PRE_APPROVAL`, `APPROVED`, `PO_CREATION`, `COMPLETED`; schema `PO_CREATED`, `HALTED_POLICY_BLOCK`), run and tool status, approval status, abstention reasons, per-policy result (boolean vs PASS/FAIL/NOT_APPLICABLE/ERROR), pre-tool verdict, blocked-result event (Q-15, OD-05). **Not yet listed in Q-15:** supplier status (schema `UNAPPROVED`/`SUSPENDED` vs S1-01 `NOT_APPROVED` plus `FOUND`/`NOT_FOUND`/`ERROR`). | Mohab, Mohamed, Nour | [owner packet Q-15](../architecture/dashboard/owner-review-packet.md) |
-| G-07 | High | **Schema v1 cannot yet express what S1-01 requires:** the E01 to E27 mapping table that the S1-01 handoff asks Mohab for is absent; no field for execution mode (live, replay, boundary fixture) that SC-01 to SC-03 depend on; no events for evidence selection or claim-to-citation binding (E07, E23); no state for waiting approval, recovery pending or unknown outcome; no clear way to record an invalid-argument rejection before dispatch (F-12); the no-approval-required branch cannot be shown with a pass boolean. | Mohab | [trace-evidence-contract.md](../architecture/reference-applications/trace-evidence-contract.md); schema §4 |
+| G-07 | High | **Schema v1 cannot yet express what S1-01 requires:** the E01 to E27 mapping table that the S1-01 handoff asks Mohab for is absent; no field for execution mode (live, replay, boundary fixture) that SC-01 to SC-03 depend on; no events for evidence selection or claim-to-citation binding (E07, E23); no state for waiting approval, recovery pending or unknown outcome; no clear way to record an invalid-argument rejection before dispatch (F-12); the no-approval-required branch cannot be shown with a pass boolean; and no API contract draft exists (`docs/api/` is empty), although proposal §W lists API contracts among the Weeks 1-2 freeze items (schema §9.2 plans it for Week 2). | Mohab | [trace-evidence-contract.md](../architecture/reference-applications/trace-evidence-contract.md); schema §4 |
 | G-08 | High | **Gemini runtime gate has not run.** Live compatibility with all five tool mappings and structured RAG output must pass at the start of Sprint 2, before production application code. OD-LLM-01 configuration and OD-LLM-02 quota and billing are open. | Nour, Alaa | [acceptance.md](../architecture/reference-applications/acceptance.md#separate-acceptance-milestones) |
 | G-09 | High | **Three of the eight classes have no approved schedule** (HALLUCINATION, TOOL_SELECTION_ERROR, reusable POLICY_VIOLATION). The S4-06 amendment is not approved, so classifier training would lack examples for them. | Nour, Ahmed, plan owner | OD-08, [failure matrix](../architecture/reference-applications/failure-planning-matrix.md#proposed-implementation-schedule--od-08) |
 | G-10 | Medium | **MLflow vs. fallback is undecided** (due Week 2). | Alaa and team | S1-05 §7 |
-| G-11 | Medium | **Split ratio is undecided** (due before Week 7). The fixtures' `split_group_key` values would also break pair grouping (F-9). | Alaa, Ahmed | S1-05 §7 |
+| G-11 | Medium | **Split ratio is not confirmed** (due before Week 7). Proposal §L.3 already sets a default of about 70/15/15, so this needs a one-line confirmation from Alaa and Ahmed. The fixtures' `split_group_key` values would also break pair grouping (F-9). | Alaa, Ahmed | S1-05 §7; proposal §L.3 |
 | G-12 | Medium | **Policy decisions blocking executable procurement:** calculation tool permission in PRE_APPROVAL (OD-02, GD-01), stub vs real policy timing (OD-06, GD-06), approval rule values and validity (OD-03, OD-04). Truth tables are not written. | Mohamed, Nour | [governance-contract.md §8-§10](../architecture/governance/governance-contract.md) |
 | G-13 | Medium | **Fixture hygiene:** results embedded in raw traces, `expected_relevant_doc_ids` undefined, label-bearing IDs, undefined timestamp meaning (F-7 to F-10). | Mohab; Alaa for F-9 | [section 3](#3-trace-fixture-validation) |
-| G-14 | Medium | **S1-05 is incomplete in places:** official wording of RQ1 to RQ4 is PENDING; final feature schema, evaluator output contracts, human-review label field and decision thresholds are PENDING. The group ranges sum to 1,400 to 1,700, while the stated total is 1,500 to 1,800, and the security subset is described as overlapping. Check against proposal §O.1. | Alaa, Ahmed | S1-05 §1, §4 |
-| G-15 | Medium | **Jira status does not match the evidence.** All six tasks are Done. TAI-9 is Done with its only PR closed and unmerged. PRs #14, #16, #17, #18 were each merged by the same person within about two minutes of their single approval. | Nour (plan owner) | Jira TAI-7 to TAI-12; PR history |
-| G-16 | Low | **Release verdict producer (Q-10) and incomplete-evaluation handling (GD-13)** are tracked with both options kept. No screen changes either way. | Mohamed, Alaa | [open-decisions-both-options.md](../architecture/dashboard/open-decisions-both-options.md) |
-| G-17 | Low | **Schema document cleanup:** field-name typo (F-11), outdated model examples (F-13), and a file name with spaces and `&` in `docs/architecture/schemas/`. | Mohab | [section 3](#3-trace-fixture-validation) |
-| G-18 | Low | **Taxonomy script prints on import** (`taxonomy.py` ends with two `print` calls) and sits under `docs/` rather than the package path named in TAI-9. | Ahmed | PR #15 |
+| G-14 | Medium | **S1-05 is incomplete in places:** official wording of RQ1 to RQ4 is marked PENDING, although it is written in proposal §P and can be copied in; the final feature schema, evaluator output contracts, human-review label field and decision thresholds are also PENDING and depend on Ahmed (G-01). Separately, the four group ranges sum to 1,400 to 1,700 while the stated total is 1,500 to 1,800. This comes from proposal §O.1 itself, which S1-05 copies, so the plan owner should clarify it there. | Alaa, Ahmed | S1-05 §1, §4; proposal §O.1, §P |
+| G-15 | Low | **Release verdict producer (Q-10) and incomplete-evaluation handling (GD-13)** are tracked with both options kept. No screen changes either way. | Mohamed, Alaa | [open-decisions-both-options.md](../architecture/dashboard/open-decisions-both-options.md) |
+| G-16 | Low | **Schema document cleanup:** field-name typo (F-11), outdated model examples (F-13), and a file name with spaces and `&` in `docs/architecture/schemas/`. | Mohab | [section 3](#3-trace-fixture-validation) |
+| G-17 | Low | **Taxonomy script prints on import** (`taxonomy.py` ends with two `print` calls) and sits under `docs/` rather than the package path named in TAI-9. | Ahmed | PR #15 |
 
 ## 7. Go / no-go recommendation
 
@@ -158,7 +159,7 @@ Severity: **Critical** blocks Sprint 2 production work. **High** blocks a specif
 
 ## 8. Limits of this audit
 
-- The proposal, user stories and the owners' roadmaps are not in the repository, so their text could not be checked. The sprint plan's own Definition-of-Done paragraph is not in the repository or Jira either. The checklist uses the TESTS and "Report back" lines of TAI-7 to TAI-13 instead.
+- Proposal v1.1 was used for context (§K, §L.3, §O, §P, §U, §W). The user stories and the owners' roadmaps are not in the repository, so their text could not be checked. The sprint plan's own Definition-of-Done paragraph is not in the repository or Jira either. The checklist uses the TESTS and "Report back" lines of TAI-7 to TAI-13, plus the proposal's Weeks 1-2 acceptance criterion.
 - Confluence returned "Site temporarily unavailable". Jira tasks TAI-7 to TAI-13 had no comments or attachments.
 - Sign-offs given in chat or email cannot be seen. If any exist, link them here and the matching gap closes.
 - The fixture check covers what the schema document writes down. It cannot tell whether the document's rules are the right ones.
