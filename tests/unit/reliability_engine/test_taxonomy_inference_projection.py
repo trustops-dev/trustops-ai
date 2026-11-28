@@ -45,7 +45,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from trustops_sdk import schema_validator
 
@@ -178,6 +178,18 @@ def _find_event(wt: dict[str, Any], event_id: str) -> dict[str, Any]:
 
 class TestTaxonomyInferenceProjection(unittest.TestCase):
     """Test inference projection isolation and Ground-Truth leakage controls."""
+
+    stage: ClassVar[str]
+    schema_path: ClassVar[Path]
+    runner_path: ClassVar[Path]
+    schema_text: ClassVar[str]
+    schema_sha256: ClassVar[str]
+    runner_sha256: ClassVar[str]
+    wt1: ClassVar[dict[str, Any]]
+    wt2: ClassVar[dict[str, Any]]
+    wt3: ClassVar[dict[str, Any]]
+    wt4: ClassVar[dict[str, Any]]
+    wts: ClassVar[list[dict[str, Any]]]
 
     @classmethod
     def setUpClass(cls) -> None:

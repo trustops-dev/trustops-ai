@@ -22,7 +22,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, ClassVar
 
 import yaml
 
@@ -52,6 +52,8 @@ EXPECTED_TAXONOMY_HASH: str = "e9073a20f640b6605c73a7ea56941e0dfc8aaf0ae86198e4c
 
 class TestTaxonomyLoader(unittest.TestCase):
     """Test suite validating the Failure Taxonomy Loader, Cache, and Type Integrity."""
+
+    _canonical_raw: ClassVar[dict[str, Any]]
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -608,13 +610,13 @@ rca_candidates: []
 
         # 3. Nested mapping mutation raises TypeError
         with self.assertRaises(TypeError):
-            taxonomy.governance_rules["dataset_v1_scope"]["description"] = "mutated"  # type: ignore[index]
+            taxonomy.governance_rules["dataset_v1_scope"]["description"] = "mutated"
 
         # 4. Nested tuple mutation raises AttributeError
         frozen_classes = taxonomy.governance_rules["dataset_v1_scope"]["frozen_classes"]
         self.assertIsInstance(frozen_classes, tuple)
         with self.assertRaises(AttributeError):
-            frozen_classes.append("MUTATED_CLASS")  # type: ignore[attr-defined]
+            frozen_classes.append("MUTATED_CLASS")
 
         # 5. Class spec nested mapping mutation raises TypeError
         norm_spec = get_class_spec(FailureClass.NORMAL, taxonomy)

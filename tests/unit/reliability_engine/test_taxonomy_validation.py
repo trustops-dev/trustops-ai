@@ -124,7 +124,7 @@ class TestPrimaryAndSecondaryLabelValidation(unittest.TestCase):
     def test_bare_string_is_rejected_as_secondary_sequence(self) -> None:
         result = validate_primary_and_secondary_labels(
             FailureClass.RETRIEVAL_FAILURE,
-            "HALLUCINATION",  # type: ignore[arg-type]
+            "HALLUCINATION",
         )
         self.assertFalse(result.is_valid)
         self.assertTrue(any("not a string or bytes" in error for error in result.errors))
