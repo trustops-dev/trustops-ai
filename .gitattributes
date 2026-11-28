@@ -6,3 +6,5 @@
 # Preserve exact sanitized provider result bytes used by the review manifest.
 docs/architecture/reference-applications/workload-review/od-llm02-v0.2/evidence/session-01-results.json -text whitespace=cr-at-eol
 docs/architecture/reference-applications/workload-review/od-llm02-v0.2/evidence/session-02-results.json -text whitespace=cr-at-eol
+
+packages/reliability-engine/src/trustops_reliability/taxonomy/failure_taxonomy.yaml text eol=lf
