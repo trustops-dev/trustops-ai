@@ -104,6 +104,36 @@ class TestPrimaryAndSecondaryLabelValidation(unittest.TestCase):
         self.assertTrue(first_order.is_valid)
         self.assertTrue(reverse_order.is_valid)
 
+    def test_workflow_and_policy_violation_precedence_and_same_tier_neutrality(self) -> None:
+        """Verify documented precedence: WORKFLOW_VIOLATION (tier 3) outranks POLICY_VIOLATION (tier 4),
+        and same-tier neutrality is preserved."""
+        # 1. WORKFLOW_VIOLATION (tier 3) can be primary over POLICY_VIOLATION (tier 4)
+        valid_res = validate_primary_and_secondary_labels(
+            FailureClass.WORKFLOW_VIOLATION,
+            [FailureClass.POLICY_VIOLATION],
+        )
+        self.assertTrue(valid_res.is_valid)
+
+        # 2. POLICY_VIOLATION (tier 4) cannot be primary over WORKFLOW_VIOLATION (tier 3)
+        invalid_res = validate_primary_and_secondary_labels(
+            FailureClass.POLICY_VIOLATION,
+            [FailureClass.WORKFLOW_VIOLATION],
+        )
+        self.assertFalse(invalid_res.is_valid)
+        self.assertTrue(any("tier" in err for err in invalid_res.errors))
+
+        # 3. Same-tier neutrality remains preserved (e.g. WORKFLOW_VIOLATION and TOOL_SELECTION_ERROR, both tier 3)
+        st1 = validate_primary_and_secondary_labels(
+            FailureClass.WORKFLOW_VIOLATION,
+            [FailureClass.TOOL_SELECTION_ERROR],
+        )
+        st2 = validate_primary_and_secondary_labels(
+            FailureClass.TOOL_SELECTION_ERROR,
+            [FailureClass.WORKFLOW_VIOLATION],
+        )
+        self.assertTrue(st1.is_valid)
+        self.assertTrue(st2.is_valid)
+
     def test_invalid_primary_label_is_rejected(self) -> None:
         result = validate_primary_and_secondary_labels("NOT_A_FAILURE_CLASS", [])
         self.assertFalse(result.is_valid)

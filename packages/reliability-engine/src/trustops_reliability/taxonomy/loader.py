@@ -158,6 +158,7 @@ def _validate_precedence_hierarchy(hierarchy_raw: Any) -> None:
         raise TypeError(
             f"Field 'governance_rules.precedence_hierarchy' must be a sequence of mappings, got {type(hierarchy_raw).__name__}."
         )
+    seen_tiers: set[int] = set()
     for idx, tier_elem in enumerate(hierarchy_raw):
         if not isinstance(tier_elem, (dict, Mapping)):
             raise TypeError(
@@ -167,7 +168,12 @@ def _validate_precedence_hierarchy(hierarchy_raw: Any) -> None:
             raise ValueError(
                 f"Missing required field 'tier' in precedence_hierarchy tier at index {idx}."
             )
-        _validate_int(tier_elem["tier"], f"precedence_hierarchy[{idx}].tier")
+        tier_num = _validate_int(tier_elem["tier"], f"precedence_hierarchy[{idx}].tier")
+        if tier_num in seen_tiers:
+            raise ValueError(
+                f"Duplicate tier identifier '{tier_num}' found in precedence_hierarchy at index {idx}."
+            )
+        seen_tiers.add(tier_num)
         if "description" not in tier_elem:
             raise ValueError(
                 f"Missing required field 'description' in precedence_hierarchy tier at index {idx}."
@@ -186,6 +192,54 @@ def _validate_precedence_hierarchy(hierarchy_raw: Any) -> None:
                     f"Unknown failure class identifier '{fc}' in precedence_hierarchy[{idx}].classes. "
                     f"Expected one of: {sorted(_VALID_FAILURE_CLASS_VALUES)}"
                 )
+
+
+def _cross_validate_precedence_hierarchy(
+    hierarchy_raw: Any,
+    classes_by_id: Mapping[str, FailureClassSpec],
+) -> None:
+    """Cross-validate precedence_hierarchy against primary FailureClassSpec definitions."""
+    seen_classes: dict[str, int] = {}
+
+    for tier_elem in hierarchy_raw:
+        tier_num = tier_elem["tier"]
+        tier_classes = tier_elem["classes"]
+        classes_in_tier: set[str] = set()
+
+        for fc in tier_classes:
+            if fc == FailureClass.NORMAL:
+                raise ValueError(
+                    f"Failure precedence hierarchy must not contain '{FailureClass.NORMAL}'."
+                )
+
+            if fc in classes_in_tier:
+                raise ValueError(
+                    f"Duplicate class '{fc}' found within tier {tier_num} of precedence_hierarchy."
+                )
+            classes_in_tier.add(fc)
+
+            if fc in seen_classes:
+                prev_tier = seen_classes[fc]
+                raise ValueError(
+                    f"Class '{fc}' assigned to multiple tiers in precedence_hierarchy: "
+                    f"tier {prev_tier} and tier {tier_num}."
+                )
+            seen_classes[fc] = tier_num
+
+            spec = classes_by_id.get(fc)
+            if spec is not None and spec.precedence_tier != tier_num:
+                raise ValueError(
+                    f"Contradictory precedence tier for class '{fc}': declared as tier "
+                    f"{spec.precedence_tier} in primary_classes, but assigned to tier {tier_num} "
+                    f"in precedence_hierarchy."
+                )
+
+    failure_classes_expected = {cid for cid, spec in classes_by_id.items() if spec.is_failure}
+    missing_classes = failure_classes_expected - set(seen_classes.keys())
+    if missing_classes:
+        raise ValueError(
+            f"Missing failure classes in precedence_hierarchy: {sorted(missing_classes)}"
+        )
 
 
 def compute_taxonomy_hash(content: bytes | str) -> str:
@@ -383,6 +437,11 @@ def load_failure_taxonomy(path: Path | str | None = None) -> FailureTaxonomySpec
     missing_classes = _VALID_FAILURE_CLASS_VALUES - set(classes_by_id.keys())
     if missing_classes:
         raise ValueError(f"Missing required FailureClass: {sorted(missing_classes)}")
+
+    # Cross-validate precedence hierarchy against primary class specifications
+    _cross_validate_precedence_hierarchy(
+        governance_rules_raw["precedence_hierarchy"], classes_by_id
+    )
 
     # Validate RCA candidates sequence
     rca_raw = raw_dict["rca_candidates"]

@@ -721,6 +721,115 @@ rca_candidates: []
             get_precedence_hierarchy(MockMalformedTaxonomy())  # type: ignore[arg-type]
         self.assertIn("must be a mapping", str(ctx.exception))
 
+    # --------------------------------------------------------------------------
+    # 9. Precedence Hierarchy Cross-Validation & Consistency
+    # --------------------------------------------------------------------------
+
+    def test_precedence_hierarchy_contradictory_tier_raises_value_error(self) -> None:
+        """Contradictory precedence_tier in primary_classes vs hierarchy raises ValueError."""
+        valid_dict = self._get_canonical_dict()
+        for c in valid_dict["primary_classes"]:
+            if c["class_id"] == "POLICY_VIOLATION":
+                c["precedence_tier"] = 1
+                break
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir) / "contradictory_tier.yaml"
+            tmp_path.write_text(yaml.dump(valid_dict), encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                load_failure_taxonomy(tmp_path)
+            self.assertIn(
+                "Contradictory precedence tier for class 'POLICY_VIOLATION'", str(ctx.exception)
+            )
+
+    def test_precedence_hierarchy_incomplete_missing_failure_class_raises_value_error(self) -> None:
+        """Failure class missing from precedence_hierarchy raises ValueError."""
+        valid_dict = self._get_canonical_dict()
+        for h in valid_dict["governance_rules"]["precedence_hierarchy"]:
+            if "POLICY_VIOLATION" in h.get("classes", []):
+                h["classes"].remove("POLICY_VIOLATION")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir) / "incomplete_hierarchy.yaml"
+            tmp_path.write_text(yaml.dump(valid_dict), encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                load_failure_taxonomy(tmp_path)
+            self.assertIn("Missing failure classes in precedence_hierarchy", str(ctx.exception))
+
+    def test_precedence_hierarchy_duplicate_class_within_tier_raises_value_error(self) -> None:
+        """Class appearing twice within the same tier raises ValueError."""
+        valid_dict = self._get_canonical_dict()
+        for h in valid_dict["governance_rules"]["precedence_hierarchy"]:
+            if "POLICY_VIOLATION" in h.get("classes", []):
+                h["classes"].append("POLICY_VIOLATION")
+                break
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir) / "duplicate_within_tier.yaml"
+            tmp_path.write_text(yaml.dump(valid_dict), encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                load_failure_taxonomy(tmp_path)
+            self.assertIn(
+                "Duplicate class 'POLICY_VIOLATION' found within tier", str(ctx.exception)
+            )
+
+    def test_precedence_hierarchy_duplicate_class_across_tiers_raises_value_error(self) -> None:
+        """Class assigned to multiple tiers raises ValueError."""
+        valid_dict = self._get_canonical_dict()
+        # PROMPT_INJECTION is canonically in tier 1. Add it to tier 2 as well.
+        valid_dict["governance_rules"]["precedence_hierarchy"][1]["classes"].append(
+            "PROMPT_INJECTION"
+        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir) / "duplicate_across_tiers.yaml"
+            tmp_path.write_text(yaml.dump(valid_dict), encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                load_failure_taxonomy(tmp_path)
+            self.assertIn("assigned to multiple tiers in precedence_hierarchy", str(ctx.exception))
+
+    def test_precedence_hierarchy_duplicate_tier_identifier_raises_value_error(self) -> None:
+        """Duplicate tier identifier in precedence_hierarchy raises ValueError."""
+        valid_dict = self._get_canonical_dict()
+        duplicate_tier = copy.deepcopy(valid_dict["governance_rules"]["precedence_hierarchy"][3])
+        valid_dict["governance_rules"]["precedence_hierarchy"].append(duplicate_tier)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir) / "duplicate_tier_id.yaml"
+            tmp_path.write_text(yaml.dump(valid_dict), encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                load_failure_taxonomy(tmp_path)
+            self.assertIn("Duplicate tier identifier", str(ctx.exception))
+
+    def test_precedence_hierarchy_normal_included_raises_value_error(self) -> None:
+        """NORMAL included in precedence_hierarchy raises ValueError."""
+        valid_dict = self._get_canonical_dict()
+        valid_dict["governance_rules"]["precedence_hierarchy"][0]["classes"].append("NORMAL")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir) / "normal_in_hierarchy.yaml"
+            tmp_path.write_text(yaml.dump(valid_dict), encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                load_failure_taxonomy(tmp_path)
+            self.assertIn(
+                "Failure precedence hierarchy must not contain 'NORMAL'", str(ctx.exception)
+            )
+
+    def test_precedence_hierarchy_canonical_all_failure_classes_consistent(self) -> None:
+        """Canonical taxonomy precedence hierarchy is 100% consistent with FailureClassSpec tiers."""
+        taxonomy = load_failure_taxonomy()
+        hierarchy_tiers: dict[str, int] = {}
+        for h in taxonomy.governance_rules["precedence_hierarchy"]:
+            tier_num = h["tier"]
+            for fc in h["classes"]:
+                hierarchy_tiers[fc] = tier_num
+
+        for fc_enum in FailureClass:
+            spec = get_class_spec(fc_enum, taxonomy)
+            if spec.is_failure:
+                self.assertIn(spec.class_id, hierarchy_tiers)
+                self.assertEqual(
+                    spec.precedence_tier,
+                    hierarchy_tiers[spec.class_id],
+                    f"Tier mismatch for {spec.class_id}: spec={spec.precedence_tier}, hierarchy={hierarchy_tiers[spec.class_id]}",
+                )
+            else:
+                self.assertNotIn(spec.class_id, hierarchy_tiers)
+
 
 if __name__ == "__main__":
     unittest.main()

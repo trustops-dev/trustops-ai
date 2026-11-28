@@ -282,6 +282,13 @@ class TestTaxonomyInferenceProjection(unittest.TestCase):
 
     def test_canonical_schema_document_hash_and_trace_ids(self) -> None:
         """Verify the canonical schema specification document hash and trace identities."""
+        schema_bytes = self.schema_path.read_bytes()
+        self.assertNotIn(
+            b"\r\n",
+            schema_bytes,
+            f"Canonical schema document contains CRLF line endings at {self.schema_path}. "
+            "Ensure .gitattributes pins docs/architecture/schemas/updated_schemas_v18.md text eol=lf.",
+        )
         self.assertEqual(
             self.schema_sha256,
             EXPECTED_SCHEMA_SHA256,
