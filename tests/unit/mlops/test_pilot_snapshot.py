@@ -41,7 +41,7 @@ from trustops_mlops.datasets.provenance import (  # noqa: E402
     build_provenance_report,
     check_provenance,
 )
-from trustops_mlops.datasets.query_client import FixtureQueryClient  # noqa: E402
+from trustops_mlops.datasets.query_client import FixtureQueryClient, TraceQueryClient  # noqa: E402
 from trustops_mlops.datasets.registry import (  # noqa: E402
     SnapshotAlreadyRegisteredError,
     SnapshotRegistry,
@@ -181,7 +181,7 @@ def test_empty_trace_evidence_is_rejected() -> None:
 
 
 def test_manifest_rejects_empty_trace_evidence() -> None:
-    class EmptyQueryClient:
+    class EmptyQueryClient(TraceQueryClient):
         def list_accepted_traces(
             self,
             application_type: str | None = None,
