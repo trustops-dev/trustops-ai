@@ -1,12 +1,12 @@
 {
-  "packet_id": "nour-owner-review-2026-11-18-mohamed-pr29-followup",
+  "packet_id": "nour-week2-closeout-routing-refresh-2026-11-29",
   "status": "REVIEW_CANDIDATE_NOT_FROZEN",
-  "date": "2026-11-18",
-  "repository_base": "72e7975384d5e8b32d1e0e68ff4742cce96fa336",
-  "branch": "docs/nour-week1-review-014",
-  "remote_verification": "VERIFIED_2026-11-18_MAIN_3ef7da1f190cd5a22efdcd6798af59199924bac3_DEV_72e7975384d5e8b32d1e0e68ff4742cce96fa336_PR27_bd97e1843b4d223dc112bfd8e004f5fca0a06ad6_PR28_07fd922dea088375b590226db7c0d859bd055708_PR29_9735513060b3caf7ec35fb210d0489d7153895bf",
-  "commit_push_pr": "PUBLISHED_DRAFT_PR_27_TARGET_DEV; MOHAMED_RESPONSE_PUSH_VERIFIED_2a26d8bb7f3acbbe0cb13dac791c42169d1e1e9c; PR29_CORRECTIONS_PUSH_VERIFIED_163b32f813efb4e1e616f3bcfede9f73dcf6c7ad; HOSTED_CHECKS_REPORTED_SEPARATELY; NOT_MERGED; FULL_ACCEPTANCE_PENDING",
-  "approval_status": "MOHAB_V113_AMEND_OFFLINE_DRAFT; G01_HOLD; MOHAMED_S1_01_GIVEN_SCOPED_CONDITIONAL; FULL_CROSS_TEAM_RUNTIME_ACCEPTANCE_PENDING; SIX_NOUR_PLAN_DECISIONS_PENDING",
+  "date": "2026-11-29",
+  "repository_base": "1ed5c6c3750b427bf43ddaecf6cc5d52456068f9",
+  "branch": "codex/week2-closeout-routing-refresh",
+  "remote_verification": "VERIFIED_2026-11-29_MAIN_3ef7da1f190cd5a22efdcd6798af59199924bac3_DEV_1ed5c6c3750b427bf43ddaecf6cc5d52456068f9_PR27_MERGED_PR29_MERGED_UI_PR1_e91cc317a76c97e7637c4530a85fe3f703cc73e4",
+  "commit_push_pr": "ORIGINAL_PR27_AND_PR29_MERGED_INTO_DEV; DOCUMENTATION_REFRESH_PUBLISHED_PR_44_TARGET_DEV; CURRENT_PR_NOT_MERGED; SIX_FINAL_PLAN_DECISIONS_PENDING",
+  "approval_status": "WEEK2_OFFLINE_APPLICATIONS_COMPLETE; SIX_FINAL_PLAN_DECISIONS_PENDING_IN_REGISTER; FULL_CROSS_TEAM_RUNTIME_ACCEPTANCE_PENDING",
   "hash_convention": "SHA-256 of exact file bytes; paths relative to repository root. Not a proposal for cross-language JSON runtime canonicalization.",
   "excluded_self_and_generated_report": [
     "docs/architecture/reference-applications/week1-review-manifest.json",
@@ -365,8 +365,8 @@
     },
     {
       "path": "docs/architecture/reference-applications/plan-approval-routing.md",
-      "sha256": "02612371bbd12d38a29ee3d227c4c8e28372c2b0765f7cf052a04902504a4f25",
-      "size_bytes": 12046
+      "sha256": "e84148ae93bdb4b2a1aeb2f8edf321d7bd1a615548c85334c7e0e2d84d62194e",
+      "size_bytes": 15575
     },
     {
       "path": "docs/architecture/reference-applications/policy-candidate/od03-v0.1/README.md",
@@ -1295,8 +1295,8 @@
     },
     {
       "path": "docs/architecture/reference-applications/week2-application-closeout.md",
-      "sha256": "1b1c573660dc063e3e29503749912932311f167bbd0e485e157911a0634d9d99",
-      "size_bytes": 6447,
+      "sha256": "25384bad6f9fd51ebfdff7d8f82467c3b0b3b5defddab02d9ac794cc2808032d",
+      "size_bytes": 7813,
       "document_revision": "Week 2 offline closeout at 61560bd with hosted follow-up at decf7cb"
     },
     {
@@ -2347,5 +2347,48 @@
     "hosted_followup_commit": "decf7cb012ceb988c051f656cbd8849af6dde58c",
     "hosted_checks_passed": 7,
     "proof_trace_check_url": "https://github.com/trustops-dev/trustops-ai/actions/runs/44533258923/job/135591881923"
+  },
+  "historical_top_level_before_20261129": {
+    "packet_id": "nour-owner-review-2026-11-18-mohamed-pr29-followup",
+    "date": "2026-11-18",
+    "repository_base": "72e7975384d5e8b32d1e0e68ff4742cce96fa336",
+    "branch": "docs/nour-week1-review-014",
+    "remote_verification": "VERIFIED_2026-11-18_MAIN_3ef7da1f190cd5a22efdcd6798af59199924bac3_DEV_72e7975384d5e8b32d1e0e68ff4742cce96fa336_PR27_bd97e1843b4d223dc112bfd8e004f5fca0a06ad6_PR28_07fd922dea088375b590226db7c0d859bd055708_PR29_9735513060b3caf7ec35fb210d0489d7153895bf",
+    "commit_push_pr": "PUBLISHED_DRAFT_PR_27_TARGET_DEV; MOHAMED_RESPONSE_PUSH_VERIFIED_2a26d8bb7f3acbbe0cb13dac791c42169d1e1e9c; PR29_CORRECTIONS_PUSH_VERIFIED_163b32f813efb4e1e616f3bcfede9f73dcf6c7ad; HOSTED_CHECKS_REPORTED_SEPARATELY; NOT_MERGED; FULL_ACCEPTANCE_PENDING",
+    "approval_status": "MOHAB_V113_AMEND_OFFLINE_DRAFT; G01_HOLD; MOHAMED_S1_01_GIVEN_SCOPED_CONDITIONAL; FULL_CROSS_TEAM_RUNTIME_ACCEPTANCE_PENDING; SIX_NOUR_PLAN_DECISIONS_PENDING"
+  },
+  "week2_publication_refresh_20261129": {
+    "reviewed_dev": "1ed5c6c3750b427bf43ddaecf6cc5d52456068f9",
+    "owner_packet": {
+      "pr": 27,
+      "head": "0e0e276fcd556c26f28b1494c4f25ace3abe8099",
+      "merge_commit": "129588a0c3140284199446a72ac542e8bf03e203",
+      "checks_passed": 6
+    },
+    "applications": {
+      "pr": 29,
+      "head": "c92823cb3ceb6f41c6e2d1d6b0a79cc763ee18b9",
+      "merge_commit": "1ac3da85336b1a48bc1ac6e642bd8792f22e22ac",
+      "checks_passed": 7
+    },
+    "ui": {
+      "repository": "malaksayed22/UI_trial1",
+      "pr": 1,
+      "head": "e91cc317a76c97e7637c4530a85fe3f703cc73e4",
+      "workflow_run": 46249986617,
+      "workflow_conclusion": "success",
+      "test_count_reported": 254,
+      "test_files_reported": 9
+    },
+    "new_plan_dispositions": [],
+    "scope": "Documentation publication/status refresh; historical fixture and local validation results retain their original revisions",
+    "documentation_refresh": {
+      "branch": "codex/week2-closeout-routing-refresh",
+      "pr": 44,
+      "url": "https://github.com/trustops-dev/trustops-ai/pull/44",
+      "initial_published_commit": "911167a93173db1aaf9552370dd52c25dff08b64",
+      "initial_push_verified": true,
+      "status": "OPEN_PR_TARGETING_DEV_NOT_MERGED"
+    }
   }
 }

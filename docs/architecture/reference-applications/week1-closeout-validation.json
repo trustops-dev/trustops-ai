@@ -2,7 +2,7 @@
   "date": "2026-11-14",
   "result": "PASS_FOR_OWNER_ARTIFACTS_ONLY",
   "scope": "Final governance scoped response at 7c26168, independent OD-03 reproduction and current PR #27 publication-status wording. Historical validation payloads retain their recorded revisions and counts; the governance rerun is in governance_7c26168_integration and the status-only refresh is in manifest_status_refresh. Team-lead internal plan ownership corrected 2026-11-14; six decisions remain pending. Historical plan-routing validation retains its 2026-11-09 scope. Six-row team-lead decision recommendations prepared; no plan change accepted or activated. OD-03 proposed policy-KB pairing with exact source identities; offline 31-case checker and static document checks pass, ingestion/runtime not run.",
-  "manifest_sha256": "1455af6dc14ea90992211e69654f7fb55147ce81cb14c3561ab107345e7f9c3e",
+  "manifest_sha256": "635fbc7fe86a7cb66f5beafbe9ddb6bae0bf434fc6183fcb9800347a54396e2c",
   "check_counts": {
     "runner_tests": 23,
     "manual_fixture_link_checks": 886,
@@ -16503,5 +16503,34 @@
       "prior_results": "Supplied counts retained as preparation evidence",
       "pr29_pushed_first": "163b32f813efb4e1e616f3bcfede9f73dcf6c7ad"
     }
+  },
+  "week2_closeout_routing_refresh_20261129": {
+    "date": "2026-11-29",
+    "base_dev": "1ed5c6c3750b427bf43ddaecf6cc5d52456068f9",
+    "scope": "Publication metadata and routing evidence only",
+    "historical_manifest_sha256": "1455af6dc14ea90992211e69654f7fb55147ce81cb14c3561ab107345e7f9c3e",
+    "current_manifest_sha256": "635fbc7fe86a7cb66f5beafbe9ddb6bae0bf434fc6183fcb9800347a54396e2c",
+    "manual_fixture_link_checks": 1049,
+    "manual_status": "PASS",
+    "corpus_checks": 430,
+    "corpus_status": "PASS",
+    "python": "3.12.14",
+    "manifest_entries_verified": 254,
+    "historical_validation_revisions_preserved": true,
+    "new_plan_dispositions": [],
+    "runtime_tests_rerun": false,
+    "canonical_fixture_validator_rerun": false,
+    "provider_calls": 0,
+    "publication": "PUSH_VERIFIED_PR_44_OPEN_TARGET_DEV",
+    "validation_source": "Fresh local execution on the documentation task branch; supplied preparation counts are not substituted for this run.",
+    "manual_helper_sha256": "ed99b3532c8d901e3900912b113256f4d8d3b901b97952fda1e27531bdac4185",
+    "corpus_helper_sha256": "d149992845070cfbe18f6ffe7c416b99bba7a1e3ba7488b67f854cb6e7ebb7e1",
+    "commands": [
+      "python docs/architecture/reference-applications/validation/verify_manual_fixtures.py . --output <outside-checkout>/manual-fixtures.json",
+      "python docs/architecture/reference-applications/validation/verify_corpus_boundaries.py . --output <outside-checkout>/corpus-boundaries.json"
+    ],
+    "hash_verification": "All payload SHA-256 values and byte sizes verified against final Git LF file bytes; manifest and aggregate report remain self-excluded.",
+    "published_content_commit": "911167a93173db1aaf9552370dd52c25dff08b64",
+    "pull_request_url": "https://github.com/trustops-dev/trustops-ai/pull/44"
   }
 }

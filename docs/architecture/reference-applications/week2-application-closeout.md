@@ -2,6 +2,19 @@
 
 The offline application deliverables were reproduced from [PR #29 at `61560bd`](https://github.com/trustops-dev/trustops-ai/commit/61560bda1c13f38355a06838934e8d493587e1f5). The owner packet base for this record is [PR #27 at `14c4262`](https://github.com/trustops-dev/trustops-ai/commit/14c426261cba852c49fd441a1b0c0efc6f942bca).
 
+## Publication and merge refresh · 29 November 2026
+
+GitHub PR metadata was checked on 29 November 2026. Both deliverables are merged into `dev`.
+
+| Deliverable | Final PR head | Merge commit | Merged at (UTC) |
+|---|---|---|---|
+| [Owner packet PR #27](https://github.com/trustops-dev/trustops-ai/pull/27) | `0e0e276fcd556c26f28b1494c4f25ace3abe8099` | `129588a0c3140284199446a72ac542e8bf03e203` | 2026-11-26T14:25:31Z |
+| [Offline applications PR #29](https://github.com/trustops-dev/trustops-ai/pull/29) | `c92823cb3ceb6f41c6e2d1d6b0a79cc763ee18b9` | `1ac3da85336b1a48bc1ac6e642bd8792f22e22ac` | 2026-11-26T14:52:59Z |
+
+All six checks on PR #27's final head passed. All seven checks on PR #29's final head passed, including `Validate Procurement and RAG proof traces`. The integration baseline inspected for this refresh is `1ed5c6c3750b427bf43ddaecf6cc5d52456068f9`; its five executed checks passed and Dependency review was skipped on the push. `main` remains at `3ef7da1f190cd5a22efdcd6798af59199924bac3`.
+
+The results below retain their original application and validator revisions. This refresh records publication and existing hosted results; it introduces no new application, provider or schema-validation run. The Week 2 offline application tracker remains Complete. Runtime integration and the scoped owner dependencies remain open as described below.
+
 ## Week 2 deliverable tracker
 
 | Owner | Scope | Status | Evidence |
