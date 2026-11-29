@@ -5,7 +5,7 @@
   "repository_base": "1ed5c6c3750b427bf43ddaecf6cc5d52456068f9",
   "branch": "codex/week2-closeout-routing-refresh",
   "remote_verification": "VERIFIED_2026-11-29_MAIN_3ef7da1f190cd5a22efdcd6798af59199924bac3_DEV_1ed5c6c3750b427bf43ddaecf6cc5d52456068f9_PR27_MERGED_PR29_MERGED_UI_PR1_e91cc317a76c97e7637c4530a85fe3f703cc73e4",
-  "commit_push_pr": "ORIGINAL_PR27_AND_PR29_MERGED_INTO_DEV; CURRENT_DOCUMENTATION_REFRESH_LOCAL_NOT_PUBLISHED",
+  "commit_push_pr": "ORIGINAL_PR27_AND_PR29_MERGED_INTO_DEV; DOCUMENTATION_REFRESH_PUBLISHED_PR_44_TARGET_DEV; CURRENT_PR_NOT_MERGED; SIX_FINAL_PLAN_DECISIONS_PENDING",
   "approval_status": "WEEK2_OFFLINE_APPLICATIONS_COMPLETE; SIX_FINAL_PLAN_DECISIONS_PENDING_IN_REGISTER; FULL_CROSS_TEAM_RUNTIME_ACCEPTANCE_PENDING",
   "hash_convention": "SHA-256 of exact file bytes; paths relative to repository root. Not a proposal for cross-language JSON runtime canonicalization.",
   "excluded_self_and_generated_report": [
@@ -2381,6 +2381,14 @@
       "test_files_reported": 9
     },
     "new_plan_dispositions": [],
-    "scope": "Documentation publication/status refresh; historical fixture and local validation results retain their original revisions"
+    "scope": "Documentation publication/status refresh; historical fixture and local validation results retain their original revisions",
+    "documentation_refresh": {
+      "branch": "codex/week2-closeout-routing-refresh",
+      "pr": 44,
+      "url": "https://github.com/trustops-dev/trustops-ai/pull/44",
+      "initial_published_commit": "911167a93173db1aaf9552370dd52c25dff08b64",
+      "initial_push_verified": true,
+      "status": "OPEN_PR_TARGETING_DEV_NOT_MERGED"
+    }
   }
 }
