@@ -75,33 +75,47 @@ class ProvenanceIssue:
 
 
 def check_provenance(trace: dict[str, Any]) -> ProvenanceIssue | None:
-    """Returns a ProvenanceIssue if `trace` is missing required provenance, else None.
-    Never fills in a default — absence is reported, not guessed."""
+    """Reject traces with missing or malformed provenance values."""
     trace_id = str(trace.get("trace_id", "<unknown>"))
 
     missing_top = sorted(f for f in REQUIRED_TOP_LEVEL_FIELDS if trace.get(f) in (None, "", {}))
 
     app_type = trace.get("application_type")
-    state_field = STATE_FIELD_BY_APP_TYPE.get(app_type)
+    state_field = STATE_FIELD_BY_APP_TYPE.get(app_type) if isinstance(app_type, str) else None
+
     if state_field is None:
         missing_top.append(f"application_type:unrecognized({app_type!r})")
-    elif trace.get(state_field) in (None, ""):
+    elif not isinstance(trace.get(state_field), str) or not trace[state_field].strip():
         missing_top.append(state_field)
 
-    versions = trace.get("versions") or {}
+    versions_raw = trace.get("versions")
+    versions: dict[str, Any] = versions_raw if isinstance(versions_raw, dict) else {}
+
     required_version_fields = set(REQUIRED_VERSION_FIELDS_COMMON)
-    if app_type in REQUIRED_VERSION_FIELDS_BY_APP_TYPE:
+    if isinstance(app_type, str) and app_type in REQUIRED_VERSION_FIELDS_BY_APP_TYPE:
         required_version_fields |= REQUIRED_VERSION_FIELDS_BY_APP_TYPE[app_type]
-    missing_versions = sorted(f for f in required_version_fields if versions.get(f) in (None, ""))
+
+    missing_versions = [
+        field
+        for field in required_version_fields
+        if not isinstance(versions.get(field), str) or not versions[field].strip()
+    ]
+
+    if not isinstance(versions_raw, dict):
+        missing_versions.append("versions")
+
+    missing_versions = sorted(set(missing_versions))
 
     if not missing_top and not missing_versions:
         return None
 
-    reason_parts = []
+    reason_parts: list[str] = []
     if missing_top:
-        reason_parts.append(f"missing top-level fields: {', '.join(missing_top)}")
+        reason_parts.append(f"missing or malformed top-level fields: {', '.join(missing_top)}")
     if missing_versions:
-        reason_parts.append(f"missing versions.* lineage fields: {', '.join(missing_versions)}")
+        reason_parts.append(
+            f"missing or malformed versions.* lineage fields: {', '.join(missing_versions)}"
+        )
 
     return ProvenanceIssue(
         trace_id=trace_id,

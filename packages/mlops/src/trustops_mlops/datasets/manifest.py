@@ -9,12 +9,10 @@ SCOPE covered here:
   4. Applies the missing-provenance report (provenance.py) — excluded traces never enter
      the manifest; the report explaining why is embedded in the manifest's own metadata.
 
-Ground-truth isolation: before anything is written to the manifest, every trace is passed
-through `_project_for_inference`, which strips the same top-level keys
-(`scenario_metadata`, `fixture_provenance`, `replay_provenance`, `post_run_analysis_example`,
-`adjudication_record`) that `validate_s1_01_schema_v1_11.project_trace_for_inference` strips —
-a pilot dataset manifest must never carry seeded-failure ground truth or scenario metadata,
-the same rule enforced everywhere else in this project.
+Ground-truth isolation: every trace is passed through the shared
+`project_trace_for_inference` function before its inference-safe projection is hashed.
+This keeps the manifest consistent with the canonical schema validator and prevents
+evaluation-only metadata from entering the inference projection.
 """
 
 from __future__ import annotations
@@ -25,26 +23,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ._schema_ref.validate_s1_01_schema_v1_11 import (
+    project_trace_for_inference,
+)
 from .provenance import build_provenance_report
 from .query_client import TraceQueryClient
 
 MANIFEST_SCHEMA_VERSION = "pilot-manifest-v1"
-
-# Kept as a literal copy of validate_s1_01_schema_v1_11.FORBIDDEN_INFERENCE_TOP_KEYS for the
-# same reason noted in provenance.py — an intentional, visible duplication rather than a
-# hidden import dependency on validator internals.
-FORBIDDEN_INFERENCE_TOP_KEYS = {
-    "scenario_metadata",
-    "fixture_provenance",
-    "replay_provenance",
-    "post_run_analysis_example",
-    "adjudication_record",
-}
-
-
-def _project_for_inference(trace: dict[str, Any]) -> dict[str, Any]:
-    """Ground-truth isolation: strip forbidden keys before the trace ever touches a manifest."""
-    return {k: v for k, v in trace.items() if k not in FORBIDDEN_INFERENCE_TOP_KEYS}
 
 
 def _canonical_bytes(obj: Any) -> bytes:
@@ -55,19 +40,18 @@ def _canonical_bytes(obj: Any) -> bytes:
 
 
 def _trace_lineage_entry(trace: dict[str, Any]) -> dict[str, Any]:
-    """The per-trace record stored in the manifest: enough to reproduce *which* code, config,
-    model and corpus produced this trace (SCOPE item 2), without carrying the full raw trace."""
+    """Build a lineage entry from the canonical inference-safe projection."""
+    projected = project_trace_for_inference(trace)
+
     return {
-        "trace_id": trace["trace_id"],
-        "application_type": trace["application_type"],
-        "schema_version": trace["schema_version"],
-        "environment": trace["environment"],
-        "ingestion_mode": trace["ingestion_mode"],
-        "execution_status": trace["execution_status"],
-        "versions": trace.get("versions", {}),
-        "envelope_sha256": hashlib.sha256(
-            _canonical_bytes(_project_for_inference(trace))
-        ).hexdigest(),
+        "trace_id": projected["trace_id"],
+        "application_type": projected["application_type"],
+        "schema_version": projected["schema_version"],
+        "environment": projected["environment"],
+        "ingestion_mode": projected["ingestion_mode"],
+        "execution_status": projected["execution_status"],
+        "versions": projected.get("versions", {}),
+        "envelope_sha256": hashlib.sha256(_canonical_bytes(projected)).hexdigest(),
     }
 
 
