@@ -32,9 +32,6 @@ MLOPS_SRC = REPO_ROOT / "packages" / "mlops" / "src"
 
 sys.path.insert(0, str(MLOPS_SRC))
 
-from trustops_mlops.datasets._schema_ref.validate_s1_01_schema_v1_11 import (  # noqa: E402
-    project_trace_for_inference,
-)
 from trustops_mlops.datasets.manifest import (  # noqa: E402
     _trace_lineage_entry,
     build_pilot_manifest,
@@ -48,6 +45,9 @@ from trustops_mlops.datasets.query_client import FixtureQueryClient  # noqa: E40
 from trustops_mlops.datasets.registry import (  # noqa: E402
     SnapshotAlreadyRegisteredError,
     SnapshotRegistry,
+)
+from trustops_sdk.validate_s1_01_schema_v1_11 import (  # noqa: E402
+    project_trace_for_inference,
 )
 
 SPEC_PATH = str(

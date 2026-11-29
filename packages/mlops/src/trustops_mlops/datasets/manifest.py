@@ -23,9 +23,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ._schema_ref.validate_s1_01_schema_v1_11 import (
+from trustops_sdk.validate_s1_01_schema_v1_11 import (
     project_trace_for_inference,
 )
+
 from .provenance import build_provenance_report
 from .query_client import TraceQueryClient
 
