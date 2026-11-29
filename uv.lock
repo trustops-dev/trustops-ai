@@ -747,6 +747,12 @@ source = { editable = "packages/instrumentation-sdk" }
 name = "trustops-mlops"
 version = "0.1.0"
 source = { editable = "packages/mlops" }
+dependencies = [
+    { name = "trustops-instrumentation-sdk" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "trustops-instrumentation-sdk", editable = "packages/instrumentation-sdk" }]
 
 [[package]]
 name = "trustops-platform-core"

@@ -76,6 +76,8 @@ def build_pilot_manifest(
         raw_traces.extend(
             query_client.list_accepted_traces(application_type=app_type, limit=limit_per_type)
         )
+    if not raw_traces:
+        raise ValueError("no trace evidence was provided; refusing to build an empty snapshot")
 
     report = build_provenance_report(raw_traces)
     excluded_ids = {e["trace_id"] for e in report["excluded"]}

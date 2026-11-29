@@ -131,6 +131,13 @@ def build_provenance_report(traces: list[dict[str, Any]]) -> dict[str, Any]:
     any non-empty `excluded` list means the release is not clean."""
     accepted: list[dict[str, Any]] = []
     issues: list[ProvenanceIssue] = []
+    if not traces:
+        issues.append(
+            ProvenanceIssue(
+                trace_id="<none>",
+                reason="no trace evidence was provided",
+            )
+        )
     for t in traces:
         issue = check_provenance(t)
         if issue is None:

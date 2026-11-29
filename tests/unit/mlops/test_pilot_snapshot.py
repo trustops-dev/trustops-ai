@@ -169,6 +169,33 @@ def test_trace_with_malformed_version_value_is_excluded(
     assert issue.reason
 
 
+def test_empty_trace_evidence_is_rejected() -> None:
+    report = build_provenance_report([])
+
+    assert report["total_input_traces"] == 0
+    assert report["accepted_count"] == 0
+    assert report["excluded_count"] == 1
+    assert report["release_clean"] is False
+    assert report["excluded"][0]["trace_id"] == "<none>"
+    assert "no trace evidence" in report["excluded"][0]["reason"]
+
+
+def test_manifest_rejects_empty_trace_evidence() -> None:
+    class EmptyQueryClient:
+        def list_accepted_traces(
+            self,
+            application_type: str | None = None,
+            limit: int = 100,
+        ) -> list[dict[str, Any]]:
+            return []
+
+        def source_label(self) -> str:
+            return "EMPTY_TEST_FIXTURE"
+
+    with pytest.raises(ValueError, match="no trace evidence"):
+        build_pilot_manifest(EmptyQueryClient())
+
+
 def test_complete_fixture_traces_pass_provenance_cleanly(
     query_client: FixtureQueryClient,
 ) -> None:
