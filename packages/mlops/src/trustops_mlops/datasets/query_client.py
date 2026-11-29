@@ -33,7 +33,7 @@ import abc
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 
 class PostgresNotLiveError(RuntimeError):
@@ -46,9 +46,9 @@ class TraceQueryClient(abc.ABC):
     @abc.abstractmethod
     def list_accepted_traces(
         self,
-        application_type: Optional[str] = None,
+        application_type: str | None = None,
         limit: int = 100,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Return accepted trace envelopes (full, raw — callers must still apply
         project_trace_for_inference / provenance checks themselves). Must be deterministic:
         same inputs -> same traces in the same order, for the reproducibility test."""
@@ -75,7 +75,7 @@ class FixtureQueryClient(TraceQueryClient):
     """
 
     EXPECTED_BLOCK_COUNT = 13
-    WT1_INDEX = 9   # procurement / agent
+    WT1_INDEX = 9  # procurement / agent
     WT4_INDEX = 12  # RAG
 
     def __init__(self, spec_path: str) -> None:
@@ -83,7 +83,7 @@ class FixtureQueryClient(TraceQueryClient):
         if not self.spec_path.is_file():
             raise FileNotFoundError(f"Schema spec not found: {self.spec_path}")
 
-    def _load_blocks(self) -> List[Dict[str, Any]]:
+    def _load_blocks(self) -> list[dict[str, Any]]:
         text = self.spec_path.read_text(encoding="utf-8")
         raw = [m.group(1) for m in re.finditer(r"```json\n(.*?)\n```", text, re.DOTALL)]
         if len(raw) < self.EXPECTED_BLOCK_COUNT:
@@ -95,9 +95,9 @@ class FixtureQueryClient(TraceQueryClient):
 
     def list_accepted_traces(
         self,
-        application_type: Optional[str] = None,
+        application_type: str | None = None,
         limit: int = 100,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         blocks = self._load_blocks()
         wt1 = blocks[self.WT1_INDEX]
         wt4 = blocks[self.WT4_INDEX]
@@ -123,15 +123,15 @@ class PostgresQueryClient(TraceQueryClient):
     raises `PostgresNotLiveError` rather than silently falling back to fixtures.
     """
 
-    def __init__(self, host: Optional[str] = None, auth_token: Optional[str] = None) -> None:
+    def __init__(self, host: str | None = None, auth_token: str | None = None) -> None:
         self.host = host
         self.auth_token = auth_token
 
     def list_accepted_traces(
         self,
-        application_type: Optional[str] = None,
+        application_type: str | None = None,
         limit: int = 100,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         raise PostgresNotLiveError(
             "No live Postgres/API instance is deployed yet (confirmed via trustops_sdk.py "
             "self-test: DRAFT_WEEK2_PROTOTYPE_NOT_LIVE_POSTGRES_DEPLOYMENT, and directly by "

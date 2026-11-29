@@ -26,7 +26,6 @@ Exit codes: 0 = success. 1 = provenance report not clean (and --allow-incomplete
 from __future__ import annotations
 
 import argparse
-import sys
 
 from .manifest import build_pilot_manifest, write_manifest
 from .query_client import get_default_query_client

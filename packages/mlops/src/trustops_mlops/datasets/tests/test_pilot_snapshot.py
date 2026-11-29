@@ -22,7 +22,11 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # .../mlops/src -> importable as trustops_mlops.datasets.*
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[3])
+)  # .../mlops/src -> importable as trustops_mlops.datasets.*
+
+from datetime import UTC
 
 from trustops_mlops.datasets.manifest import build_pilot_manifest, compute_membership_hash
 from trustops_mlops.datasets.provenance import build_provenance_report, check_provenance
@@ -39,6 +43,7 @@ def query_client() -> FixtureQueryClient:
 
 # --- 1. Reproducibility test -------------------------------------------------------------
 
+
 def test_reproducibility_same_membership_on_rerun(query_client):
     manifest_a = build_pilot_manifest(query_client)
     manifest_b = build_pilot_manifest(query_client)
@@ -53,9 +58,9 @@ def test_reproducibility_same_membership_on_rerun(query_client):
 
 
 def test_reproducibility_hash_ignores_generated_at(query_client):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
-    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
     t1 = t0 + timedelta(days=30)
     manifest_a = build_pilot_manifest(query_client, generated_at=t0)
     manifest_b = build_pilot_manifest(query_client, generated_at=t1)
@@ -65,6 +70,7 @@ def test_reproducibility_hash_ignores_generated_at(query_client):
 
 
 # --- 2. Missing-provenance unit test ------------------------------------------------------
+
 
 def test_trace_missing_required_field_is_excluded_and_reported(query_client):
     traces = query_client.list_accepted_traces()
@@ -114,6 +120,7 @@ def test_complete_fixture_traces_pass_provenance_cleanly(query_client):
 
 # --- 3. Manifest-validation test ----------------------------------------------------------
 
+
 def test_manifest_references_real_trace_ids_and_version_metadata(query_client):
     manifest = build_pilot_manifest(query_client)
 
@@ -146,6 +153,7 @@ def test_manifest_source_label_identifies_fixture_backend(query_client):
 
 
 # --- registry: immutability -----------------------------------------------------------------
+
 
 def test_registry_rejects_content_drift_under_same_version(query_client):
     manifest = build_pilot_manifest(query_client)

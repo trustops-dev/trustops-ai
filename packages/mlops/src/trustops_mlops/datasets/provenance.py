@@ -15,7 +15,7 @@ a trace — the lineage this ticket's SCOPE item 2 asks for.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any
 
 # Mirrors validate_s1_01_schema_v1_11.PERMITTED_INFERENCE_TOP_KEYS exactly (kept as a literal
 # copy, not an import, so this report has no hidden dependency on validator internals changing
@@ -61,11 +61,11 @@ REQUIRED_VERSION_FIELDS_BY_APP_TYPE = {
 @dataclass
 class ProvenanceIssue:
     trace_id: str
-    missing_top_level: List[str] = field(default_factory=list)
-    missing_version_fields: List[str] = field(default_factory=list)
+    missing_top_level: list[str] = field(default_factory=list)
+    missing_version_fields: list[str] = field(default_factory=list)
     reason: str = ""
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "trace_id": self.trace_id,
             "missing_top_level": sorted(self.missing_top_level),
@@ -74,7 +74,7 @@ class ProvenanceIssue:
         }
 
 
-def check_provenance(trace: Dict[str, Any]) -> ProvenanceIssue | None:
+def check_provenance(trace: dict[str, Any]) -> ProvenanceIssue | None:
     """Returns a ProvenanceIssue if `trace` is missing required provenance, else None.
     Never fills in a default — absence is reported, not guessed."""
     trace_id = str(trace.get("trace_id", "<unknown>"))
@@ -92,9 +92,7 @@ def check_provenance(trace: Dict[str, Any]) -> ProvenanceIssue | None:
     required_version_fields = set(REQUIRED_VERSION_FIELDS_COMMON)
     if app_type in REQUIRED_VERSION_FIELDS_BY_APP_TYPE:
         required_version_fields |= REQUIRED_VERSION_FIELDS_BY_APP_TYPE[app_type]
-    missing_versions = sorted(
-        f for f in required_version_fields if versions.get(f) in (None, "")
-    )
+    missing_versions = sorted(f for f in required_version_fields if versions.get(f) in (None, ""))
 
     if not missing_top and not missing_versions:
         return None
@@ -113,12 +111,12 @@ def check_provenance(trace: Dict[str, Any]) -> ProvenanceIssue | None:
     )
 
 
-def build_provenance_report(traces: List[Dict[str, Any]]) -> Dict[str, Any]:
+def build_provenance_report(traces: list[dict[str, Any]]) -> dict[str, Any]:
     """Partitions `traces` into (accepted, excluded), with an explicit report for every
     exclusion. SCOPE item 4: this is the artifact a release gate reads to fail closed —
     any non-empty `excluded` list means the release is not clean."""
-    accepted: List[Dict[str, Any]] = []
-    issues: List[ProvenanceIssue] = []
+    accepted: list[dict[str, Any]] = []
+    issues: list[ProvenanceIssue] = []
     for t in traces:
         issue = check_provenance(t)
         if issue is None:

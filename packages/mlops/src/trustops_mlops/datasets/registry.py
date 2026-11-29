@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any
 
 
 class SnapshotAlreadyRegisteredError(RuntimeError):
@@ -32,7 +32,7 @@ class SnapshotRegistry:
         safe_version = version.replace("/", "_")
         return self.registry_dir / f"{safe_version}.json"
 
-    def register(self, version: str, manifest: Dict[str, Any]) -> Path:
+    def register(self, version: str, manifest: dict[str, Any]) -> Path:
         path = self._path_for(version)
         if path.exists():
             existing = json.loads(path.read_text(encoding="utf-8"))
@@ -51,7 +51,7 @@ class SnapshotRegistry:
         )
         return path
 
-    def get(self, version: str) -> Optional[Dict[str, Any]]:
+    def get(self, version: str) -> dict[str, Any] | None:
         path = self._path_for(version)
         if not path.exists():
             return None
