@@ -30,10 +30,10 @@ registered with *different* content — snapshots are immutable, bump the versio
 
 ```bash
 cd packages/mlops/src/trustops_mlops/datasets
-python3 -m pytest tests/test_pilot_snapshot.py -v
+uv run --project ../../../../.. --no-sync pytest ../../../../../tests/unit/mlops/test_pilot_snapshot.py -v
 ```
 
-9/9 passing as of this build, covering all three required test types:
+18/18 passing as of this build, covering snapshot immutability, provenance, empty-evidence rejection, and manifest validation:
 - reproducibility (same inputs -> same membership + same `membership_sha256`)
 - missing-provenance exclusion (never silently included)
 - manifest validation (real trace IDs, full `versions` lineage, no ground-truth leakage)
@@ -47,17 +47,35 @@ python3 -m pytest tests/test_pilot_snapshot.py -v
 | `manifest.py` | Builds the manifest: selection, ground-truth-isolation projection, lineage capture, `membership_sha256` |
 | `registry.py` | Immutable version registry — rejects content drift under an existing version |
 | `build_pilot_snapshot.py` | The one-command CLI described above |
-| `tests/test_pilot_snapshot.py` | The 9 tests |
+| `tests/unit/mlops/test_pilot_snapshot.py` | 18 unit tests covering snapshot generation, provenance, immutability, and validation |
 | `_schema_ref/` | Local copies of `updated_schemas_v18.md` and `validate_s1_01_schema_v1_11.py`, same ones already independently verified (113/113, 2,788 assertions) — kept here only as the fixture data source, not re-imported/re-run by this package |
 
-## Reproducibility-rerun result (requested by the ticket)
+## Pilot manifest generation result
 
-Two independent builds against the same spec file produced **identical manifests** (ignoring
-only the `generated_at` timestamp) and the same `membership_sha256`:
-`f3681e456d0df9a9412cca332c7187508864f3c0fe3183e02156a14e75c2a94f`
+A successful pilot build was generated from the frozen v1.18 spec using the corrected implementation.
+
+- Source: `FIXTURE:updated_schemas_v18.md:WT1+WT4`
+- Accepted traces: `2`
+- Excluded traces: `0`
+- Version: `pilot-v0.1.0`
+- `membership_sha256`: `e68ebf659e5289d35ae88fbe5151298ef8723678b0ee5b6810e74dc907d6ef0b`
 
 ## Non-goals (per ticket)
 
 No leakage-safe splitting, no MLflow integration, no full Dataset v1 here — this is a pilot
 proof that live platform output *can* become a reproducible manifest, built against fixture
 data until S2-02 delivers the real thing.
+
+## Generation evidence
+
+- Source revision: `f3c004bcfa06a439074d7f555f31b3c22117a94e`
+- Manifest file SHA-256: `74aa29a6629c4b16c7dd2f44aee3987a8b644d8b03e0bad88a16af683647c237`
+- Membership SHA-256: `e68ebf659e5289d35ae88fbe5151298ef8723678b0ee5b6810e74dc907d6ef0b`
+- Generation command, run from `packages/mlops/src`:
+
+  ```bash
+  uv run --project ../../.. --no-sync python -m trustops_mlops.datasets.build_pilot_snapshot \
+    --spec trustops_mlops/datasets/_schema_ref/updated_schemas_v18.md \
+    --version pilot-v0.1.0 \
+    --registry-dir /tmp/trustops-pilot-registry \
+    --out ../../../pilot_manifest.json

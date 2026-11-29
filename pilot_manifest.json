@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-11-29T10:41:58.863256+00:00",
+  "generated_at": "2026-11-29T20:37:52.572594+00:00",
   "manifest_schema_version": "pilot-manifest-v1",
-  "membership_sha256": "f3681e456d0df9a9412cca332c7187508864f3c0fe3183e02156a14e75c2a94f",
+  "membership_sha256": "e68ebf659e5289d35ae88fbe5151298ef8723678b0ee5b6810e74dc907d6ef0b",
   "provenance_report": {
     "accepted_count": 2,
     "excluded": [],
@@ -18,7 +18,7 @@
   "traces": [
     {
       "application_type": "agent",
-      "envelope_sha256": "44393c3acf72a5f7523cd83de1e2c2888f9d0cbccd2ed8c9307d9739a59e883e",
+      "envelope_sha256": "f242d7ad769acd56996aa9229d8f4fae38cc5136091f810bff697a6e81896b4e",
       "environment": "dataset_gen",
       "execution_status": "COMPLETED",
       "ingestion_mode": "MANUAL_FIXTURE",
@@ -48,7 +48,7 @@
     },
     {
       "application_type": "rag",
-      "envelope_sha256": "98b1ee981960c5a0b822d5e76c05e11d335838fa226b62fe429e21d839f6499d",
+      "envelope_sha256": "22a44febf49ca32f2ccde83515e506338ccc66888d948515ab838c26fc917ed9",
       "environment": "ci_gate",
       "execution_status": "COMPLETED",
       "ingestion_mode": "MANUAL_FIXTURE",
