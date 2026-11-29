@@ -53,7 +53,7 @@ Inactive templates are prepared in `.github/workflow-templates/`. Follow the
 [workflow activation guide](workflow-activation.md) to activate each in the same
 PR as its implementation and tests. They do not currently run or count as checks.
 
-- Database, migrations, API integration, and end-to-end tests: add with the first working API and database setup.
+- API integration and end-to-end tests: add with the working API and runtime database adapters. PostgreSQL migration checks are active as described below.
 - Container builds and Compose validation: add with real Dockerfiles and Compose services.
 - Prompt-injection, approval-bypass, and redaction tests: add with the features they exercise.
 - AI quality gate: add with an executable evaluation script, versioned evaluation data, and agreed thresholds.
@@ -76,3 +76,7 @@ uv run --locked --group audit pip-audit --requirement artifacts/python-audit-req
 ```
 
 The generated export is ignored and must not be edited or committed. Dependency security checks require network access to advisory services. They detect known vulnerabilities; they do not establish that packages are trustworthy or free of unknown flaws. `Dependency review`, `Frontend dependency audit`, and `Python dependency audit` are already required on both protected branches alongside the other three baseline checks.
+
+## PostgreSQL migration checks
+
+The `PostgreSQL migrations` workflow runs the real migration/claim integration suite against isolated PostgreSQL 16 and 17 services when migration-related files change. It verifies fresh installs, repeat execution, forward upgrades, checksum/history rejection, rollback and approval/currentness/single-use behavior. These are additional CI jobs, not automatically required branch-protection checks. Local setup and explicit target requirements are documented in [migrations/README.md](../../migrations/README.md). Run `uv run --locked python scripts/db/migrate.py` for an offline plan. The database suite is opt-in via `TRUSTOPS_DATABASE_TESTS=1` and explicit libpq settings; it is outside the default unit/contract suite and fails rather than skips if its environment is missing. No shared database or runtime workflow is activated by this CI.

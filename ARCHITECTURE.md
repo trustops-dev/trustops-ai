@@ -15,3 +15,7 @@ See the [dashboard UX architecture](docs/architecture/dashboard/README.md) for t
 reviewer task flows, the seven-screen information architecture, the status vocabulary and
 the field and data-owner matrix. It is a revision 0.1 draft awaiting backend-owner review;
 it adds no routes, components or code.
+
+## Database migrations
+
+The root [`migrations/`](migrations/README.md) directory is the single PostgreSQL schema history. [`scripts/db/migrate.py`](scripts/db/migrate.py) applies ordered, checksummed forward migrations to an explicitly selected database. PostgreSQL CI exercises only disposable databases. API-local migration placeholders have been retired; `infra/docker/postgres/init/` is for bootstrap configuration, not a parallel schema history. Reusable storage adapters remain under `packages/platform-core`, with API composition in `apps/api`. Shared deployment and runtime claim integration remain pending.

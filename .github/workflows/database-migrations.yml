@@ -1,0 +1,82 @@
+name: PostgreSQL migrations
+
+on:
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - migrations/**
+      - scripts/db/**
+      - tests/integration/database/**
+      - tests/unit/database/**
+      - .github/workflows/database-migrations.yml
+      - .gitattributes
+      - .python-version
+      - pyproject.toml
+      - uv.lock
+  push:
+    branches: [dev, main]
+    paths:
+      - migrations/**
+      - scripts/db/**
+      - tests/integration/database/**
+      - .github/workflows/database-migrations.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  postgres:
+    name: PostgreSQL ${{ matrix.postgres }} migrations
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["16", "17"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          version: "0.13.0"
+          enable-cache: true
+      - name: Install PostgreSQL client
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends postgresql-client
+      - name: Install locked Python workspace
+        run: |
+          uv python install
+          uv sync --locked --all-packages --all-groups --no-editable
+      - name: Verify migrations and approval paths on disposable databases
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+          PGUSER: postgres
+          PGPASSWORD: postgres
+          PGDATABASE: postgres
+          TRUSTOPS_DATABASE_TESTS: "1"
+        run: |
+          psql -X -w -v ON_ERROR_STOP=1 -c "SELECT version();"
+          uv run --no-sync python scripts/db/migrate.py
+          uv run --no-sync pytest -q tests/integration/database
