@@ -106,3 +106,44 @@ describe("parseApplications", () => {
     expect(() => parseApplications({ applications: [] })).toThrow(MalformedResponseError);
   });
 });
+
+describe("parseTraceDetail: what the API recorded about expected events", () => {
+  const header = {
+    trace_id: "tr_1",
+    application_id: "enterprise-rag",
+    application_type: "rag",
+    started_at: "2026-10-18T11:30:00.000Z",
+    execution_status: "COMPLETED",
+  };
+  const event = (sequence: number) => ({ event_id: `e${sequence}`, sequence_number: sequence, event_type: "retrieval" });
+
+  test("keeps the expected count as served, and does not derive it from the events received", () => {
+    expect(parseTraceDetail({ ...header, event_count: 5, events: [event(1)] }).eventCount).toBe(5);
+    expect(parseTraceDetail({ ...header, events: [event(1), event(2)] }).eventCount).toBeNull();
+  });
+
+  test("an absent missing_events list is unavailable (null); a served empty list is an observation", () => {
+    expect(parseTraceDetail({ ...header, events: [event(1)] }).missingEvents).toBeNull();
+    expect(parseTraceDetail({ ...header, events: [event(1)], missing_events: [] }).missingEvents).toEqual([]);
+    expect(parseTraceDetail({ ...header, events: [event(1)], missing_events: "nope" }).missingEvents).toBeNull();
+  });
+
+  test("reads each missing event's sequence number, type and reason", () => {
+    const detail = parseTraceDetail({
+      ...header,
+      events: [event(1)],
+      missing_events: [
+        { sequence_number: 2, event_type: "model_call", reason: "never emitted" },
+        { event_type: "final_response" },
+        { sequence_number: 0 },
+        "garbage",
+      ],
+    });
+    expect(detail.missingEvents).toEqual([
+      { sequenceNumber: 2, eventType: "model_call", reason: "never emitted" },
+      { sequenceNumber: null, eventType: "final_response", reason: null },
+      { sequenceNumber: null, eventType: null, reason: null },
+      { sequenceNumber: null, eventType: null, reason: null },
+    ]);
+  });
+});

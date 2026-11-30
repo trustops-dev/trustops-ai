@@ -16,7 +16,14 @@ export const expireAllSessions = async (): Promise<void> => {
   expect(response.ok).toBe(true);
 };
 
-export const setStubMode = async (mode: { listMode?: string; detailMode?: string }): Promise<void> => {
+export const setStubMode = async (mode: {
+  listMode?: string;
+  detailMode?: string;
+  /** For detailMode "truncate-tail": how many trailing events never arrived. */
+  tailMissing?: number;
+  /** For detailMode "truncate-tail": what the API records about the expected events. */
+  tailInfo?: "count" | "list" | "both" | "none";
+}): Promise<void> => {
   const response = await fetch(`${STUB_API_URL}/__test__/mode`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

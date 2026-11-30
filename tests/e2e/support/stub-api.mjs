@@ -71,7 +71,9 @@ const summaryOf = (trace) => ({
   execution_status: trace.execution_status,
   ingestion_mode: trace.ingestion_mode,
   environment: trace.environment,
-  event_count: trace.events.length,
+  // The expected total (TRX-03). A fixture may declare `expected_event_count`; otherwise the stub
+  // reports the highest sequence number, so a fixture with an internal gap still expects its tail.
+  event_count: trace.expected_event_count ?? Math.max(0, ...trace.events.map((event) => event.sequence_number)),
   evidence_completeness: completenessOf(trace),
   application_outcome: outcomeOf(trace),
 });
@@ -115,7 +117,8 @@ const applications = () => {
 // ---- Auth and test controls ----
 
 const tokens = new Set();
-const control = { listMode: "normal", detailMode: "normal", delayMs: 0 };
+const CONTROL_DEFAULTS = { listMode: "normal", detailMode: "normal", delayMs: 0, tailMissing: 1, tailInfo: "both" };
+const control = { ...CONTROL_DEFAULTS };
 
 const json = (response, status, body) => {
   response.writeHead(status, { "Content-Type": "application/json" });
@@ -168,7 +171,7 @@ const server = createServer(async (request, response) => {
   // Test controls
   if (pathname === "/__test__/reset" && request.method === "POST") {
     tokens.clear();
-    Object.assign(control, { listMode: "normal", detailMode: "normal", delayMs: 0 });
+    Object.assign(control, CONTROL_DEFAULTS);
     return json(response, 200, { ok: true });
   }
   if (pathname === "/__test__/expire" && request.method === "POST") {
@@ -216,6 +219,19 @@ const server = createServer(async (request, response) => {
     if (control.detailMode === "malformed") return json(response, 200, { trace_id: trace.trace_id });
     if (control.detailMode === "partial") body.events = [...body.events, { event_id: "broken" }, "garbage"];
     if (control.detailMode === "strip-evidence") body.events = stripEvidence(body.events);
+    if (control.detailMode === "truncate-tail") {
+      // Serve the trace as if its last `tailMissing` events never arrived, with the API recording
+      // what to expect as the count (TRX-03), the missing list (TRD-82), both, or neither.
+      const drop = Math.max(1, Number(control.tailMissing) || 1);
+      const removed = body.events.slice(-drop);
+      body.events = body.events.slice(0, -drop);
+      const info = control.tailInfo;
+      if (info === "list" || info === "none") body.event_count = null;
+      if (info === "list" || info === "both") {
+        body.missing_events = removed.map((event) => ({ sequence_number: event.sequence_number, event_type: event.event_type }));
+      }
+      if (info !== "none") body.evidence_completeness = "INCOMPLETE";
+    }
     return json(response, 200, body);
   }
 

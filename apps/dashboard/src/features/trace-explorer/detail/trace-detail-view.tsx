@@ -6,6 +6,7 @@ import { formatLatency, formatTimestamp, humanizeEnum, shortVersion } from "../f
 import { PartialNotice } from "../trace-states";
 import { str } from "./attrs";
 import { EventList } from "./event-list";
+import { analyzeTimeline, type ExpectedEvents, type TimelineAnalysis } from "./timeline";
 
 const Unavailable = ({ reason }: { reason?: string }) => (
   <StatusBadge signature={ABSENCE_SIGNATURES.unavailable} detail={reason} />
@@ -30,6 +31,9 @@ export const TraceDetailView = ({ trace, filters }: { trace: TraceDetail; filter
     const value = str(trace.versions[key]);
     return value ? [[label, value]] : [];
   });
+  // What the API recorded about the events to expect (TRX-03 count, TRD-82 missing list).
+  const expected: ExpectedEvents = { count: trace.eventCount, missing: trace.missingEvents };
+  const analysis = analyzeTimeline(trace.events, expected, trace.skippedEvents);
 
   return (
     <>
@@ -113,11 +117,10 @@ export const TraceDetailView = ({ trace, filters }: { trace: TraceDetail; filter
 
       <section className="timeline-section" aria-labelledby="timeline-title">
         <h2 id="timeline-title">Timeline</h2>
-        <p className="section-lede">
-          {trace.events.length} {trace.events.length === 1 ? "event" : "events"} in the order they happened.
-        </p>
+        <p className="section-lede">{timelineLede(analysis)}</p>
         {trace.skippedEvents > 0 ? <PartialNotice skipped={trace.skippedEvents} noun="event" /> : null}
-        {trace.events.length === 0 ? (
+        <CompletenessNote analysis={analysis} expected={expected} />
+        {analysis.items.length === 0 ? (
           <p className="event-note">
             <StatusBadge
               signature={ABSENCE_SIGNATURES.missingEvidence}
@@ -125,9 +128,62 @@ export const TraceDetailView = ({ trace, filters }: { trace: TraceDetail; filter
             />
           </p>
         ) : (
-          <EventList events={trace.events} />
+          <EventList events={trace.events} expected={expected} unreadableEvents={trace.skippedEvents} />
         )}
       </section>
     </>
   );
+};
+
+const plural = (count: number, singular: string, pluralForm = `${singular}s`): string =>
+  `${count} ${count === 1 ? singular : pluralForm}`;
+
+/** "2 of 5 expected events received" when the total is known and differs; otherwise the plain count. */
+const timelineLede = (analysis: TimelineAnalysis): string => {
+  const { received, expectedCount } = analysis;
+  if (expectedCount !== null && expectedCount !== received) {
+    return `${received} of ${expectedCount} expected events received, in the order they happened.`;
+  }
+  return `${plural(received, "event")}, in the order they happened.`;
+};
+
+/**
+ * What the timeline can and cannot say about completeness. It claims "complete" only when the
+ * API recorded what to expect and nothing is missing, and it says so when the API recorded
+ * nothing rather than leaving the silence to read as a clean trace.
+ */
+const CompletenessNote = ({ analysis, expected }: { analysis: TimelineAnalysis; expected: ExpectedEvents }) => {
+  switch (analysis.state) {
+    case "complete":
+      return (
+        <p className="event-note">
+          {expected.count !== null
+            ? `All ${expected.count} expected events were received.`
+            : "No missing events were reported."}
+        </p>
+      );
+    case "incomplete":
+      return (
+        <p className="event-note">
+          {analysis.expectedCount !== null
+            ? `${analysis.missingCount} of ${analysis.expectedCount} expected events were not received.`
+            : `${plural(analysis.missingCount, "expected event")} ${analysis.missingCount === 1 ? "was" : "were"} not received.`}
+        </p>
+      );
+    case "inconsistent":
+      return (
+        <p className="notice notice--warning" role="status">
+          {analysis.inconsistency === "count-below-highest"
+            ? `The API reports ${expected.count} expected events, which is lower than the highest event number received (${analysis.highestSequence}), so it cannot be used to check for missing events.`
+            : "The API lists missing events, but every event up to the last one received is present, so the list cannot be placed in the timeline."}
+        </p>
+      );
+    case "unknown":
+      // Only when the API said nothing. An unreadable event is already reported by its own notice.
+      return expected.count === null && expected.missing === null ? (
+        <p className="event-note">
+          <Unavailable reason="The API did not say which events to expect, so events missing after the last one received cannot be ruled out." />
+        </p>
+      ) : null;
+  }
 };

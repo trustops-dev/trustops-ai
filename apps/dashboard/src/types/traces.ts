@@ -58,11 +58,26 @@ export type TraceEvent = {
   attributes: Record<string, unknown>;
 };
 
+/** An expected event the API recorded as not having arrived (TRD-82). */
+export type MissingEvent = {
+  /** Where the event belongs in the sequence, when the API says. */
+  sequenceNumber: number | null;
+  eventType: string | null;
+  reason: string | null;
+};
+
 export type TraceDetail = TraceSummary & {
   versions: Record<string, unknown>;
   events: TraceEvent[];
   /** Events the API returned that could not be shown because required fields were missing. */
   skippedEvents: number;
+  /**
+   * Expected events that did not arrive (TRD-82). null means the API did not say, which is not
+   * the same as an empty list: an empty list is the API recording that nothing is missing.
+   * `eventCount` (inherited from the summary) is the expected total (TRX-03), also null when
+   * the API did not say. Neither is ever derived from the events that were received.
+   */
+  missingEvents: MissingEvent[] | null;
 };
 
 export type ApplicationOption = {

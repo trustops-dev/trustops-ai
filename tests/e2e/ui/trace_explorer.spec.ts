@@ -249,6 +249,90 @@ test.describe("unavailable evidence is never shown as an observed result", () =>
   });
 });
 
+/**
+ * Missing events. Gaps between received events come from the sequence numbers. Events missing
+ * after the last one received can only come from what the API records about what to expect: the
+ * expected event count and the list of expected events that did not arrive. The stub's
+ * "truncate-tail" mode serves a trace whose last events never arrived, with that evidence given
+ * as the count, the list, both, or neither.
+ */
+test.describe("missing events: a complete sequence, an internal gap and a trailing gap", () => {
+  const gapItems = (page: Page) => page.locator(".timeline__item--gap");
+  const sequences = (page: Page) => page.locator(".timeline__sequence").allTextContents();
+
+  test("a complete sequence says so and shows no gap", async ({ page }) => {
+    await page.goto(`/traces/${PROCUREMENT_TRACE}`);
+
+    await expect(page.getByText("All 38 expected events were received.")).toBeVisible();
+    await expect(page.getByText("38 events, in the order they happened.")).toBeVisible();
+    await expect(gapItems(page)).toHaveCount(0);
+    expect((await sequences(page)).length).toBe(38);
+  });
+
+  test("an internal gap is shown, and the trace is not called complete", async ({ page }) => {
+    await page.goto(`/traces/${INCOMPLETE_TRACE}`);
+
+    await expect(gapItems(page)).toHaveCount(1);
+    await expect(page.getByText("Event 2 was not received. Whether that step ran is unknown.")).toBeVisible();
+    await expect(page.getByText("2 of 3 expected events received, in the order they happened.")).toBeVisible();
+    await expect(page.getByText("1 of 3 expected events were not received.")).toBeVisible();
+    await expect(page.getByText(/expected events were received\./)).toHaveCount(0);
+    expect(await sequences(page)).toEqual(["1", "3"]);
+  });
+
+  test("a trailing gap is shown from the count and the missing list, naming the event", async ({ page }) => {
+    await setStubMode({ detailMode: "truncate-tail", tailMissing: 1, tailInfo: "both" });
+    await page.goto(`/traces/${RAG_TRACE}`);
+
+    expect(await sequences(page)).toEqual(["1", "2"]);
+    await expect(gapItems(page)).toHaveCount(1);
+    await expect(page.getByText("Event 3 (Final response) was not received. Whether that step ran is unknown.")).toBeVisible();
+    await expect(page.getByText("2 of 3 expected events received, in the order they happened.")).toBeVisible();
+    await expect(page.getByText("1 of 3 expected events were not received.")).toBeVisible();
+    await expect(page.getByText(/expected events were received\./)).toHaveCount(0);
+  });
+
+  test("a trailing gap spanning several events names each one", async ({ page }) => {
+    await setStubMode({ detailMode: "truncate-tail", tailMissing: 2, tailInfo: "both" });
+    await page.goto(`/traces/${PROCUREMENT_TRACE}`);
+
+    expect((await sequences(page)).length).toBe(36);
+    await expect(gapItems(page)).toHaveCount(1);
+    await expect(
+      page.getByText("Events 37 to 38 (Model call, Final response) were not received. Whether those steps ran is unknown."),
+    ).toBeVisible();
+    await expect(page.getByText("36 of 38 expected events received, in the order they happened.")).toBeVisible();
+    await expect(page.getByText("2 of 38 expected events were not received.")).toBeVisible();
+  });
+
+  test("a trailing gap is shown from the expected count alone", async ({ page }) => {
+    await setStubMode({ detailMode: "truncate-tail", tailMissing: 2, tailInfo: "count" });
+    await page.goto(`/traces/${PROCUREMENT_TRACE}`);
+
+    await expect(page.getByText("Events 37 to 38 were not received. Whether those steps ran is unknown.")).toBeVisible();
+    await expect(page.getByText("36 of 38 expected events received, in the order they happened.")).toBeVisible();
+  });
+
+  test("a trailing gap is shown from the missing list alone", async ({ page }) => {
+    await setStubMode({ detailMode: "truncate-tail", tailMissing: 1, tailInfo: "list" });
+    await page.goto(`/traces/${RAG_TRACE}`);
+
+    await expect(page.getByText("Event 3 (Final response) was not received. Whether that step ran is unknown.")).toBeVisible();
+    await expect(page.getByText("1 expected event was not received.")).toBeVisible();
+    await expect(page.getByText("2 events, in the order they happened.")).toBeVisible();
+  });
+
+  test("when the API records nothing about what to expect, the page says so instead of claiming completeness", async ({ page }) => {
+    await setStubMode({ detailMode: "truncate-tail", tailMissing: 1, tailInfo: "none" });
+    await page.goto(`/traces/${RAG_TRACE}`);
+
+    await expect(page.getByText(/did not say which events to expect/)).toBeVisible();
+    await expect(page.getByText(/expected events were received\./)).toHaveCount(0);
+    await expect(page.getByText(/No missing events were reported/)).toHaveCount(0);
+    await expect(gapItems(page)).toHaveCount(0);
+  });
+});
+
 test.describe("filters, pagination and returning from detail", () => {
   test("application, version and date filters narrow the live list and stay in the URL", async ({ page }) => {
     await page.getByLabel("Application", { exact: true }).selectOption("enterprise-rag");

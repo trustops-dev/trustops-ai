@@ -2,6 +2,7 @@ import type {
   ApplicationOption,
   ApplicationType,
   EvidenceCompleteness,
+  MissingEvent,
   TraceDetail,
   TraceEvent,
   TraceListPage,
@@ -112,6 +113,26 @@ export const parseTraceEvent = (raw: unknown): TraceEvent | null => {
   };
 };
 
+/**
+ * TRD-82: expected events that did not arrive. An absent or non-list value is null (the API did
+ * not say); a list, even an empty one, is what the API recorded. Every entry counts as one
+ * missing event: an entry that is not an object, or carries no readable fields, is kept as an
+ * unidentified missing event rather than dropped.
+ */
+const parseMissingEvents = (value: unknown): MissingEvent[] | null => {
+  if (!Array.isArray(value)) return null;
+  return value.map((entry): MissingEvent => {
+    if (!isRecord(entry)) return { sequenceNumber: null, eventType: null, reason: null };
+    const sequence = entry.sequence_number;
+    return {
+      sequenceNumber:
+        typeof sequence === "number" && Number.isInteger(sequence) && sequence >= 1 ? sequence : null,
+      eventType: asString(entry.event_type),
+      reason: asString(entry.reason),
+    };
+  });
+};
+
 export const parseTraceDetail = (body: unknown): TraceDetail => {
   const summary = parseTraceSummary(body);
   if (!summary || !isRecord(body) || !Array.isArray(body.events)) {
@@ -127,11 +148,12 @@ export const parseTraceDetail = (body: unknown): TraceDetail => {
   events.sort((left, right) => left.sequenceNumber - right.sequenceNumber);
   return {
     ...summary,
-    // The detail endpoint serves the version snapshot; the summary's own count is the event total.
-    eventCount: summary.eventCount ?? events.length + skippedEvents,
+    // eventCount stays exactly as served. Filling it from the events received would make a
+    // trace with missing trailing events look complete.
     versions: isRecord(body.versions) ? body.versions : {},
     events,
     skippedEvents,
+    missingEvents: parseMissingEvents(body.missing_events),
   };
 };
 
