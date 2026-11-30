@@ -33,13 +33,13 @@ cd packages/mlops/src/trustops_mlops/datasets
 uv run --project ../../../../.. --no-sync pytest ../../../../../tests/unit/mlops/test_pilot_snapshot.py -v
 ```
 
-63/63 passing as of this build, covering snapshot immutability, provenance, empty-evidence rejection, manifest validation, idempotent re-registration, structural evidence validation, and identifier-contract validation:
+66/66 passing as of this build, covering snapshot immutability, provenance, empty-evidence rejection, manifest validation, idempotent re-registration, structural evidence validation, and identifier-contract validation:
 - reproducibility (same inputs -> same membership + same `membership_sha256`)
 - missing-provenance exclusion (never silently included)
 - manifest validation (real trace IDs, full `versions` lineage, no ground-truth leakage)
 - idempotent re-registration (identical rebuild succeeds; content drift under same version is rejected; concurrent identical registrations converge; concurrent conflicting registrations preserve one complete record)
 - structural evidence validation (`request` must be a non-empty dict; `events` must be a non-empty list of well-formed event dicts; non-mapping traces are rejected cleanly)
-- identifier-contract validation (`trace_id`, `application_id`, `schema_version`, and each event's `event_id` must satisfy their documented type/format — missing, empty, whitespace-only, wrong-type, and out-of-contract values are rejected before snapshot membership, hashing, or registration; valid identifiers are preserved exactly, never coerced or normalized)
+- identifier-contract validation (`trace_id`, `application_id`, `schema_version`, and each event's `event_id` must satisfy their documented type/format — missing, empty, whitespace-only, wrong-type, and out-of-contract values are rejected before snapshot membership, hashing, or registration; valid identifiers are preserved exactly, never coerced or normalized); includes a regression test pinning down a trace with a malformed `trace_id` itself being excluded correctly — `manifest.py` now takes its accepted-trace list directly from `provenance.py`'s single pass instead of re-deriving it by matching `trace_id` values, which was unsafe precisely when `trace_id` is the malformed field
 
 ## Files
 
@@ -50,7 +50,7 @@ uv run --project ../../../../.. --no-sync pytest ../../../../../tests/unit/mlops
 | `manifest.py` | Builds the manifest: selection, ground-truth-isolation projection, lineage capture, `membership_sha256` |
 | `registry.py` | Immutable version registry — rejects content drift under an existing version |
 | `build_pilot_snapshot.py` | The one-command CLI described above |
-| `tests/unit/mlops/test_pilot_snapshot.py` | 63 unit tests covering snapshot generation, provenance, idempotent re-registration, structural evidence validation, identifier-contract validation, and manifest/registry integration |
+| `tests/unit/mlops/test_pilot_snapshot.py` | 66 unit tests covering snapshot generation, provenance, idempotent re-registration, structural evidence validation, identifier-contract validation, and manifest/registry integration |
 | `_schema_ref/` | Local copy of `updated_schemas_v18.md`, same one already independently verified (113/113, 2,788 assertions) — kept here only as the fixture data source, not re-imported/re-run by this package |
 
 ## Pilot manifest generation result

@@ -27,7 +27,7 @@ from trustops_sdk.validate_s1_01_schema_v1_11 import (
     project_trace_for_inference,
 )
 
-from .provenance import build_provenance_report
+from .provenance import partition_traces
 from .query_client import TraceQueryClient
 
 MANIFEST_SCHEMA_VERSION = "pilot-manifest-v1"
@@ -79,12 +79,18 @@ def build_pilot_manifest(
     if not raw_traces:
         raise ValueError("no trace evidence was provided; refusing to build an empty snapshot")
 
-    report = build_provenance_report(raw_traces)
-    excluded_ids = {e["trace_id"] for e in report["excluded"]}
-    accepted_traces = [t for t in raw_traces if t["trace_id"] not in excluded_ids]
+    # `accepted_traces` comes directly from `partition_traces`'s own single pass — selected by
+    # identity, not by re-matching `trace_id` values against the report's `excluded` list.
+    # That re-derivation used to be done here and was unsafe: a trace excluded for having a
+    # missing/malformed `trace_id` is reported under a safe placeholder, not its real (broken)
+    # value, so matching on that value would silently let the malformed-identifier trace back
+    # into the manifest. See `partition_traces`'s docstring in provenance.py.
+    accepted_traces, report = partition_traces(raw_traces)
 
     # Deterministic ordering by trace_id for stable manifest membership regardless of the
-    # query client's own internal ordering.
+    # query client's own internal ordering. Safe now: every trace reaching this point already
+    # passed the trace_id identifier-contract check, so sorting on it never sees a malformed
+    # or mixed-type value.
     accepted_traces = sorted(accepted_traces, key=lambda t: t["trace_id"])
     lineage_entries = [_trace_lineage_entry(t) for t in accepted_traces]
 

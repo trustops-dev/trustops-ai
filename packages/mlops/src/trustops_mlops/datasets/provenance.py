@@ -231,10 +231,24 @@ def check_provenance(trace: dict[str, Any]) -> ProvenanceIssue | None:
     )
 
 
-def build_provenance_report(traces: list[dict[str, Any]]) -> dict[str, Any]:
-    """Partitions `traces` into (accepted, excluded), with an explicit report for every
-    exclusion. SCOPE item 4: this is the artifact a release gate reads to fail closed —
-    any non-empty `excluded` list means the release is not clean."""
+def partition_traces(
+    traces: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Partitions `traces` into (accepted, report) in a single pass, with an explicit report
+    entry for every exclusion. SCOPE item 4: the report is the artifact a release gate reads
+    to fail closed — any non-empty `excluded` list means the release is not clean.
+
+    `accepted` holds the actual trace objects selected *by identity* during this same pass —
+    it is never re-derived afterward by matching a `trace_id` value against the excluded
+    report's own `trace_id` field. That re-derivation is exactly what this function exists to
+    avoid: a trace excluded for having a missing/malformed `trace_id` is reported under a
+    safe `"<unknown>"` placeholder (see `check_provenance`), not whatever broken value (an
+    int, `None`, a duplicate of another trace's id) it actually carried — matching on that
+    value would either crash or, worse, silently let the malformed-identifier trace right
+    back into `accepted` because its real value never matches the placeholder. Callers that
+    need the accepted traces (e.g. `manifest.py`) must use this function's `accepted` return
+    value directly, not re-filter `traces` against `report["excluded"]`.
+    """
     accepted: list[dict[str, Any]] = []
     issues: list[ProvenanceIssue] = []
     if not traces:
@@ -251,10 +265,21 @@ def build_provenance_report(traces: list[dict[str, Any]]) -> dict[str, Any]:
         else:
             issues.append(issue)
 
-    return {
+    report = {
         "total_input_traces": len(traces),
         "accepted_count": len(accepted),
         "excluded_count": len(issues),
         "excluded": [i.to_dict() for i in issues],
         "release_clean": len(issues) == 0,
     }
+    return accepted, report
+
+
+def build_provenance_report(traces: list[dict[str, Any]]) -> dict[str, Any]:
+    """Report-only convenience wrapper around `partition_traces`, kept for callers that only
+    need the report and not the accepted traces themselves. Any caller that also needs the
+    accepted traces (e.g. to build a manifest) must call `partition_traces` directly and use
+    its `accepted` return value — see that function's docstring for why re-deriving accepted
+    traces from this report's `excluded` list by matching on `trace_id` is unsafe."""
+    _, report = partition_traces(traces)
+    return report

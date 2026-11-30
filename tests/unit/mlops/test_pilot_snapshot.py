@@ -19,6 +19,7 @@ import copy
 import json
 import sys
 import tempfile
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC
 from pathlib import Path
@@ -702,6 +703,64 @@ def test_malformed_identifier_rejected_before_accepted_manifest_or_registry_reco
         stored_ids = {t["trace_id"] for t in stored["traces"]}
         assert poisoned[0]["trace_id"] not in stored_ids
         assert poisoned[1]["trace_id"] not in stored_ids
+
+
+@pytest.mark.parametrize(
+    "poison",
+    [
+        pytest.param(lambda t: t.__setitem__("trace_id", 999), id="wrong-type-int"),
+        pytest.param(lambda t: t.__setitem__("trace_id", "   "), id="whitespace-only"),
+        pytest.param(lambda t: t.pop("trace_id"), id="missing"),
+    ],
+)
+def test_malformed_trace_id_itself_is_rejected_before_accepted_manifest_or_registry_record(
+    query_client: FixtureQueryClient,
+    poison: Callable[[dict[str, Any]], None],
+) -> None:
+    """Regression for the specific way the old re-derivation broke: `build_pilot_manifest`
+    used to recompute "accepted" by checking whether each raw trace's own `trace_id` value
+    was absent from the excluded report's `trace_id` values. Since an excluded trace with a
+    malformed `trace_id` is reported under a safe placeholder (never the malformed value
+    itself), that value never matched — and the malformed-identifier trace silently stayed in
+    `accepted_traces`, reaching the manifest, its membership hash, and the registry. This
+    must no longer happen for any shape of malformed `trace_id`."""
+    traces = query_client.list_accepted_traces()
+    assert len(traces) >= 2
+
+    poisoned = copy.deepcopy(traces)
+    good_trace_id = poisoned[1]["trace_id"]
+    poison(poisoned[0])
+
+    class PoisonedTraceIdQueryClient(TraceQueryClient):
+        def list_accepted_traces(
+            self,
+            application_type: str | None = None,
+            limit: int = 100,
+        ) -> list[dict[str, Any]]:
+            if application_type is None:
+                return poisoned
+            return [t for t in poisoned if t["application_type"] == application_type]
+
+        def source_label(self) -> str:
+            return "POISONED_TRACE_ID_TEST_FIXTURE"
+
+    manifest = build_pilot_manifest(PoisonedTraceIdQueryClient())
+
+    assert manifest["trace_count"] == 1
+    assert manifest["traces"][0]["trace_id"] == good_trace_id
+    assert manifest["provenance_report"]["release_clean"] is False
+    assert manifest["provenance_report"]["accepted_count"] == 1
+    assert manifest["provenance_report"]["excluded_count"] == 1
+    excluded_reasons = " ".join(e["reason"] for e in manifest["provenance_report"]["excluded"])
+    assert "trace_id" in excluded_reasons
+
+    with tempfile.TemporaryDirectory() as tmp:
+        registry = SnapshotRegistry(tmp)
+        registry.register("pilot-v0.1.0", manifest)
+        stored = registry.get("pilot-v0.1.0")
+        assert stored is not None
+        assert stored["trace_count"] == 1
+        assert stored["traces"][0]["trace_id"] == good_trace_id
 
 
 def test_pilot_manifest_remains_reproducible_for_valid_identifiers(
