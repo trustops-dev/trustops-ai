@@ -57,6 +57,34 @@ REQUIRED_VERSION_FIELDS_BY_APP_TYPE = {
     "rag": {"retriever_version", "corpus_version", "index_version"},
 }
 
+# Structural contract for a single event entry — mirrors the same shape
+# `trustops_sdk.py`'s `InMemoryIngestionGate.ingest_trace()` already enforces at ingestion
+# (`events_struct_ok`), so a trace that was good enough to ingest is good enough to snapshot,
+# and a trace that wouldn't have been ingested can't sneak into the pilot dataset either.
+REQUIRED_EVENT_FIELDS = {"event_id", "sequence_number", "event_type", "timestamp", "attributes"}
+
+
+def _is_malformed_request(request: Any) -> bool:
+    """`request` must be a non-empty mapping — not missing, not `{}`, not a list/string/etc."""
+    return not isinstance(request, dict) or len(request) == 0
+
+
+def _is_malformed_events(events: Any) -> bool:
+    """`events` must be a non-empty list of well-formed event dicts: every entry is a dict
+    carrying all of `REQUIRED_EVENT_FIELDS` with a non-null value. Catches empty evidence
+    (`[]`), the wrong container type (a dict/string instead of a list), and malformed entries
+    (non-dict items, or dicts missing/blanking required event fields)."""
+    if not isinstance(events, list) or len(events) == 0:
+        return True
+    for event in events:
+        if not isinstance(event, dict):
+            return True
+        if not REQUIRED_EVENT_FIELDS.issubset(event.keys()):
+            return True
+        if any(event.get(key) in (None, "") for key in REQUIRED_EVENT_FIELDS):
+            return True
+    return False
+
 
 @dataclass
 class ProvenanceIssue:
@@ -75,10 +103,29 @@ class ProvenanceIssue:
 
 
 def check_provenance(trace: dict[str, Any]) -> ProvenanceIssue | None:
-    """Reject traces with missing or malformed provenance values."""
+    """Reject traces with missing, empty, or malformed provenance evidence."""
+    if not isinstance(trace, dict):
+        return ProvenanceIssue(
+            trace_id="<unknown>",
+            missing_top_level=["<trace>"],
+            reason=f"trace evidence is not a mapping (got {type(trace).__name__})",
+        )
+
     trace_id = str(trace.get("trace_id", "<unknown>"))
 
-    missing_top = sorted(f for f in REQUIRED_TOP_LEVEL_FIELDS if trace.get(f) in (None, "", {}))
+    # `request` and `events` need structural validation beyond simple presence (see
+    # _is_malformed_request/_is_malformed_events below), so they're excluded from this
+    # generic falsy-value check and handled explicitly.
+    structural_fields = {"request", "events"}
+    missing_top = sorted(
+        f for f in REQUIRED_TOP_LEVEL_FIELDS - structural_fields if trace.get(f) in (None, "", {})
+    )
+
+    if _is_malformed_request(trace.get("request")):
+        missing_top.append("request")
+    if _is_malformed_events(trace.get("events")):
+        missing_top.append("events")
+    missing_top = sorted(missing_top)
 
     app_type = trace.get("application_type")
     state_field = STATE_FIELD_BY_APP_TYPE.get(app_type) if isinstance(app_type, str) else None

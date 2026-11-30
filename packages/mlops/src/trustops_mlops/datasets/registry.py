@@ -15,6 +15,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .manifest import compute_membership_hash
+
 
 class SnapshotAlreadyRegisteredError(RuntimeError):
     """Raised when registering a version whose stored content differs from what's being
@@ -56,16 +58,27 @@ class SnapshotRegistry:
                 return path
             except FileExistsError:
                 existing = json.loads(path.read_text(encoding="utf-8"))
-                existing_content = (
-                    json.dumps(existing, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-                )
 
-                if existing_content != content:
+                # Identity is the *recomputed* membership hash — manifest.py's
+                # `compute_membership_hash` over the stable fields, deliberately excluding
+                # `generated_at` — not full-content string equality, and not a bare trust of
+                # whatever `membership_sha256` value happens to be sitting in either manifest.
+                # Recomputing from both sides means:
+                #   - two independent, genuinely-identical rebuilds (same data, different
+                #     `generated_at`) always converge and this re-registration succeeds
+                #     idempotently, returning the original stored record unchanged;
+                #   - any real drift in the stable content (e.g. a changed `source_label` or
+                #     `traces` list) is still caught as a conflict even if whoever built the
+                #     incoming manifest forgot to recompute its own `membership_sha256` field,
+                #     since we never trust that self-reported value for the comparison itself.
+                existing_hash = compute_membership_hash(existing)
+                incoming_hash = compute_membership_hash(manifest)
+
+                if existing_hash != incoming_hash:
                     raise SnapshotAlreadyRegisteredError(
                         f"Version {version!r} is already registered with a "
                         f"different membership_sha256 "
-                        f"({existing.get('membership_sha256')} != "
-                        f"{manifest.get('membership_sha256')}). "
+                        f"({existing_hash} != {incoming_hash}). "
                         "Snapshots are immutable once registered — "
                         "bump the version instead of overwriting."
                     ) from None

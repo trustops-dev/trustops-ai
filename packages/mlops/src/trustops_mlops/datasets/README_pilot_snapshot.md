@@ -33,10 +33,12 @@ cd packages/mlops/src/trustops_mlops/datasets
 uv run --project ../../../../.. --no-sync pytest ../../../../../tests/unit/mlops/test_pilot_snapshot.py -v
 ```
 
-18/18 passing as of this build, covering snapshot immutability, provenance, empty-evidence rejection, and manifest validation:
+38/38 passing as of this build, covering snapshot immutability, provenance, empty-evidence rejection, manifest validation, idempotent re-registration, and structural evidence validation:
 - reproducibility (same inputs -> same membership + same `membership_sha256`)
 - missing-provenance exclusion (never silently included)
 - manifest validation (real trace IDs, full `versions` lineage, no ground-truth leakage)
+- idempotent re-registration (identical rebuild succeeds; content drift under same version is rejected; concurrent identical registrations converge; concurrent conflicting registrations preserve one complete record)
+- structural evidence validation (`request` must be a non-empty dict; `events` must be a non-empty list of well-formed event dicts; non-mapping traces are rejected cleanly)
 
 ## Files
 
@@ -47,8 +49,8 @@ uv run --project ../../../../.. --no-sync pytest ../../../../../tests/unit/mlops
 | `manifest.py` | Builds the manifest: selection, ground-truth-isolation projection, lineage capture, `membership_sha256` |
 | `registry.py` | Immutable version registry — rejects content drift under an existing version |
 | `build_pilot_snapshot.py` | The one-command CLI described above |
-| `tests/unit/mlops/test_pilot_snapshot.py` | 18 unit tests covering snapshot generation, provenance, immutability, and validation |
-| `_schema_ref/` | Local copies of `updated_schemas_v18.md` and `validate_s1_01_schema_v1_11.py`, same ones already independently verified (113/113, 2,788 assertions) — kept here only as the fixture data source, not re-imported/re-run by this package |
+| `tests/unit/mlops/test_pilot_snapshot.py` | 38 unit tests covering snapshot generation, provenance, idempotent re-registration, structural evidence validation, and manifest/registry integration |
+| `_schema_ref/` | Local copy of `updated_schemas_v18.md`, same one already independently verified (113/113, 2,788 assertions) — kept here only as the fixture data source, not re-imported/re-run by this package |
 
 ## Pilot manifest generation result
 

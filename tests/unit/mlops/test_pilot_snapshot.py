@@ -336,6 +336,269 @@ def test_registry_concurrent_registration_is_immutable(
         }
 
 
+# --- registry: idempotent re-registration (Nour's review finding #1) -----------------------
+
+
+def test_registry_first_registration_succeeds(
+    query_client: FixtureQueryClient,
+) -> None:
+    manifest = build_pilot_manifest(query_client)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        registry = SnapshotRegistry(tmp)
+        path = registry.register("pilot-v0.1.0", manifest)
+
+        assert path.exists()
+        stored = registry.get("pilot-v0.1.0")
+        assert stored is not None
+        assert stored["membership_sha256"] == manifest["membership_sha256"]
+
+
+def test_registry_identical_rebuild_reregisters_idempotently_without_replacing_record(
+    query_client: FixtureQueryClient,
+) -> None:
+    """A genuine re-run of the same build (same underlying data, different `generated_at`,
+    per SCOPE's reproducibility requirement) must succeed, not raise, and must not replace the
+    originally-stored record — `generated_at` must stay whatever it was on first registration."""
+    from datetime import datetime, timedelta
+
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+    t1 = t0 + timedelta(days=30)
+
+    first_build = build_pilot_manifest(query_client, generated_at=t0)
+    second_build = build_pilot_manifest(query_client, generated_at=t1)
+
+    assert first_build["generated_at"] != second_build["generated_at"]
+    assert first_build["membership_sha256"] == second_build["membership_sha256"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        registry = SnapshotRegistry(tmp)
+        registry.register("pilot-v0.1.0", first_build)
+
+        # Must not raise — this is the exact idempotent-rebuild case Nour flagged.
+        path = registry.register("pilot-v0.1.0", second_build)
+
+        assert registry.list_versions() == ["pilot-v0.1.0"]
+        stored = registry.get("pilot-v0.1.0")
+        assert stored is not None
+        assert stored["generated_at"] == first_build["generated_at"]
+        assert path == registry._path_for("pilot-v0.1.0")
+
+
+def test_registry_changed_membership_under_same_version_is_rejected(
+    query_client: FixtureQueryClient,
+) -> None:
+    manifest = build_pilot_manifest(query_client)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        registry = SnapshotRegistry(tmp)
+        registry.register("pilot-v0.1.0", manifest)
+
+        drifted = copy.deepcopy(manifest)
+        drifted["traces"].pop()
+        drifted["membership_sha256"] = compute_membership_hash(drifted)
+
+        with pytest.raises(SnapshotAlreadyRegisteredError):
+            registry.register("pilot-v0.1.0", drifted)
+
+        # The original record is preserved untouched, not overwritten by the rejected attempt.
+        stored = registry.get("pilot-v0.1.0")
+        assert stored is not None
+        assert stored["membership_sha256"] == manifest["membership_sha256"]
+
+
+def test_registry_concurrent_identical_registrations_converge_on_one_record(
+    query_client: FixtureQueryClient,
+) -> None:
+    """Several threads racing to register byte-for-byte-equivalent (same membership) rebuilds
+    of the same version must all succeed and converge on a single stored record."""
+    from datetime import datetime, timedelta
+
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    builds = [
+        build_pilot_manifest(query_client, generated_at=base + timedelta(seconds=i))
+        for i in range(4)
+    ]
+    hashes = {b["membership_sha256"] for b in builds}
+    assert len(hashes) == 1, "fixture setup assumption: all builds share identical membership"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        registry = SnapshotRegistry(tmp)
+        barrier = Barrier(len(builds))
+
+        def register_snapshot(candidate: dict[str, Any]) -> str:
+            barrier.wait()
+            registry.register("pilot-v0.1.0", candidate)
+            return "registered"
+
+        with ThreadPoolExecutor(max_workers=len(builds)) as executor:
+            results = [r.result() for r in [executor.submit(register_snapshot, b) for b in builds]]
+
+        # None of the concurrent identical registrations raised — they all converge.
+        assert results == ["registered"] * len(builds)
+        assert registry.list_versions() == ["pilot-v0.1.0"]
+        stored = registry.get("pilot-v0.1.0")
+        assert stored is not None
+        assert stored["membership_sha256"] in hashes
+
+
+def test_registry_concurrent_conflicting_registrations_preserve_one_complete_record(
+    query_client: FixtureQueryClient,
+) -> None:
+    manifest = build_pilot_manifest(query_client)
+
+    first_manifest = copy.deepcopy(manifest)
+    second_manifest = copy.deepcopy(manifest)
+    second_manifest["traces"].pop()
+    second_manifest["membership_sha256"] = compute_membership_hash(second_manifest)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        registry = SnapshotRegistry(tmp)
+        barrier = Barrier(2)
+
+        def register_snapshot(candidate: dict[str, Any]) -> str:
+            barrier.wait()
+            try:
+                registry.register("pilot-v0.1.0", candidate)
+                return "registered"
+            except SnapshotAlreadyRegisteredError:
+                return "rejected"
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(register_snapshot, first_manifest)
+            second = executor.submit(register_snapshot, second_manifest)
+            results = [first.result(), second.result()]
+
+        assert results.count("registered") == 1
+        assert results.count("rejected") == 1
+
+        stored = registry.get("pilot-v0.1.0")
+        assert stored is not None
+        # One complete, valid record survives — never a partial/corrupted write.
+        assert stored["membership_sha256"] in {
+            first_manifest["membership_sha256"],
+            second_manifest["membership_sha256"],
+        }
+        assert "traces" in stored and isinstance(stored["traces"], list)
+
+
+# --- provenance: empty/malformed trace evidence structural validation (Nour's finding #2) --
+
+
+def test_trace_missing_request_is_excluded(query_client: FixtureQueryClient) -> None:
+    traces = query_client.list_accepted_traces()
+    broken = copy.deepcopy(traces[0])
+    del broken["request"]
+
+    issue = check_provenance(broken)
+    assert issue is not None
+    assert "request" in issue.missing_top_level
+
+
+@pytest.mark.parametrize(
+    "bad_request",
+    [{}, [], "not-a-dict", None, 42],
+    ids=["empty-dict", "wrong-type-list", "wrong-type-str", "null", "wrong-type-int"],
+)
+def test_trace_with_empty_or_malformed_request_is_excluded(
+    query_client: FixtureQueryClient, bad_request: Any
+) -> None:
+    traces = query_client.list_accepted_traces()
+    broken = copy.deepcopy(traces[0])
+    broken["request"] = bad_request
+
+    issue = check_provenance(broken)
+    assert issue is not None
+    assert "request" in issue.missing_top_level
+
+
+@pytest.mark.parametrize(
+    "bad_events",
+    [[], {}, "not-a-list", None, [{"only": "wrong-shape"}], ["not-a-dict-entry"]],
+    ids=[
+        "empty-list",
+        "wrong-type-dict",
+        "wrong-type-str",
+        "null",
+        "entry-missing-required-fields",
+        "entry-not-a-dict",
+    ],
+)
+def test_trace_with_empty_or_malformed_events_is_excluded(
+    query_client: FixtureQueryClient, bad_events: Any
+) -> None:
+    traces = query_client.list_accepted_traces()
+    broken = copy.deepcopy(traces[0])
+    broken["events"] = bad_events
+
+    issue = check_provenance(broken)
+    assert issue is not None
+    assert "events" in issue.missing_top_level
+
+
+def test_event_entry_with_blank_required_field_is_excluded(
+    query_client: FixtureQueryClient,
+) -> None:
+    traces = query_client.list_accepted_traces()
+    broken = copy.deepcopy(traces[0])
+    broken["events"][0]["event_id"] = ""
+
+    issue = check_provenance(broken)
+    assert issue is not None
+    assert "events" in issue.missing_top_level
+
+
+def test_non_mapping_trace_is_rejected_not_crashed_on() -> None:
+    bad_traces: list[Any] = [None, [], "not-a-trace", 42]
+    for bad_trace in bad_traces:
+        issue = check_provenance(bad_trace)
+        assert issue is not None
+        assert issue.reason
+
+
+def test_rejected_evidence_cannot_produce_an_accepted_manifest_or_registry_record(
+    query_client: FixtureQueryClient,
+) -> None:
+    """End-to-end: a trace with malformed/empty evidence must never make it into
+    `build_pilot_manifest`'s accepted traces, and therefore can never reach the registry."""
+    traces = query_client.list_accepted_traces()
+    assert len(traces) >= 2
+
+    poisoned = copy.deepcopy(traces)
+    poisoned[0]["events"] = []  # empty evidence
+    poisoned[1]["request"] = {}  # empty evidence
+
+    class PoisonedQueryClient(TraceQueryClient):
+        def list_accepted_traces(
+            self,
+            application_type: str | None = None,
+            limit: int = 100,
+        ) -> list[dict[str, Any]]:
+            if application_type is None:
+                return poisoned
+            return [t for t in poisoned if t["application_type"] == application_type]
+
+        def source_label(self) -> str:
+            return "POISONED_TEST_FIXTURE"
+
+    manifest = build_pilot_manifest(PoisonedQueryClient())
+
+    manifest_ids = {t["trace_id"] for t in manifest["traces"]}
+    assert poisoned[0]["trace_id"] not in manifest_ids
+    assert poisoned[1]["trace_id"] not in manifest_ids
+    assert manifest["provenance_report"]["release_clean"] is False
+    assert manifest["provenance_report"]["excluded_count"] >= 2
+
+    with tempfile.TemporaryDirectory() as tmp:
+        registry = SnapshotRegistry(tmp)
+        registry.register("pilot-v0.1.0", manifest)
+        stored = registry.get("pilot-v0.1.0")
+        assert stored is not None
+        stored_ids = {t["trace_id"] for t in stored["traces"]}
+        assert poisoned[0]["trace_id"] not in stored_ids
+        assert poisoned[1]["trace_id"] not in stored_ids
+
+
 def test_canonical_projection_excludes_eval_metadata_without_mutating_source(
     query_client: FixtureQueryClient,
 ) -> None:
