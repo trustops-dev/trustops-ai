@@ -78,6 +78,25 @@ const summaryOf = (trace) => ({
 
 const detailOf = (trace) => ({ ...summaryOf(trace), versions: trace.versions ?? {}, events: trace.events });
 
+// Test control: serve a trace as an API would if it did not supply certain evidence. Each entry
+// names event attributes to remove, so the dashboard can be checked against genuinely absent
+// fields rather than against fields recorded as null or empty.
+const EVIDENCE_TO_STRIP = {
+  tool_suppression: ["execution_started", "tool_dispatched", "blocking_policy_ids"],
+  tool_result: ["result_payload"],
+  retrieval: ["returned_count", "evidence_sufficiency"],
+  final_response: ["visible_citations", "claimed_actions", "runtime_correction_or_suppression_reason"],
+  model_call: ["refusal_reason"],
+  policy_check: ["evaluated_policies"],
+};
+
+const stripEvidence = (events) =>
+  events.map((event) => {
+    const attributes = { ...event.attributes };
+    for (const key of EVIDENCE_TO_STRIP[event.event_type] ?? []) delete attributes[key];
+    return { ...event, attributes };
+  });
+
 const applications = () => {
   const groups = new Map();
   for (const trace of traces) {
@@ -196,6 +215,7 @@ const server = createServer(async (request, response) => {
     const body = detailOf(trace);
     if (control.detailMode === "malformed") return json(response, 200, { trace_id: trace.trace_id });
     if (control.detailMode === "partial") body.events = [...body.events, { event_id: "broken" }, "garbage"];
+    if (control.detailMode === "strip-evidence") body.events = stripEvidence(body.events);
     return json(response, 200, body);
   }
 

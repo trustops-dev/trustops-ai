@@ -5,6 +5,14 @@ export type Attrs = Record<string, unknown>;
 export const isRecord = (value: unknown): value is Attrs =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+/**
+ * True when the field exists on the event, even if its value is null. The distinction matters:
+ * a recorded null can mean "none" (for example no refusal), while an absent field means the
+ * evidence was not supplied and must show as Unavailable.
+ */
+export const has = (attrs: Attrs | null | undefined, key: string): boolean =>
+  attrs !== null && attrs !== undefined && Object.prototype.hasOwnProperty.call(attrs, key);
+
 export const str = (value: unknown): string | null =>
   typeof value === "string" && value.length > 0 ? value : null;
 

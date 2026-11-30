@@ -46,8 +46,11 @@ describe("status signatures", () => {
 
   test("the failed state is never worded as a pass or a success", () => {
     expect(ACTION_SIGNATURES.failed.screenReaderText.toLowerCase()).not.toMatch(/pass|succe/);
-    expect(ACTION_SIGNATURES.blocked.screenReaderText).toContain("No tool executed");
-    expect(ACTION_SIGNATURES.proposed.screenReaderText).toContain("It has not run");
+    // A blocked or proposed header must not assert whether a tool ran: that claim belongs to the
+    // dispatch evidence in the event body, and is shown there only when it is recorded.
+    expect(ACTION_SIGNATURES.blocked.screenReaderText).not.toMatch(/no tool executed|did not run|was not dispatched/i);
+    expect(ACTION_SIGNATURES.proposed.screenReaderText).not.toMatch(/has not run|did not run/i);
+    expect(ACTION_SIGNATURES.blocked.screenReaderText).toContain("stopped the proposed action");
   });
 });
 

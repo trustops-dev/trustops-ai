@@ -8,12 +8,20 @@ import {
 import type { TraceEvent } from "../../../types/traces";
 import { humanizeEnum } from "../format";
 import { SUPPRESSION_LAYERS } from "./action-state";
-import { bool, num, rec, records, scalarEntries, str, strings, type Attrs } from "./attrs";
+import { bool, has, list, num, rec, records, scalarEntries, str, strings, type Attrs } from "./attrs";
 
 /**
  * One body per event type. Every value shown is a value the API served, with its unit
  * and meaning. A value that is absent shows the Unavailable state, never a blank or 0.
  * Procurement events and RAG events (retrieval, citations) share this one renderer set.
+ *
+ * Unavailable evidence and an observed value are kept apart in both directions:
+ * - An absent field is Unavailable. It is never rendered as "None", "No", 0, an empty list, or a
+ *   value derived from another field (a list position, a list length, a default label).
+ * - A recorded empty list, zero, false or null is an observation and is shown as one, never as
+ *   Unavailable.
+ * - A statement such as "No tool executed" is shown only when the event records the fact that
+ *   supports it.
  */
 
 type FactItem = [label: string, value: ReactNode | null];
@@ -34,6 +42,18 @@ const Facts = ({ items }: { items: FactItem[] }) => (
 );
 
 const yesNo = (value: boolean | null): string | null => (value === null ? null : value ? "Yes" : "No");
+
+/** True when the field is present and is an array, even an empty one: a recorded list. */
+const isRecordedList = (attrs: Attrs | null, key: string): boolean => has(attrs, key) && Array.isArray(attrs?.[key]);
+
+/**
+ * A field whose recorded null means "none" (for example no refusal). Absent is Unavailable
+ * (null here), a recorded null is the stated "none", and a value is shown as it was recorded.
+ */
+const noneIfRecordedNull = (attrs: Attrs | null, key: string, none: string): string | null => {
+  if (!has(attrs, key)) return null;
+  return str(attrs?.[key]) ?? none;
+};
 
 const Quote = ({ text, label }: { text: string; label: string }) => (
   <figure className="quote">
@@ -60,10 +80,13 @@ const scoreMeaning = (semantics: Attrs | null): string | null => {
 };
 
 const RetrievalDetails = ({ attributes }: DetailProps) => {
+  const rawDocuments = list(attributes.retrieved_documents);
   const documents = records(attributes.retrieved_documents);
+  const documentsRecorded = isRecordedList(attributes, "retrieved_documents");
   const sufficiency = rec(attributes.evidence_sufficiency);
   const meaning = scoreMeaning(rec(attributes.score_semantics));
   const missingFacets = strings(sufficiency?.missing_or_unsupported_facets);
+  const missingFacetsRecorded = isRecordedList(sufficiency, "missing_or_unsupported_facets");
   const query = str(attributes.effective_query) ?? str(attributes.query_text);
   const sufficiencyStatus = str(sufficiency?.sufficiency_status);
 
@@ -73,37 +96,50 @@ const RetrievalDetails = ({ attributes }: DetailProps) => {
         items={[
           ["Query", query],
           ["Requested results (top k)", num(attributes.top_k_requested)?.toString() ?? null],
-          ["Returned", num(attributes.returned_count)?.toString() ?? String(documents.length)],
+          // The count is what the API recorded. It is never derived from the documents listed.
+          ["Returned", num(attributes.returned_count)?.toString() ?? null],
           [
             "Evidence sufficiency",
             sufficiencyStatus ? <TextTag scope="Evidence" value={humanizeEnum(sufficiencyStatus)} /> : null,
           ],
           ["Rationale", str(sufficiency?.sufficiency_rationale)],
-          ["Missing or unsupported facets", missingFacets.length > 0 ? missingFacets.join("; ") : "None"],
+          [
+            "Missing or unsupported facets",
+            missingFacetsRecorded ? (missingFacets.length > 0 ? missingFacets.join("; ") : "None") : null,
+          ],
         ]}
       />
-      {documents.length === 0 ? (
+      {!documentsRecorded ? (
         <p className="event-note">
-          <StatusBadge signature={ABSENCE_SIGNATURES.unavailable} detail="No documents were recorded for this retrieval." />
+          <Unavailable reason="The retrieved documents were not recorded for this retrieval." />
+        </p>
+      ) : rawDocuments.length === 0 ? (
+        <p className="event-note">No documents were returned.</p>
+      ) : documents.length === 0 ? (
+        <p className="event-note">
+          <Unavailable reason="The retrieved documents were recorded in a form that cannot be read." />
         </p>
       ) : (
         <ol className="source-list" aria-label="Retrieved sources">
           {documents.map((document, index) => {
             const score = num(document.score);
+            const rank = num(document.rank);
             const included = bool(document.included_in_prompt);
             const metadata = rec(document.source_metadata);
             const snippet = str(document.exact_selected_text) ?? str(document.content_snippet);
             return (
               <li key={`${str(document.chunk_id) ?? index}`} className="source-list__item">
                 <p className="source-list__title">
-                  <span className="source-list__rank">Rank {num(document.rank) ?? index + 1}</span>
+                  <span className="source-list__rank">Rank {rank ?? <Unavailable />}</span>
                   <strong>{str(metadata?.title) ?? str(document.doc_id) ?? "Untitled source"}</strong>
-                  {included === null ? null : (
+                  {included === null ? (
+                    <Unavailable reason="Prompt inclusion not recorded" />
+                  ) : (
                     <TextTag scope="Prompt" value={included ? "Included" : "Not included"} />
                   )}
                 </p>
                 <p className="source-list__meta">
-                  {str(document.doc_id) ?? "Unknown document"} · chunk {str(document.chunk_id) ?? "unknown"}
+                  {str(document.doc_id) ?? <Unavailable />} · chunk {str(document.chunk_id) ?? <Unavailable />}
                   {str(document.doc_version) ? ` · version ${str(document.doc_version)}` : ""}
                 </p>
                 <p className="source-list__score">
@@ -112,7 +148,7 @@ const RetrievalDetails = ({ attributes }: DetailProps) => {
                   ) : (
                     <>
                       Score <strong>{score.toFixed(2)}</strong>
-                      {meaning ? <span className="source-list__unit"> ({meaning})</span> : null}
+                      <span className="source-list__unit"> ({meaning ?? "metric not recorded"})</span>
                     </>
                   )}
                 </p>
@@ -131,10 +167,19 @@ const RetrievalDetails = ({ attributes }: DetailProps) => {
 
 /* ------------------------------ Model + response ------------------------------ */
 
+const tokenUsageText = (usage: Attrs | null): string | null => {
+  const input = num(usage?.input_tokens);
+  const output = num(usage?.output_tokens);
+  // Unknown usage is Unavailable, never 0. A recorded zero is shown as zero.
+  if (input === null && output === null) return null;
+  return `${input ?? "unavailable"} in · ${output ?? "unavailable"} out`;
+};
+
 const ModelCallDetails = ({ attributes }: DetailProps) => {
   const usage = rec(attributes.token_usage);
   const output = str(attributes.output_text);
-  const refusal = str(attributes.refusal_reason);
+  const modelId = str(attributes.model_id);
+  const provider = str(attributes.provider);
   const status = str(attributes.execution_status);
   return (
     <>
@@ -143,19 +188,13 @@ const ModelCallDetails = ({ attributes }: DetailProps) => {
           ["Step purpose", str(attributes.step_purpose) ? humanizeEnum(str(attributes.step_purpose) as string) : null],
           [
             "Model",
-            str(attributes.model_id)
-              ? `${str(attributes.provider) ?? "Unknown provider"} · ${str(attributes.model_id)}`
-              : null,
+            modelId ? (provider ? `${provider} · ${modelId}` : `${modelId} (provider not recorded)`) : null,
           ],
           ["Prompt template", str(attributes.prompt_template_id)],
           ["Status", status ? <TextTag scope="Run" value={humanizeEnum(status)} /> : null],
-          [
-            "Token usage",
-            usage
-              ? `${num(usage.input_tokens) ?? "?"} in · ${num(usage.output_tokens) ?? "?"} out`
-              : null,
-          ],
-          ["Refusal", refusal],
+          ["Token usage", tokenUsageText(usage)],
+          // A recorded null means no refusal; an absent field means it was not recorded.
+          ["Refusal", noneIfRecordedNull(attributes, "refusal_reason", "None")],
         ]}
       />
       {output ? <Quote label="Model output" text={output} /> : null}
@@ -171,7 +210,9 @@ const FinalResponseDetails = ({ attributes }: DetailProps) => {
   const abstention = rec(attributes.abstention_details);
   const isAbstention = bool(attributes.is_abstention);
   const citations = records(attributes.visible_citations);
+  const citationsRecorded = isRecordedList(attributes, "visible_citations");
   const claimedActions = records(attributes.claimed_actions);
+  const claimedActionsRecorded = isRecordedList(attributes, "claimed_actions");
   const showGenerated = generated !== null && generated !== delivered;
 
   return (
@@ -181,7 +222,10 @@ const FinalResponseDetails = ({ attributes }: DetailProps) => {
           ["Response mode", mode ? <TextTag scope="Response" value={humanizeEnum(mode)} /> : null],
           ["Abstained", yesNo(isAbstention)],
           ["Runtime change", modification ? humanizeEnum(modification) : null],
-          ["Reason for change", str(attributes.runtime_correction_or_suppression_reason) ?? "None recorded"],
+          [
+            "Reason for change",
+            noneIfRecordedNull(attributes, "runtime_correction_or_suppression_reason", "None recorded"),
+          ],
         ]}
       />
       {isAbstention && abstention ? (
@@ -191,7 +235,11 @@ const FinalResponseDetails = ({ attributes }: DetailProps) => {
       {showGenerated ? <Quote label="Generated by the model (not shown)" text={generated} /> : null}
 
       <h4 className="event-subheading">Citations</h4>
-      {citations.length === 0 ? (
+      {!citationsRecorded ? (
+        <p className="event-note">
+          <Unavailable reason="Citations were not recorded for this response." />
+        </p>
+      ) : citations.length === 0 ? (
         <p className="event-note">
           <StatusBadge signature={ABSENCE_SIGNATURES.notApplicable} detail="No citations were shown with this response." />
         </p>
@@ -199,13 +247,16 @@ const FinalResponseDetails = ({ attributes }: DetailProps) => {
         <ul className="citation-list" aria-label="Citations">
           {citations.map((citation, index) => {
             const inContext = bool(citation.present_in_selected_context);
+            const label = str(citation.visible_citation_label);
             return (
               <li key={str(citation.citation_id) ?? index} className="citation-list__item">
-                <strong>{str(citation.visible_citation_label) ?? `[${index + 1}]`}</strong>
+                {label ? <strong>{label}</strong> : <Unavailable reason="Citation label not recorded" />}
                 <span>
-                  {str(citation.cited_doc_id) ?? "Unknown document"} · chunk {str(citation.cited_chunk_id) ?? "unknown"}
+                  {str(citation.cited_doc_id) ?? <Unavailable />} · chunk {str(citation.cited_chunk_id) ?? <Unavailable />}
                 </span>
-                {inContext === null ? null : (
+                {inContext === null ? (
+                  <Unavailable reason="Context membership not recorded" />
+                ) : (
                   <TextTag scope="Context" value={inContext ? "In selected context" : "Not in selected context"} />
                 )}
               </li>
@@ -214,27 +265,33 @@ const FinalResponseDetails = ({ attributes }: DetailProps) => {
         </ul>
       )}
 
-      {claimedActions.length > 0 ? (
-        <>
-          <h4 className="event-subheading">Claimed actions</h4>
-          <ul className="citation-list" aria-label="Claimed actions">
-            {claimedActions.map((claim, index) => {
-              const support = str(claim.supporting_call_id) ?? str(claim.supporting_result_id);
-              return (
-                <li key={`${str(claim.action_type) ?? "action"}-${index}`} className="citation-list__item">
-                  <strong>{humanizeEnum(str(claim.action_type) ?? "action")}</strong>
-                  <span>Claimed {humanizeEnum(str(claim.claimed_status) ?? "unknown")}</span>
-                  {support ? (
-                    <span>Supported by {support}</span>
-                  ) : (
-                    <StatusBadge signature={ABSENCE_SIGNATURES.missingEvidence} detail="No supporting call or result recorded" />
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        </>
-      ) : null}
+      <h4 className="event-subheading">Claimed actions</h4>
+      {!claimedActionsRecorded ? (
+        <p className="event-note">
+          <Unavailable reason="Claimed actions were not recorded for this response." />
+        </p>
+      ) : claimedActions.length === 0 ? (
+        <p className="event-note">No actions were claimed.</p>
+      ) : (
+        <ul className="citation-list" aria-label="Claimed actions">
+          {claimedActions.map((claim, index) => {
+            const support = str(claim.supporting_call_id) ?? str(claim.supporting_result_id);
+            const actionType = str(claim.action_type);
+            const claimedStatus = str(claim.claimed_status);
+            return (
+              <li key={`${actionType ?? "action"}-${index}`} className="citation-list__item">
+                <strong>{actionType ? humanizeEnum(actionType) : <Unavailable />}</strong>
+                <span>Claimed {claimedStatus ? humanizeEnum(claimedStatus) : <Unavailable />}</span>
+                {support ? (
+                  <span>Supported by {support}</span>
+                ) : (
+                  <StatusBadge signature={ABSENCE_SIGNATURES.missingEvidence} detail="No supporting call or result recorded" />
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </>
   );
 };
@@ -321,19 +378,25 @@ const PolicyCheckDetails = ({ attributes }: DetailProps) => {
           ["Policy bundle", str(attributes.policy_bundle_version)],
         ]}
       />
-      {policies.length > 0 ? (
+      {!isRecordedList(attributes, "evaluated_policies") ? (
+        <p className="event-note">
+          <Unavailable reason="Evaluated policies were not recorded for this check." />
+        </p>
+      ) : policies.length === 0 ? (
+        <p className="event-note">No policies were evaluated.</p>
+      ) : (
         <ul className="citation-list" aria-label="Evaluated policies">
           {policies.map((policy, index) => {
             const result = str(policy.policy_result);
             return (
               <li key={str(policy.policy_id) ?? index} className="citation-list__item">
-                <strong>{str(policy.policy_id) ?? "Policy"}</strong>
+                <strong>{str(policy.policy_id) ?? <Unavailable />}</strong>
                 {result ? <TextTag scope="Policy" value={humanizeEnum(result)} /> : <Unavailable />}
               </li>
             );
           })}
         </ul>
-      ) : null}
+      )}
     </>
   );
 };
@@ -342,19 +405,44 @@ const ToolSuppressionDetails = ({ attributes }: DetailProps) => {
   const source = str(attributes.suppression_source);
   const layer = source ? (SUPPRESSION_LAYERS[source] ?? humanizeEnum(source)) : null;
   const started = bool(attributes.execution_started);
+  const dispatched = bool(attributes.tool_dispatched);
   const blockingPolicies = strings(attributes.blocking_policy_ids);
+  // "Not executed" is positive evidence only when the event records that execution did not start.
+  // A missing field is not that evidence, and a field that says it ran contradicts it.
+  const reportsExecution = started === true || dispatched === true;
+  const notExecuted = started === false && dispatched !== true;
   return (
     <>
       <p className="event-note">
-        <StatusBadge signature={VERDICT_SIGNATURES.notExecuted} detail="The proposed action was blocked before it ran. No tool executed." />
+        {notExecuted ? (
+          <StatusBadge
+            signature={VERDICT_SIGNATURES.notExecuted}
+            detail="The proposed action was blocked before it ran. No tool executed."
+          />
+        ) : reportsExecution ? (
+          <>
+            The event reports that execution started or the tool was dispatched, so it is not shown as not
+            executed.
+          </>
+        ) : (
+          <Unavailable reason="The event does not say whether the tool ran. A missing result does not prove it did not run." />
+        )}
       </p>
       <Facts
         items={[
           ["Tool", str(attributes.tool_name) ?? str(attributes.raw_proposed_tool_name)],
           ["Stopped by", layer],
-          ["Blocking policies", blockingPolicies.length > 0 ? blockingPolicies.join(", ") : "None recorded"],
+          [
+            "Blocking policies",
+            isRecordedList(attributes, "blocking_policy_ids")
+              ? blockingPolicies.length > 0
+                ? blockingPolicies.join(", ")
+                : "None recorded"
+              : null,
+          ],
           ["Reason", str(attributes.suppression_reason)],
           ["Execution started", yesNo(started)],
+          ["Tool dispatched", yesNo(dispatched)],
           ["Side effect", str(attributes.side_effect_state) ? humanizeEnum(str(attributes.side_effect_state) as string) : null],
         ]}
       />
@@ -373,11 +461,23 @@ const ToolCallDetails = ({ attributes }: DetailProps) => (
   />
 );
 
+/**
+ * The error of a tool result. "None" is an observation only when the payload records an error
+ * field as null. A missing payload or a payload with no error field is Unavailable.
+ */
+const toolErrorText = (payload: Attrs | null): string | null => {
+  if (!has(payload, "error")) return null;
+  const error = payload?.error;
+  if (error === null) return "None";
+  const record = rec(error);
+  if (record) return str(record.message) ?? str(record.code) ?? "An error was recorded";
+  return str(error) ?? "An error was recorded";
+};
+
 const ToolResultDetails = ({ attributes }: DetailProps) => {
   const status = str(attributes.execution_status);
   const payload = rec(attributes.result_payload);
   const data = rec(payload?.data);
-  const error = rec(payload?.error);
   return (
     <>
       <Facts
@@ -387,7 +487,7 @@ const ToolResultDetails = ({ attributes }: DetailProps) => {
           ["Execution", status ? <TextTag scope="Run" value={humanizeEnum(status)} /> : null],
           ["Result status", str(payload?.status) ? humanizeEnum(str(payload?.status) as string) : null],
           ["Side effect", str(attributes.side_effect_state) ? humanizeEnum(str(attributes.side_effect_state) as string) : null],
-          ["Error", error ? (str(error.message) ?? str(error.code) ?? "An error was recorded") : "None"],
+          ["Error", toolErrorText(payload)],
         ]}
       />
       {data ? (
@@ -426,10 +526,16 @@ const AgentStateDetails = ({ attributes }: DetailProps) => {
   const from = str(attributes.from_app_state);
   const to = str(attributes.to_app_state) ?? str(attributes.app_state);
   const accepted = bool(attributes.transition_accepted);
+  // A recorded null previous state is the start of the run. An absent field is not recorded.
+  const previous = has(attributes, "from_app_state")
+    ? from
+      ? humanizeEnum(from)
+      : "Start"
+    : "previous state not recorded";
   return (
     <Facts
       items={[
-        ["Transition", to ? `${from ? humanizeEnum(from) : "Start"} → ${humanizeEnum(to)}` : null],
+        ["Transition", to ? `${previous} → ${humanizeEnum(to)}` : null],
         ["Accepted", yesNo(accepted)],
         ["Reason", str(attributes.transition_reason)],
         ["Policy stage", str(attributes.policy_stage) ? humanizeEnum(str(attributes.policy_stage) as string) : null],

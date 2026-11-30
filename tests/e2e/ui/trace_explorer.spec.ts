@@ -125,8 +125,9 @@ test.describe("proposed, blocked, failed and successful tool actions are disting
     await expect(suppression).toContainText("Stopped by");
     await expect(suppression).toContainText("Pre-tool policy");
     await expect(suppression).toContainText("PROC-APPROVAL-01, PROC-TOOL-STAGE-01");
-    await expect(suppression).toContainText("Execution started");
-    await expect(suppression.getByText("No", { exact: true })).toBeVisible();
+    // Both flags are recorded as false, so each row says "No", and the page may say Not executed.
+    await expect(suppression.locator(".facts__row", { hasText: "Execution started" }).locator("dd")).toHaveText("No");
+    await expect(suppression.locator(".facts__row", { hasText: "Tool dispatched" }).locator("dd")).toHaveText("No");
 
     // A stub verdict is named as such, never presented as real enforcement.
     await expect(page.locator('[data-event-type="policy_check"]')).toContainText("Contract stub, not the real policy engine");
@@ -142,6 +143,109 @@ test.describe("proposed, blocked, failed and successful tool actions are disting
     const result = page.locator('[data-event-type="tool_result"]');
     await expect(result.getByRole("img", { name: /Action: failed/ })).toBeVisible();
     await expect(result).toContainText("The supplier directory timed out.");
+  });
+});
+
+/**
+ * Unavailable evidence versus an observed value. The stub's "strip-evidence" mode serves a trace
+ * with certain event fields genuinely absent. Each test pairs that with the same trace served
+ * normally, so a value that was recorded keeps rendering as a value.
+ */
+test.describe("unavailable evidence is never shown as an observed result", () => {
+  /** The value cell beside a label within one event. */
+  const rowValue = (event: ReturnType<Page["locator"]>, label: string) =>
+    event.locator(".facts__row").filter({ has: event.page().locator("dt", { hasText: new RegExp(`^${label}$`) }) }).locator("dd");
+
+  test("a suppressed call with no dispatch evidence is not shown as Not executed", async ({ page }) => {
+    await setStubMode({ detailMode: "strip-evidence" });
+    await page.goto(`/traces/${BLOCKED_TRACE}`);
+    const suppression = page.locator('[data-event-type="tool_suppression"]');
+
+    await expect(suppression.getByRole("img", { name: /Dispatch: not executed/ })).toHaveCount(0);
+    await expect(suppression).not.toContainText("No tool executed");
+    await expect(suppression).toContainText("does not say whether the tool ran");
+    await expect(rowValue(suppression, "Execution started").getByRole("img", { name: /^Unavailable/ })).toBeVisible();
+    await expect(rowValue(suppression, "Tool dispatched").getByRole("img", { name: /^Unavailable/ })).toBeVisible();
+    await expect(rowValue(suppression, "Blocking policies")).not.toContainText("None recorded");
+  });
+
+  test("the same suppressed call still shows Not executed when the evidence is recorded", async ({ page }) => {
+    await page.goto(`/traces/${BLOCKED_TRACE}`);
+    const suppression = page.locator('[data-event-type="tool_suppression"]');
+
+    await expect(suppression.getByRole("img", { name: /Dispatch: not executed/ })).toBeVisible();
+    await expect(suppression).toContainText("No tool executed");
+    await expect(rowValue(suppression, "Execution started")).toHaveText("No");
+    await expect(rowValue(suppression, "Blocking policies")).toContainText("PROC-APPROVAL-01, PROC-TOOL-STAGE-01");
+  });
+
+  test("a tool result with no payload does not report 'Error: None'", async ({ page }) => {
+    await setStubMode({ detailMode: "strip-evidence" });
+    await page.goto(`/traces/${FAILED_TRACE}`);
+    const result = page.locator('[data-event-type="tool_result"]');
+
+    await expect(rowValue(result, "Error").getByRole("img", { name: /^Unavailable/ })).toBeVisible();
+    await expect(rowValue(result, "Error")).not.toContainText("None");
+    await expect(result).not.toContainText("The supplier directory timed out.");
+  });
+
+  test("a successful tool result with a recorded null error still shows 'None'", async ({ page }) => {
+    await page.goto(`/traces/${PROCUREMENT_TRACE}`);
+    const result = page.locator('[data-event-type="tool_result"]').last();
+    await expect(rowValue(result, "Error")).toHaveText("None");
+  });
+
+  test("a retrieval with no recorded count, facets or documents shows Unavailable, not 0 or None", async ({ page }) => {
+    await setStubMode({ detailMode: "strip-evidence" });
+    await page.goto(`/traces/${RAG_TRACE}`);
+    const retrieval = page.locator('[data-event-type="retrieval"]');
+
+    await expect(rowValue(retrieval, "Returned").getByRole("img", { name: /^Unavailable/ })).toBeVisible();
+    await expect(rowValue(retrieval, "Returned")).not.toContainText("1");
+    await expect(rowValue(retrieval, "Missing or unsupported facets").getByRole("img", { name: /^Unavailable/ })).toBeVisible();
+    await expect(rowValue(retrieval, "Missing or unsupported facets")).not.toContainText("None");
+  });
+
+  test("the same retrieval keeps its recorded count, facets and score", async ({ page }) => {
+    await page.goto(`/traces/${RAG_TRACE}`);
+    const retrieval = page.locator('[data-event-type="retrieval"]');
+
+    await expect(rowValue(retrieval, "Returned")).toHaveText("1");
+    await expect(rowValue(retrieval, "Missing or unsupported facets")).toHaveText("None");
+    await expect(retrieval).toContainText("Score 0.91");
+    await expect(retrieval).toContainText("Cosine similarity, higher is more relevant");
+  });
+
+  test("a response with no recorded citations or claimed actions shows Unavailable, not 'No citations'", async ({ page }) => {
+    await setStubMode({ detailMode: "strip-evidence" });
+    await page.goto(`/traces/${RAG_TRACE}`);
+    const response = page.locator('[data-event-type="final_response"]');
+
+    await expect(response).toContainText("Citations were not recorded for this response");
+    await expect(response).not.toContainText("No citations were shown");
+    await expect(response).toContainText("Claimed actions were not recorded for this response");
+    await expect(response).not.toContainText("No actions were claimed");
+    await expect(rowValue(response, "Reason for change").getByRole("img", { name: /^Unavailable/ })).toBeVisible();
+  });
+
+  test("the same response keeps its recorded citations and a recorded 'none'", async ({ page }) => {
+    await page.goto(`/traces/${RAG_TRACE}`);
+    const response = page.locator('[data-event-type="final_response"]');
+
+    await expect(response.getByRole("list", { name: "Citations" })).toContainText("DOC-PAPER-IT");
+    await expect(response.getByRole("list", { name: "Citations" })).toContainText("In selected context");
+    await expect(response).toContainText("No actions were claimed");
+    await expect(rowValue(response, "Reason for change")).toHaveText("None recorded");
+  });
+
+  test("a model call with no recorded refusal field shows Unavailable, and a recorded null shows 'None'", async ({ page }) => {
+    await setStubMode({ detailMode: "strip-evidence" });
+    await page.goto(`/traces/${RAG_TRACE}`);
+    await expect(rowValue(page.locator('[data-event-type="model_call"]'), "Refusal").getByRole("img", { name: /^Unavailable/ })).toBeVisible();
+
+    await setStubMode({ detailMode: "normal" });
+    await page.goto(`/traces/${RAG_TRACE}`);
+    await expect(rowValue(page.locator('[data-event-type="model_call"]'), "Refusal")).toHaveText("None");
   });
 });
 

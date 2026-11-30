@@ -32,7 +32,7 @@ export const ACTION_SIGNATURES = {
     glyph: "◇",
     outline: "dotted",
     fill: "none",
-    screenReaderText: "Action: proposed. The model asked for this tool call. It has not run",
+    screenReaderText: "Action: proposed. The model asked for this tool call. Later events show whether it ran",
   },
   blocked: {
     key: "blocked",
@@ -41,7 +41,7 @@ export const ACTION_SIGNATURES = {
     glyph: "⊣",
     outline: "heavy",
     fill: "none",
-    screenReaderText: "Action: blocked. The proposed action was stopped before it ran. No tool executed",
+    screenReaderText: "Action: blocked. A policy or guard stopped the proposed action. The event itself shows whether any tool ran",
   },
   failed: {
     key: "failed",

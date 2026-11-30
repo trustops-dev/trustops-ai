@@ -108,6 +108,33 @@ Required on each event: `event_id`, `event_type`, `sequence_number` (integer ≥
 
 An event type the dashboard has no view for shows its top-level scalar attributes. There is no raw-JSON view: what each role may see is decided by the API, and a raw dump would bypass that.
 
+### Absent versus recorded
+
+The dashboard keeps **unavailable evidence** and **observed values** apart in both directions, so the API's choice between omitting a field and sending `null`, `[]`, `0` or `false` is meaningful.
+
+- A field that is **absent** is shown as **Unavailable**. It is never shown as "None", "No", `0`, an empty list, or a value derived from another field (a list position, a list length, a default label).
+- A field that is **recorded** as an empty list, `0`, `false` or `null` is an observation and is shown as one, never as Unavailable.
+- A statement such as "No tool executed" appears only when the event records the fact that supports it.
+
+| Event | Field | Absent | Recorded |
+|---|---|---|---|
+| `tool_suppression` | `execution_started`, `tool_dispatched` | Unavailable; the page says the event does not say whether the tool ran | Both `false`: shown as **Not executed**. Either `true`: not shown as not executed |
+| `tool_suppression` | `blocking_policy_ids` | Unavailable | `[]`: "None recorded"; otherwise the list |
+| `tool_result` | `result_payload.error` | Unavailable (also when `result_payload` is absent) | `null`: "None"; otherwise the error |
+| `retrieval` | `returned_count` | Unavailable (never taken from the documents listed) | The number, including `0` |
+| `retrieval` | `retrieved_documents` | Unavailable | `[]`: "No documents were returned"; otherwise the list |
+| `retrieval` | `evidence_sufficiency.missing_or_unsupported_facets` | Unavailable | `[]`: "None"; otherwise the facets |
+| `retrieval` | `retrieved_documents[].rank`, `.included_in_prompt`, `.score` | Unavailable (a rank is never taken from the list position) | The value; a score of `0` shows as `0.00` |
+| `model_call` | `refusal_reason` | Unavailable | `null`: "None"; otherwise the reason |
+| `model_call` | `token_usage` | Unavailable (never `0`) | The numbers, including `0` |
+| `final_response` | `visible_citations` | Unavailable | `[]`: "No citations were shown"; otherwise the list |
+| `final_response` | `visible_citations[].present_in_selected_context`, `.visible_citation_label` | Unavailable | The value |
+| `final_response` | `claimed_actions` | Unavailable | `[]`: "No actions were claimed"; otherwise the list |
+| `final_response` | `runtime_correction_or_suppression_reason` | Unavailable | `null`: "None recorded"; otherwise the reason |
+| `policy_check` | `evaluated_policies` | Unavailable | `[]`: "No policies were evaluated"; otherwise the list |
+| `policy_check` | `action_verdict` | Unavailable (never shown as Allow or Block) | `ALLOW` or `BLOCK` |
+| `agent_state` | `from_app_state` | "previous state not recorded" | `null`: "Start"; otherwise the state |
+
 ### Action states
 
 The timeline marks tool activity as **Proposed**, **Blocked**, **Failed** or **Succeeded**. This reads the served status; it does not judge whether the action should have run.
