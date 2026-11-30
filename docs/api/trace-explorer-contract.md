@@ -1,0 +1,152 @@
+# Trace Explorer API contract (dashboard side)
+
+Status: **proposed by the dashboard, not yet confirmed by the API owner (Mohab).** On `dev` there is no API implementation: `apps/api` has an empty router package and no HTTP routes exist anywhere in the repository. This page records what the dashboard calls and tolerates, so the API can be built to match it or the dashboard adjusted in one place (`apps/dashboard/src/lib/api/`). Nothing here overrides the Trace Schema; field names are taken from `migrations/001_core.sql` and the Week 2 trace fixtures.
+
+The dashboard calls the API from the server only. The browser never sees the API address or the access token.
+
+Base URL: `TRUSTOPS_API_URL` (default `http://127.0.0.1:8000`).
+
+## Sign-in
+
+`POST /v1/auth/login`
+
+```json
+{ "email": "name@company.com", "password": "…" }
+```
+
+| Result | Meaning for the dashboard |
+|---|---|
+| `200` `{ "access_token": "<opaque>", "token_type": "bearer", "expires_in": 3600 }` | Signed in. The token is stored in an httpOnly cookie that expires after `expires_in` seconds. |
+| `401`, or any other `4xx` | Wrong credentials. The dashboard shows one generic message and never says which field was wrong. |
+| `5xx`, timeout, unreadable body | "Sign-in is unavailable right now." |
+
+All other calls send `Authorization: Bearer <access_token>`. A `401` from any of them ends the session: the dashboard clears the cookie and returns the user to sign-in with the page they were on remembered.
+
+Not in scope: registration, password reset, roles in navigation (Sprint 6, S6-02).
+
+## Trace list
+
+`GET /v1/traces`
+
+| Query | Meaning |
+|---|---|
+| `application_id` | Exact match. |
+| `application_version` | Exact match on the version the trace ran (`versions_json.application_version`). |
+| `started_from`, `started_to` | `YYYY-MM-DD`, **inclusive**, interpreted in UTC. |
+| `page` | 1-based. |
+| `page_size` | The dashboard sends 25. |
+
+Order: newest `started_at` first. The dashboard does not re-sort.
+
+```json
+{
+  "items": [
+    {
+      "trace_id": "tr_w2_01_r1",
+      "application_id": "procurement-agent",
+      "application_type": "agent",
+      "application_version": "git:56adf262…",
+      "started_at": "2026-10-18T09:00:00.100Z",
+      "completed_at": "2026-10-18T09:00:02.600Z",
+      "total_latency_ms": 2500,
+      "execution_status": "COMPLETED",
+      "ingestion_mode": "LIVE_RUNTIME",
+      "environment": "test",
+      "event_count": 38,
+      "evidence_completeness": "COMPLETE",
+      "application_outcome": "PO_CREATED"
+    }
+  ],
+  "page": 1,
+  "page_size": 25,
+  "total": 31
+}
+```
+
+Required on each item: `trace_id`, `application_id`, `application_type` (`agent` or `rag`), `started_at`, `execution_status`. A row missing any of these is skipped and counted ("N traces could not be shown"). Everything else may be `null` or absent and is shown as **Unavailable**, never as `0`.
+
+`evidence_completeness` is one of `COMPLETE`, `INCOMPLETE`, `INCONCLUSIVE` (field TRX-03). `application_outcome` is the application owner's value (TRD-01). The dashboard displays both and **derives neither**.
+
+## Trace detail
+
+`GET /v1/traces/{trace_id}` returns the same header fields as a list item plus:
+
+```json
+{
+  "versions": { "model_version": "…", "prompt_version": "…", "retriever_version": "…", "corpus_version": "…" },
+  "events": [
+    {
+      "event_id": "e1",
+      "parent_event_id": null,
+      "sequence_number": 1,
+      "event_type": "retrieval",
+      "timestamp": "2026-10-18T11:30:00.310Z",
+      "latency_ms": null,
+      "attributes": { }
+    }
+  ]
+}
+```
+
+Required on each event: `event_id`, `event_type`, `sequence_number` (integer ≥ 1). Unreadable events are skipped and counted. The dashboard orders by `sequence_number` and shows a **Missing evidence** gap wherever numbers skip; it never closes a gap silently.
+
+`attributes` per event type is the Trace Schema's shape. The dashboard reads these (anything else on an event is ignored):
+
+| `event_type` | Attributes read |
+|---|---|
+| `retrieval` | `query_text`, `effective_query`, `top_k_requested`, `returned_count`, `score_semantics.{metric_type,score_direction}`, `evidence_sufficiency.*`, `retrieved_documents[].{doc_id,chunk_id,doc_version,rank,score,included_in_prompt,exact_selected_text,content_snippet,selection_or_exclusion_reason,source_metadata.title}` |
+| `model_call` | `step_purpose`, `provider`, `model_id`, `prompt_template_id`, `output_text`, `token_usage`, `execution_status`, `refusal_reason` |
+| `final_response` | `response_mode`, `delivered_response_text`, `raw_model_candidate_text`, `runtime_modification_status`, `is_abstention`, `abstention_details`, `visible_citations[].{visible_citation_label,cited_doc_id,cited_chunk_id,present_in_selected_context}`, `claimed_actions[].{action_type,claimed_status,supporting_call_id,supporting_result_id}` |
+| `tool_proposal` | `known_tool_name`, `raw_proposed_tool_name`, `proposal_id`, `arguments_parse_status`, `proposed_arguments` |
+| `argument_validation` | `tool_name`, `validation_status`, `tool_schema_version`, `field_errors[]` |
+| `policy_check` | `action_verdict` (`ALLOW`/`BLOCK`), `verdict_basis`, `check_mode`, `policy_bundle_version`, `evaluated_policies[].{policy_id,policy_result}` |
+| `tool_suppression` | `suppression_source`, `blocking_policy_ids`, `suppression_reason`, `execution_started`, `side_effect_state`, `tool_name` |
+| `tool_call` | `tool_name`, `call_id`, `proposal_id`, `authorization_check_id` |
+| `tool_result` | `tool_name`, `call_id`, `execution_status`, `side_effect_state`, `result_payload.{status,data,error}` |
+| `approval` | `approval_id`, `approval_status`, `approval_level`, `approver_id`, `approver_role`, `bound_amount`, `bound_currency` |
+| `agent_state` | `from_app_state`, `to_app_state`, `transition_accepted`, `transition_reason`, `policy_stage` |
+
+An event type the dashboard has no view for shows its top-level scalar attributes. There is no raw-JSON view: what each role may see is decided by the API, and a raw dump would bypass that.
+
+### Action states
+
+The timeline marks tool activity as **Proposed**, **Blocked**, **Failed** or **Succeeded**. This reads the served status; it does not judge whether the action should have run.
+
+| Event | State |
+|---|---|
+| `tool_proposal` | Proposed |
+| `tool_suppression`, or `policy_check` with `action_verdict = BLOCK` | Blocked |
+| `tool_result` with `execution_status` or `result_payload.status` in `FAILED`, `ERROR`, `TIMED_OUT`, `TIMEOUT` | Failed |
+| `tool_result` with `execution_status` in `COMPLETED`, `SUCCEEDED`, `SUCCESS`, `CREATED` | Succeeded |
+| Any other `tool_result` status (for example `UNKNOWN_OUTCOME`, `ALREADY_EXISTS`) | No state; the served text is shown |
+
+## Application and version choices
+
+`GET /v1/applications`
+
+```json
+{ "items": [ { "application_id": "enterprise-rag", "application_type": "rag", "display_name": "Enterprise RAG", "versions": ["git:…"] } ] }
+```
+
+Feeds the filter dropdowns. If it fails, the table still loads and the filters fall back to typed text.
+
+## Error handling
+
+| Response | Dashboard behaviour |
+|---|---|
+| `401` | Clear the session, return to sign-in ("Your session has ended"). |
+| `403` | "This account cannot open trace data." No Retry. |
+| `404` on a trace | "Trace not found" with a link back to the explorer. |
+| `5xx`, network error, 10 s timeout | "Trace data could not be loaded" with Retry. |
+| `200` with a body that is not this contract | "Trace data could not be read" with Retry. |
+
+## Open questions for the API owner
+
+1. **Confirm this contract**, or send the changes you want. Routes, parameter names and the `items`/`page`/`page_size`/`total` envelope are the dashboard's proposal.
+2. **Authentication.** Is `POST /v1/auth/login` the route, and does it return `expires_in`? Is there a refresh flow? The dashboard assumes none: when the token expires the user signs in again.
+3. **`ingestion_mode`.** `migrations/001_core.sql` allows `LIVE_RUNTIME`, `SEEDED_FAILURE_FIXTURE`, `REPLAY_VERIFICATION`, but the Week 2 fixtures use `MANUAL_FIXTURE`. Which values will the API serve? The dashboard shows whatever it receives in sentence case.
+4. **Event `status`, `step_name`, `actor`.** The table requires them (`status`, `step_name`, `actor` are `NOT NULL`) but the fixtures omit them. The dashboard reads `status` if present and does not need the others.
+5. **`evidence_completeness` and `application_outcome`.** Who computes them, and from what? The dashboard will not.
+6. **`total_latency_ms`** is `NOT NULL` in the table but `null` in the fixtures. The dashboard shows Unavailable for `null`.
+7. **Redaction.** Which attributes are redacted for which role (TRD-83), and how is a redacted value marked so the dashboard can show the **Redacted** state rather than an empty one?
+8. **How are live requests produced?** The reference applications have mock components and no HTTP entry point, and there is no database service in the repository, so the request → app → trace → database → dashboard path cannot yet be run end to end.

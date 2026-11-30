@@ -63,7 +63,7 @@ All entries are inactive until their implementation PR updates this table.
 | `integration-tests.yml.template` | `API integration tests` | Standalone test stack, real migrations, integration and API suites |
 | `compose-config.yml.template` | `Compose config` | Development and standalone test Compose files with documented interpolation values |
 | `build-images.yml.template` | `Build image (component)` | Working Dockerfiles for the retained matrix rows, root `.dockerignore` |
-| `ui-e2e.yml.template` | `Browser tests` | Playwright configuration, pinned runner, working UI flow and browser tests |
+| ~~`ui-e2e.yml.template`~~ | `Browser tests` | **Activated** as `.github/workflows/ui-e2e.yml` with the Trace Explorer browser tests. It runs against the stub API, not a live backend (see `docs/operations/testing.md`). Not yet a required check: run it green on a pull request first. |
 | `abuse-case-tests.yml.template` | `Abuse-case tests` | Actual controls and security behavior tests |
 | `ai-quality-gate.yml.template` | `AI quality gate` | Evaluator, versioned cases, thresholds, and report contract |
 | `python-coverage.yml.template` | `Python coverage` | Python behavior tests, coverage dependency, source configuration, agreed threshold |
