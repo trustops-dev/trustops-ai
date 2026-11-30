@@ -51,9 +51,7 @@ from trustops_sdk.validate_s1_01_schema_v1_11 import (  # noqa: E402
     project_trace_for_inference,
 )
 
-SPEC_PATH = str(
-    MLOPS_SRC / "trustops_mlops" / "datasets" / "_schema_ref" / "updated_schemas_v18.md"
-)
+SPEC_PATH = str(REPO_ROOT / "tests" / "fixtures" / "updated_schemas_v18.md")
 
 
 @pytest.fixture()

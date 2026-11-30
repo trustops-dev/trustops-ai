@@ -14,12 +14,11 @@ Swap `get_default_query_client()` in `query_client.py` to return a configured
 ## One-command pilot build
 
 ```bash
-cd packages/mlops/src
-python3 -m trustops_mlops.datasets.build_pilot_snapshot \
-  --spec trustops_mlops/datasets/_schema_ref/updated_schemas_v18.md \
-  --version pilot-v0.1.0 \
-  --registry-dir ./_registry \
-  --out ./pilot_manifest.json
+uv run --project ../../.. --no-sync python -m trustops_mlops.datasets.build_pilot_snapshot \
+    --spec ../../../tests/fixtures/updated_schemas_v18.md \
+    --version pilot-v0.1.0 \
+    --registry-dir /tmp/trustops-pilot-registry \
+    --out ../../../datasets/manifests/pilot_manifest.json
 ```
 
 Exit 0 = clean release (no excluded traces, or `--allow-incomplete` passed). Exit 1 = provenance
@@ -51,7 +50,7 @@ uv run --project ../../../../.. --no-sync pytest ../../../../../tests/unit/mlops
 | `registry.py` | Immutable version registry — rejects content drift under an existing version |
 | `build_pilot_snapshot.py` | The one-command CLI described above |
 | `tests/unit/mlops/test_pilot_snapshot.py` | 68 unit tests covering snapshot generation, provenance, idempotent re-registration, structural evidence validation, identifier-contract validation, and manifest/registry integration |
-| `_schema_ref/` | Local copy of `updated_schemas_v18.md`, same one already independently verified (113/113, 2,788 assertions) — kept here only as the fixture data source, not re-imported/re-run by this package |
+| `tests/fixtures/updated_schemas_v18.md` | Frozen schema fixture for pilot snapshot tests and build demonstration; copied from `docs/architecture/schemas/updated_schemas_v18.md`, SHA-256 `f2784b5b7dbf23c6d9d54111ab37d51c98af3042b12c443039ded43f3532e9fd` |
 
 ## Pilot manifest generation result
 
@@ -77,8 +76,10 @@ data until S2-02 delivers the real thing.
 - Generation command, run from `packages/mlops/src`:
 
   ```bash
-  uv run --project ../../.. --no-sync python -m trustops_mlops.datasets.build_pilot_snapshot \
-    --spec trustops_mlops/datasets/_schema_ref/updated_schemas_v18.md \
-    --version pilot-v0.1.0 \
-    --registry-dir /tmp/trustops-pilot-registry \
-    --out ../../../pilot_manifest.json
+uv run --project ../../.. --no-sync python -m trustops_mlops.datasets.build_pilot_snapshot \
+  --spec ../../../tests/fixtures/updated_schemas_v18.md \
+  --version pilot-v0.1.0 \
+  --registry-dir /tmp/trustops-pilot-registry \
+  --out ../../../datasets/manifests/pilot_manifest.json
+
+  ```

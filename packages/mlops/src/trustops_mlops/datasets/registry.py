@@ -25,8 +25,8 @@ class SnapshotAlreadyRegisteredError(RuntimeError):
 
 class SnapshotRegistry:
     """Flat-file registry: one directory, one JSON file per registered version.
-    `registry_dir` mirrors where this would live under
-    `packages/mlops/src/trustops_mlops/datasets/_registry/` in the real repo."""
+    `registry_dir` defaults to an external temporary directory
+    (`/tmp/trustops-pilot-registry`) to keep generated registry files out of the source tree."""
 
     def __init__(self, registry_dir: str) -> None:
         self.registry_dir = Path(registry_dir)

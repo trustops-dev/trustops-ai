@@ -6,8 +6,8 @@ Usage:
     python3 build_pilot_snapshot.py \\
         --spec path/to/updated_schemas_v18.md \\
         --version pilot-v0.1.0 \\
-        --registry-dir ./_registry \\
-        --out ./pilot_manifest.json
+        --registry-dir /tmp/trustops-pilot-registry \\
+        --out ../../../datasets/manifests/pilot_manifest.json
 
 What it does, in order:
   1. Builds a TraceQueryClient (today: FixtureQueryClient over the frozen v1.18 schema spec;
@@ -36,8 +36,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--spec", required=True, help="Path to updated_schemas_v18.md")
     parser.add_argument("--version", required=True, help="Snapshot version tag, e.g. pilot-v0.1.0")
-    parser.add_argument("--registry-dir", default="./_registry", help="Snapshot registry directory")
-    parser.add_argument("--out", default="./pilot_manifest.json", help="Manifest output path")
+    parser.add_argument(
+        "--registry-dir",
+        default="/tmp/trustops-pilot-registry",
+        help="Snapshot registry directory",
+    )
+    parser.add_argument(
+        "--out",
+        default="../../../datasets/manifests/pilot_manifest.json",
+        help="Manifest output path",
+    )
     parser.add_argument(
         "--allow-incomplete",
         action="store_true",
