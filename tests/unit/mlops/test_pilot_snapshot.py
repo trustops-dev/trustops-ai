@@ -548,6 +548,178 @@ def test_event_entry_with_blank_required_field_is_excluded(
     assert "events" in issue.missing_top_level
 
 
+# --- Identifier contract (trace_id / application_id / schema_version / event_id) ----------
+
+
+def test_valid_identifiers_pass_unchanged(query_client: FixtureQueryClient) -> None:
+    """Valid identifiers are accepted, and the manifest carries them through exactly as
+    submitted — no normalization, truncation, or rewriting of a value that was already
+    well-formed."""
+    traces = query_client.list_accepted_traces()
+    trace = copy.deepcopy(traces[0])
+    original_trace_id = trace["trace_id"]
+    original_application_id = trace["application_id"]
+    original_schema_version = trace["schema_version"]
+    original_event_id = trace["events"][0]["event_id"]
+
+    issue = check_provenance(trace)
+    assert issue is None
+
+    manifest = build_pilot_manifest(query_client)
+    entry = next(t for t in manifest["traces"] if t["trace_id"] == original_trace_id)
+    assert entry["trace_id"] == original_trace_id
+    assert entry["schema_version"] == original_schema_version
+    # application_id isn't itself copied into the lineage entry, but confirm the source
+    # trace was never mutated by validation (identity preserved, not coerced).
+    assert trace["application_id"] == original_application_id
+    assert trace["events"][0]["event_id"] == original_event_id
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("trace_id", None),
+        ("trace_id", ""),
+        ("trace_id", "   "),
+        ("trace_id", 101),
+        ("trace_id", ["tr_proc_101"]),
+        ("application_id", None),
+        ("application_id", ""),
+        ("application_id", "   "),
+        ("application_id", 7),
+        ("application_id", "procurement_agent"),  # wrong separator, not an allowed value
+        ("application_id", "retired-app"),
+        ("schema_version", None),
+        ("schema_version", ""),
+        ("schema_version", "   "),
+        ("schema_version", 1.1),
+        ("schema_version", "not-a-version"),
+        ("schema_version", "v1.x"),
+    ],
+    ids=[
+        "trace_id-missing",
+        "trace_id-empty",
+        "trace_id-whitespace",
+        "trace_id-wrong-type-int",
+        "trace_id-wrong-type-list",
+        "application_id-missing",
+        "application_id-empty",
+        "application_id-whitespace",
+        "application_id-wrong-type-int",
+        "application_id-unlisted-format",
+        "application_id-unlisted-value",
+        "schema_version-missing",
+        "schema_version-empty",
+        "schema_version-whitespace",
+        "schema_version-wrong-type-float",
+        "schema_version-malformed-format",
+        "schema_version-malformed-suffix",
+    ],
+)
+def test_malformed_identifier_fails_with_clear_validation_error(
+    query_client: FixtureQueryClient,
+    field: str,
+    bad_value: Any,
+) -> None:
+    traces = query_client.list_accepted_traces()
+    broken = copy.deepcopy(traces[0])
+    if bad_value is None:
+        del broken[field]
+    else:
+        broken[field] = bad_value
+
+    issue = check_provenance(broken)
+
+    assert issue is not None
+    assert field in issue.missing_top_level
+    assert issue.reason  # clear, non-empty validation error
+
+
+@pytest.mark.parametrize(
+    "bad_event_id",
+    [None, "", "   ", 5, ["e1"]],
+    ids=["missing", "empty", "whitespace", "wrong-type-int", "wrong-type-list"],
+)
+def test_malformed_event_id_fails_with_clear_validation_error(
+    query_client: FixtureQueryClient,
+    bad_event_id: Any,
+) -> None:
+    traces = query_client.list_accepted_traces()
+    broken = copy.deepcopy(traces[0])
+    if bad_event_id is None:
+        del broken["events"][0]["event_id"]
+    else:
+        broken["events"][0]["event_id"] = bad_event_id
+
+    issue = check_provenance(broken)
+
+    assert issue is not None
+    assert "events" in issue.missing_top_level
+    assert issue.reason
+
+
+def test_malformed_identifier_rejected_before_accepted_manifest_or_registry_record(
+    query_client: FixtureQueryClient,
+) -> None:
+    """A trace with a malformed identifier must never reach an accepted manifest entry,
+    the membership hash, or a registered snapshot — rejected before any of those are
+    computed, not filtered out afterward."""
+    traces = query_client.list_accepted_traces()
+    assert len(traces) >= 2
+
+    poisoned = copy.deepcopy(traces)
+    poisoned[0]["application_id"] = "retired-app"  # malformed identifier, not just blank
+    poisoned[1]["schema_version"] = "   "  # whitespace-only identifier
+
+    class PoisonedIdentifierQueryClient(TraceQueryClient):
+        def list_accepted_traces(
+            self,
+            application_type: str | None = None,
+            limit: int = 100,
+        ) -> list[dict[str, Any]]:
+            if application_type is None:
+                return poisoned
+            return [t for t in poisoned if t["application_type"] == application_type]
+
+        def source_label(self) -> str:
+            return "POISONED_IDENTIFIER_TEST_FIXTURE"
+
+    manifest = build_pilot_manifest(PoisonedIdentifierQueryClient())
+
+    manifest_ids = {t["trace_id"] for t in manifest["traces"]}
+    assert poisoned[0]["trace_id"] not in manifest_ids
+    assert poisoned[1]["trace_id"] not in manifest_ids
+    assert manifest["provenance_report"]["release_clean"] is False
+    excluded_reasons = " ".join(e["reason"] for e in manifest["provenance_report"]["excluded"])
+    assert "application_id" in excluded_reasons
+    assert "schema_version" in excluded_reasons
+
+    with tempfile.TemporaryDirectory() as tmp:
+        registry = SnapshotRegistry(tmp)
+        registry.register("pilot-v0.1.0", manifest)
+        stored = registry.get("pilot-v0.1.0")
+        assert stored is not None
+        stored_ids = {t["trace_id"] for t in stored["traces"]}
+        assert poisoned[0]["trace_id"] not in stored_ids
+        assert poisoned[1]["trace_id"] not in stored_ids
+
+
+def test_pilot_manifest_remains_reproducible_for_valid_identifiers(
+    query_client: FixtureQueryClient,
+) -> None:
+    """The identifier-contract checks must not change acceptance/membership for the real
+    pilot fixture traces, which already carry valid identifiers — same membership hash
+    before and after, confirming the existing committed pilot manifest stays valid."""
+    manifest_a = build_pilot_manifest(query_client)
+    manifest_b = build_pilot_manifest(query_client)
+
+    assert manifest_a["provenance_report"]["release_clean"] is True
+    assert manifest_a["membership_sha256"] == manifest_b["membership_sha256"]
+    assert manifest_a["membership_sha256"] == (
+        "e68ebf659e5289d35ae88fbe5151298ef8723678b0ee5b6810e74dc907d6ef0b"
+    )
+
+
 def test_non_mapping_trace_is_rejected_not_crashed_on() -> None:
     bad_traces: list[Any] = [None, [], "not-a-trace", 42]
     for bad_trace in bad_traces:

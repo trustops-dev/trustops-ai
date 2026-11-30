@@ -14,6 +14,7 @@ a trace — the lineage this ticket's SCOPE item 2 asks for.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -63,6 +64,40 @@ REQUIRED_VERSION_FIELDS_BY_APP_TYPE = {
 # and a trace that wouldn't have been ingested can't sneak into the pilot dataset either.
 REQUIRED_EVENT_FIELDS = {"event_id", "sequence_number", "event_type", "timestamp", "attributes"}
 
+# --- Identifier contract -----------------------------------------------------------------
+# Per the schema spec (updated_schemas_v18.md §3): `trace_id` is a "globally unique,
+# immutable identifier" (string; UUIDv4 or a prefixed ID such as `tr_proc_...`),
+# `application_id` is a string drawn from exactly two allowed values, `schema_version` is a
+# semantic-version-shaped string (e.g. `"1.10.0-draft"`, `"1.0"`, `"v1.0"`), and `event_id`
+# is a string identifier unique within the trace. None of these is "present or absent" —
+# each has a documented type/format a value must satisfy to count as a valid identifier, and
+# a value that merely isn't `None`/`""`/`{}` (an int, a whitespace-only string, a list) can
+# still fail that contract. These checks are deliberately separate from the generic
+# presence-only falsy check below and from `_is_malformed_events`'s field-presence check:
+# they reject on failure, and never coerce or normalize a malformed value into one that
+# looks like a valid identifier — a failing value is excluded, not "fixed up".
+ALLOWED_APPLICATION_IDS = {"procurement-agent", "enterprise-rag"}
+SCHEMA_VERSION_RE = re.compile(r"^v?\d+(\.\d+){1,2}(-draft)?$")
+
+
+def _is_malformed_identifier_string(value: Any) -> bool:
+    """A required identifier must be a `str` and non-empty once surrounding whitespace is
+    stripped. Rejects a missing value (`None`), the wrong type entirely (an int, a list, a
+    dict — anything that isn't already a `str`), an empty string, and a whitespace-only
+    string (`"   "`), which the simple `value in (None, "", {})` check would let through."""
+    return not isinstance(value, str) or len(value.strip()) == 0
+
+
+def _is_malformed_application_id(value: Any) -> bool:
+    """`application_id` must additionally be one of the two documented values — any other
+    string (a typo, a stale/retired app id) is a format violation, not merely "present"."""
+    return _is_malformed_identifier_string(value) or value not in ALLOWED_APPLICATION_IDS
+
+
+def _is_malformed_schema_version(value: Any) -> bool:
+    """`schema_version` must additionally match the documented semantic-version shape."""
+    return _is_malformed_identifier_string(value) or SCHEMA_VERSION_RE.match(value) is None
+
 
 def _is_malformed_request(request: Any) -> bool:
     """`request` must be a non-empty mapping — not missing, not `{}`, not a list/string/etc."""
@@ -71,9 +106,11 @@ def _is_malformed_request(request: Any) -> bool:
 
 def _is_malformed_events(events: Any) -> bool:
     """`events` must be a non-empty list of well-formed event dicts: every entry is a dict
-    carrying all of `REQUIRED_EVENT_FIELDS` with a non-null value. Catches empty evidence
-    (`[]`), the wrong container type (a dict/string instead of a list), and malformed entries
-    (non-dict items, or dicts missing/blanking required event fields)."""
+    carrying all of `REQUIRED_EVENT_FIELDS`, with `event_id` satisfying the identifier
+    contract above and the remaining fields non-null. Catches empty evidence (`[]`), the
+    wrong container type (a dict/string instead of a list), and malformed entries (non-dict
+    items, dicts missing required event fields, or an `event_id` that is absent, blank,
+    whitespace-only, or not a string)."""
     if not isinstance(events, list) or len(events) == 0:
         return True
     for event in events:
@@ -81,7 +118,10 @@ def _is_malformed_events(events: Any) -> bool:
             return True
         if not REQUIRED_EVENT_FIELDS.issubset(event.keys()):
             return True
-        if any(event.get(key) in (None, "") for key in REQUIRED_EVENT_FIELDS):
+        if _is_malformed_identifier_string(event.get("event_id")):
+            return True
+        other_fields = REQUIRED_EVENT_FIELDS - {"event_id"}
+        if any(event.get(key) in (None, "") for key in other_fields):
             return True
     return False
 
@@ -111,20 +151,39 @@ def check_provenance(trace: dict[str, Any]) -> ProvenanceIssue | None:
             reason=f"trace evidence is not a mapping (got {type(trace).__name__})",
         )
 
-    trace_id = str(trace.get("trace_id", "<unknown>"))
+    # For the report's own `trace_id` label, never coerce a malformed value (a dict, a list,
+    # an int) into a string with `str()` — that would print a confusing label and, worse, is
+    # exactly the "normalize a malformed input into something that looks like an accepted
+    # identity" pattern this check exists to avoid. A trace_id that isn't already a valid
+    # identifier string is reported under a placeholder; the raw value is still evaluated and
+    # rejected by the identifier check below, never silently accepted or rewritten.
+    raw_trace_id = trace.get("trace_id")
+    trace_id = (
+        raw_trace_id if isinstance(raw_trace_id, str) and raw_trace_id.strip() else "<unknown>"
+    )
 
-    # `request` and `events` need structural validation beyond simple presence (see
-    # _is_malformed_request/_is_malformed_events below), so they're excluded from this
-    # generic falsy-value check and handled explicitly.
+    # `request` and `events` need structural validation beyond simple presence, and
+    # `trace_id`/`schema_version`/`application_id` need identifier-contract validation
+    # (type + non-blank +, where documented, a fixed format/allowed-value check) beyond
+    # simple presence too — see the helpers above. All five are excluded from the generic
+    # falsy-value check and handled explicitly instead.
     structural_fields = {"request", "events"}
+    identifier_fields = {"trace_id", "schema_version", "application_id"}
+    checked_explicitly = structural_fields | identifier_fields
     missing_top = sorted(
-        f for f in REQUIRED_TOP_LEVEL_FIELDS - structural_fields if trace.get(f) in (None, "", {})
+        f for f in REQUIRED_TOP_LEVEL_FIELDS - checked_explicitly if trace.get(f) in (None, "", {})
     )
 
     if _is_malformed_request(trace.get("request")):
         missing_top.append("request")
     if _is_malformed_events(trace.get("events")):
         missing_top.append("events")
+    if _is_malformed_identifier_string(trace.get("trace_id")):
+        missing_top.append("trace_id")
+    if _is_malformed_schema_version(trace.get("schema_version")):
+        missing_top.append("schema_version")
+    if _is_malformed_application_id(trace.get("application_id")):
+        missing_top.append("application_id")
     missing_top = sorted(missing_top)
 
     app_type = trace.get("application_type")
