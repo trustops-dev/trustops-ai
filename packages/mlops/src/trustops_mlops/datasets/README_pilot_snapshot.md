@@ -33,7 +33,7 @@ cd packages/mlops/src/trustops_mlops/datasets
 uv run --project ../../../../.. --no-sync pytest ../../../../../tests/unit/mlops/test_pilot_snapshot.py -v
 ```
 
-66/66 passing as of this build, covering snapshot immutability, provenance, empty-evidence rejection, manifest validation, idempotent re-registration, structural evidence validation, and identifier-contract validation:
+68/68 passing as of this build, covering snapshot immutability, provenance, empty-evidence rejection, manifest validation, idempotent re-registration, structural evidence validation, and identifier-contract validation:
 - reproducibility (same inputs -> same membership + same `membership_sha256`)
 - missing-provenance exclusion (never silently included)
 - manifest validation (real trace IDs, full `versions` lineage, no ground-truth leakage)
@@ -50,7 +50,7 @@ uv run --project ../../../../.. --no-sync pytest ../../../../../tests/unit/mlops
 | `manifest.py` | Builds the manifest: selection, ground-truth-isolation projection, lineage capture, `membership_sha256` |
 | `registry.py` | Immutable version registry — rejects content drift under an existing version |
 | `build_pilot_snapshot.py` | The one-command CLI described above |
-| `tests/unit/mlops/test_pilot_snapshot.py` | 66 unit tests covering snapshot generation, provenance, idempotent re-registration, structural evidence validation, identifier-contract validation, and manifest/registry integration |
+| `tests/unit/mlops/test_pilot_snapshot.py` | 68 unit tests covering snapshot generation, provenance, idempotent re-registration, structural evidence validation, identifier-contract validation, and manifest/registry integration |
 | `_schema_ref/` | Local copy of `updated_schemas_v18.md`, same one already independently verified (113/113, 2,788 assertions) — kept here only as the fixture data source, not re-imported/re-run by this package |
 
 ## Pilot manifest generation result

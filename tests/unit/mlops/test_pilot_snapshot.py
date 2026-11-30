@@ -668,9 +668,19 @@ def test_malformed_identifier_rejected_before_accepted_manifest_or_registry_reco
     traces = query_client.list_accepted_traces()
     assert len(traces) >= 2
 
-    poisoned = copy.deepcopy(traces)
-    poisoned[0]["application_id"] = "retired-app"  # malformed identifier, not just blank
-    poisoned[1]["schema_version"] = "   "  # whitespace-only identifier
+    # A genuinely mixed batch: the real valid traces, unmodified, plus two additional
+    # poisoned clones (distinct trace_ids) with malformed identifiers — not an all-rejected
+    # batch, so this also demonstrates a rejected trace doesn't exclude unrelated valid ones.
+    good = copy.deepcopy(traces)
+    bad_app_id = copy.deepcopy(traces[0])
+    bad_app_id["trace_id"] = traces[0]["trace_id"] + "-bad-app-id"
+    bad_app_id["application_id"] = "retired-app"  # malformed identifier, not just blank
+
+    bad_schema_version = copy.deepcopy(traces[1])
+    bad_schema_version["trace_id"] = traces[1]["trace_id"] + "-bad-schema-version"
+    bad_schema_version["schema_version"] = "   "  # whitespace-only identifier
+
+    poisoned = [*good, bad_app_id, bad_schema_version]
 
     class PoisonedIdentifierQueryClient(TraceQueryClient):
         def list_accepted_traces(
@@ -688,8 +698,9 @@ def test_malformed_identifier_rejected_before_accepted_manifest_or_registry_reco
     manifest = build_pilot_manifest(PoisonedIdentifierQueryClient())
 
     manifest_ids = {t["trace_id"] for t in manifest["traces"]}
-    assert poisoned[0]["trace_id"] not in manifest_ids
-    assert poisoned[1]["trace_id"] not in manifest_ids
+    assert manifest_ids == {t["trace_id"] for t in good}
+    assert bad_app_id["trace_id"] not in manifest_ids
+    assert bad_schema_version["trace_id"] not in manifest_ids
     assert manifest["provenance_report"]["release_clean"] is False
     excluded_reasons = " ".join(e["reason"] for e in manifest["provenance_report"]["excluded"])
     assert "application_id" in excluded_reasons
@@ -701,8 +712,9 @@ def test_malformed_identifier_rejected_before_accepted_manifest_or_registry_reco
         stored = registry.get("pilot-v0.1.0")
         assert stored is not None
         stored_ids = {t["trace_id"] for t in stored["traces"]}
-        assert poisoned[0]["trace_id"] not in stored_ids
-        assert poisoned[1]["trace_id"] not in stored_ids
+        assert stored_ids == {t["trace_id"] for t in good}
+        assert bad_app_id["trace_id"] not in stored_ids
+        assert bad_schema_version["trace_id"] not in stored_ids
 
 
 @pytest.mark.parametrize(
@@ -787,38 +799,67 @@ def test_non_mapping_trace_is_rejected_not_crashed_on() -> None:
         assert issue.reason
 
 
-def test_rejected_evidence_cannot_produce_an_accepted_manifest_or_registry_record(
+def _mixed_valid_and_rejected_query_client(
     query_client: FixtureQueryClient,
-) -> None:
-    """End-to-end: a trace with malformed/empty evidence must never make it into
-    `build_pilot_manifest`'s accepted traces, and therefore can never reach the registry."""
+) -> tuple[TraceQueryClient, list[str], list[str]]:
+    """Builds a query client returning the real fixture traces (valid, unmodified) plus two
+    additional rejected clones with distinct trace_ids (empty events / empty request) — a
+    genuinely mixed batch, not an all-rejected one. Returns (client, good_ids, bad_ids)."""
     traces = query_client.list_accepted_traces()
     assert len(traces) >= 2
+    good = copy.deepcopy(traces)
 
-    poisoned = copy.deepcopy(traces)
-    poisoned[0]["events"] = []  # empty evidence
-    poisoned[1]["request"] = {}  # empty evidence
+    bad_events = copy.deepcopy(traces[0])
+    bad_events["trace_id"] = traces[0]["trace_id"] + "-bad-events"
+    bad_events["events"] = []  # empty evidence
 
-    class PoisonedQueryClient(TraceQueryClient):
+    bad_request = copy.deepcopy(traces[1])
+    bad_request["trace_id"] = traces[1]["trace_id"] + "-bad-request"
+    bad_request["request"] = {}  # empty evidence
+
+    mixed = [*good, bad_events, bad_request]
+
+    class MixedQueryClient(TraceQueryClient):
         def list_accepted_traces(
             self,
             application_type: str | None = None,
             limit: int = 100,
         ) -> list[dict[str, Any]]:
             if application_type is None:
-                return poisoned
-            return [t for t in poisoned if t["application_type"] == application_type]
+                return mixed
+            return [t for t in mixed if t["application_type"] == application_type]
 
         def source_label(self) -> str:
-            return "POISONED_TEST_FIXTURE"
+            return "MIXED_VALID_AND_REJECTED_TEST_FIXTURE"
 
-    manifest = build_pilot_manifest(PoisonedQueryClient())
+    return (
+        MixedQueryClient(),
+        [t["trace_id"] for t in good],
+        [
+            bad_events["trace_id"],
+            bad_request["trace_id"],
+        ],
+    )
+
+
+def test_rejected_evidence_cannot_produce_an_accepted_manifest_or_registry_record(
+    query_client: FixtureQueryClient,
+) -> None:
+    """End-to-end, mixed batch: a trace with malformed/empty evidence must never make it into
+    `build_pilot_manifest`'s accepted traces, and therefore can never reach the registry —
+    while the unrelated valid traces in the same batch are still accepted (SCOPE: a rejected
+    trace must not cause an unrelated valid trace to be excluded)."""
+    mixed_client, good_ids, bad_ids = _mixed_valid_and_rejected_query_client(query_client)
+
+    manifest = build_pilot_manifest(mixed_client)
 
     manifest_ids = {t["trace_id"] for t in manifest["traces"]}
-    assert poisoned[0]["trace_id"] not in manifest_ids
-    assert poisoned[1]["trace_id"] not in manifest_ids
+    assert manifest_ids == set(good_ids)
+    for bad_id in bad_ids:
+        assert bad_id not in manifest_ids
     assert manifest["provenance_report"]["release_clean"] is False
-    assert manifest["provenance_report"]["excluded_count"] >= 2
+    assert manifest["provenance_report"]["accepted_count"] == len(good_ids)
+    assert manifest["provenance_report"]["excluded_count"] == len(bad_ids)
 
     with tempfile.TemporaryDirectory() as tmp:
         registry = SnapshotRegistry(tmp)
@@ -826,8 +867,89 @@ def test_rejected_evidence_cannot_produce_an_accepted_manifest_or_registry_recor
         stored = registry.get("pilot-v0.1.0")
         assert stored is not None
         stored_ids = {t["trace_id"] for t in stored["traces"]}
-        assert poisoned[0]["trace_id"] not in stored_ids
-        assert poisoned[1]["trace_id"] not in stored_ids
+        assert stored_ids == set(good_ids)
+        for bad_id in bad_ids:
+            assert bad_id not in stored_ids
+
+
+def test_rejected_traces_contribute_nothing_to_membership_or_hash(
+    query_client: FixtureQueryClient,
+) -> None:
+    """A rejected trace's own content must never leak into `membership_sha256` or the
+    accepted membership — only its identity and *why* it was rejected are recorded. Two
+    batches whose rejected trace has the same trace_id and the same defect (so the same
+    exclusion reason) but otherwise completely different garbage payloads must build
+    byte-identical manifests: the garbage itself never reaches anything that gets hashed."""
+    from datetime import datetime
+
+    traces = query_client.list_accepted_traces()
+
+    bad_variant_a = copy.deepcopy(traces[0])
+    bad_variant_a["trace_id"] = traces[0]["trace_id"] + "-rejected-shared-identity"
+    bad_variant_a["events"] = []
+    bad_variant_a["request"] = {"payload": "whatever garbage variant A carries"}
+
+    bad_variant_b = copy.deepcopy(traces[0])
+    bad_variant_b["trace_id"] = traces[0]["trace_id"] + "-rejected-shared-identity"
+    bad_variant_b["events"] = []
+    bad_variant_b["request"] = {"totally_different_shape": [1, 2, 3], "nested": {"x": "y"}}
+
+    class WithRejectedClient(TraceQueryClient):
+        def __init__(self, extra: dict[str, Any]) -> None:
+            self._extra = extra
+
+        def list_accepted_traces(
+            self,
+            application_type: str | None = None,
+            limit: int = 100,
+        ) -> list[dict[str, Any]]:
+            base = [t for t in traces if application_type in (None, t["application_type"])]
+            if application_type in (None, self._extra["application_type"]):
+                return [*base, self._extra]
+            return base
+
+        def source_label(self) -> str:
+            return "MIXED_VALID_AND_REJECTED_TEST_FIXTURE"
+
+    with_a = build_pilot_manifest(
+        WithRejectedClient(bad_variant_a), generated_at=datetime(2026, 1, 1, tzinfo=UTC)
+    )
+    with_b = build_pilot_manifest(
+        WithRejectedClient(bad_variant_b), generated_at=datetime(2026, 1, 1, tzinfo=UTC)
+    )
+
+    assert with_a["membership_sha256"] == with_b["membership_sha256"]
+    assert with_a["trace_count"] == with_b["trace_count"] == len(traces)
+    assert with_a["traces"] == with_b["traces"]
+
+
+def test_all_rejected_batch_refuses_to_build_an_empty_snapshot(
+    query_client: FixtureQueryClient,
+) -> None:
+    """SCOPE's documented empty-snapshot refusal must also apply when the *input* is
+    non-empty but every trace is rejected by provenance/identifier validation — not only
+    when no traces were supplied at all. A silently-produced zero-trace manifest would be
+    exactly the kind of guessed/defaulted output this module exists to prevent."""
+    traces = query_client.list_accepted_traces()
+    all_poisoned = copy.deepcopy(traces)
+    for t in all_poisoned:
+        t["events"] = []
+
+    class AllRejectedQueryClient(TraceQueryClient):
+        def list_accepted_traces(
+            self,
+            application_type: str | None = None,
+            limit: int = 100,
+        ) -> list[dict[str, Any]]:
+            if application_type is None:
+                return all_poisoned
+            return [t for t in all_poisoned if t["application_type"] == application_type]
+
+        def source_label(self) -> str:
+            return "ALL_REJECTED_TEST_FIXTURE"
+
+    with pytest.raises(ValueError, match="all trace evidence was rejected"):
+        build_pilot_manifest(AllRejectedQueryClient())
 
 
 def test_canonical_projection_excludes_eval_metadata_without_mutating_source(

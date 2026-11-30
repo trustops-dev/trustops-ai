@@ -87,6 +87,17 @@ def build_pilot_manifest(
     # into the manifest. See `partition_traces`'s docstring in provenance.py.
     accepted_traces, report = partition_traces(raw_traces)
 
+    if not accepted_traces:
+        # Same documented refusal as the "no input at all" case above: a batch where every
+        # trace was rejected by provenance/identifier validation must refuse to build an
+        # empty snapshot too, not silently produce a zero-trace manifest. The exclusion
+        # report (with each trace's own rejection reason, already paired by `partition_traces`
+        # rather than re-derived) is surfaced in the error for diagnosis.
+        raise ValueError(
+            "all trace evidence was rejected by provenance/identifier validation; refusing "
+            f"to build an empty snapshot. Exclusion report: {report['excluded']!r}"
+        )
+
     # Deterministic ordering by trace_id for stable manifest membership regardless of the
     # query client's own internal ordering. Safe now: every trace reaching this point already
     # passed the trace_id identifier-contract check, so sorting on it never sees a malformed
