@@ -6,8 +6,12 @@ Usage:
     python3 build_pilot_snapshot.py \\
         --spec path/to/updated_schemas_v18.md \\
         --version pilot-v0.1.0 \\
-        --registry-dir /tmp/trustops-pilot-registry \\
-        --out ../../../datasets/manifests/pilot_manifest.json
+        --registry-dir /tmp/trustops-pilot-registry
+        [--out path/to/manifest.json]
+
+Without --out the manifest is written to <repo root>/datasets/manifests/pilot_manifest.json,
+located from this file (not from the current working directory). An explicit --out is used
+exactly as given (relative paths resolve against the current working directory).
 
 What it does, in order:
   1. Builds a TraceQueryClient (today: FixtureQueryClient over the frozen v1.18 schema spec;
@@ -21,15 +25,36 @@ What it does, in order:
 
 Exit codes: 0 = success. 1 = provenance report not clean (and --allow-incomplete not set).
 2 = version already registered with different content (snapshot would not be immutable).
+3 = output path unusable (default repo location not found, or the output directory is missing);
+    checked before anything is registered, so a failed run leaves the registry untouched.
 """
 
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 
 from .manifest import build_pilot_manifest, write_manifest
 from .query_client import get_default_query_client
 from .registry import SnapshotAlreadyRegisteredError, SnapshotRegistry
+
+DEFAULT_MANIFEST_RELPATH = Path("datasets") / "manifests" / "pilot_manifest.json"
+
+
+def _find_repo_root() -> Path | None:
+    """Walk up from this file to the monorepo root; None when not running from a checkout
+    (e.g. an installed package), in which case callers must pass --out explicitly."""
+    for candidate in Path(__file__).resolve().parents:
+        if (candidate / "packages" / "mlops").is_dir() and (
+            candidate / "datasets" / "manifests"
+        ).is_dir():
+            return candidate
+    return None
+
+
+def default_manifest_path() -> Path | None:
+    root = _find_repo_root()
+    return None if root is None else root / DEFAULT_MANIFEST_RELPATH
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -43,8 +68,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--out",
-        default="../../../datasets/manifests/pilot_manifest.json",
-        help="Manifest output path",
+        default=None,
+        help="Manifest output path (default: <repo root>/datasets/manifests/pilot_manifest.json)",
     )
     parser.add_argument(
         "--allow-incomplete",
@@ -54,6 +79,18 @@ def main(argv: list[str] | None = None) -> int:
         "a non-empty exclusion list fails the build).",
     )
     args = parser.parse_args(argv)
+
+    # Resolve and validate the destination up front so a bad path cannot fail after the
+    # snapshot has already been registered.
+    out_path = Path(args.out) if args.out is not None else default_manifest_path()
+    if out_path is None:
+        print(
+            "ERROR: could not locate the repository root for the default output path; pass --out."
+        )
+        return 3
+    if not out_path.parent.is_dir():
+        print(f"ERROR: output directory does not exist: {out_path.parent}")
+        return 3
 
     query_client = get_default_query_client(args.spec)
     manifest = build_pilot_manifest(query_client)
@@ -77,12 +114,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {exc}")
         return 2
 
-    write_manifest(manifest, args.out)
+    write_manifest(manifest, str(out_path))
     print(
         f"Registered version={args.version!r}, trace_count={manifest['trace_count']}, "
         f"membership_sha256={manifest['membership_sha256']}"
     )
-    print(f"Manifest written to {args.out}")
+    print(f"Manifest written to {out_path}")
     return 0
 
 

@@ -33,6 +33,7 @@ MLOPS_SRC = REPO_ROOT / "packages" / "mlops" / "src"
 
 sys.path.insert(0, str(MLOPS_SRC))
 
+from trustops_mlops.datasets import build_pilot_snapshot as cli  # noqa: E402
 from trustops_mlops.datasets.manifest import (  # noqa: E402
     _trace_lineage_entry,
     build_pilot_manifest,
@@ -999,3 +1000,72 @@ def test_canonical_projection_excludes_eval_metadata_without_mutating_source(
     )
 
     assert entry["envelope_sha256"] == expected_hash
+
+
+# --- CLI output-path regression tests ------------------------------------------------------
+
+
+def _cli_args(registry_dir: Path, *extra: str) -> list[str]:
+    return [
+        "--spec",
+        SPEC_PATH,
+        "--version",
+        "pilot-v0.1.0",
+        "--registry-dir",
+        str(registry_dir),
+        *extra,
+    ]
+
+
+def test_default_manifest_path_is_repo_datasets_manifests() -> None:
+    """The real default points at <repo>/datasets/manifests/pilot_manifest.json, derived from
+    the package location and not from the current working directory."""
+    assert (
+        cli.default_manifest_path() == REPO_ROOT / "datasets" / "manifests" / "pilot_manifest.json"
+    )
+
+
+def test_cli_without_out_writes_to_default_destination_regardless_of_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_root = tmp_path / "repo"
+    (fake_root / "datasets" / "manifests").mkdir(parents=True)
+    monkeypatch.setattr(cli, "_find_repo_root", lambda: fake_root)
+    elsewhere = tmp_path / "some" / "other" / "cwd"
+    elsewhere.mkdir(parents=True)
+    monkeypatch.chdir(elsewhere)
+
+    assert cli.main(_cli_args(tmp_path / "registry")) == 0
+
+    destination = fake_root / "datasets" / "manifests" / "pilot_manifest.json"
+    assert destination.is_file()
+    assert json.loads(destination.read_text(encoding="utf-8"))["trace_count"] == 2
+    assert list(elsewhere.iterdir()) == []  # nothing written relative to the cwd
+
+
+def test_cli_explicit_out_is_honored_and_default_is_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_root = tmp_path / "repo"
+    (fake_root / "datasets" / "manifests").mkdir(parents=True)
+    monkeypatch.setattr(cli, "_find_repo_root", lambda: fake_root)
+    monkeypatch.chdir(tmp_path)
+    explicit = tmp_path / "custom.json"
+
+    assert cli.main(_cli_args(tmp_path / "registry", "--out", "custom.json")) == 0
+
+    assert explicit.is_file()
+    assert not (fake_root / "datasets" / "manifests" / "pilot_manifest.json").exists()
+
+
+def test_cli_unusable_output_path_fails_before_registering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry_dir = tmp_path / "registry"
+    missing_dir_out = tmp_path / "does-not-exist" / "m.json"
+    assert cli.main(_cli_args(registry_dir, "--out", str(missing_dir_out))) == 3
+
+    monkeypatch.setattr(cli, "_find_repo_root", lambda: None)
+    assert cli.main(_cli_args(registry_dir)) == 3
+
+    assert not list(registry_dir.glob("*.json"))  # nothing was registered

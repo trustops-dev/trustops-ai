@@ -21,6 +21,11 @@ uv run --project ../../.. --no-sync python -m trustops_mlops.datasets.build_pilo
     --out ../../../datasets/manifests/pilot_manifest.json
 ```
 
+`--out` is optional: without it the manifest is written to `datasets/manifests/pilot_manifest.json`
+at the repository root, located from the package itself, so it does not depend on the working
+directory. An explicit `--out` is used exactly as given. Exit 3 = the output path is unusable
+(checked before anything is registered).
+
 Exit 0 = clean release (no excluded traces, or `--allow-incomplete` passed). Exit 1 = provenance
 report found exclusions and the build wasn't told to allow that. Exit 2 = the version is already
 registered with *different* content — snapshots are immutable, bump the version instead.
@@ -32,7 +37,7 @@ cd packages/mlops/src/trustops_mlops/datasets
 uv run --project ../../../../.. --no-sync pytest ../../../../../tests/unit/mlops/test_pilot_snapshot.py -v
 ```
 
-68/68 passing as of this build, covering snapshot immutability, provenance, empty-evidence rejection, manifest validation, idempotent re-registration, structural evidence validation, and identifier-contract validation:
+72/72 passing as of this build (68 earlier + 4 CLI output-path regression tests), covering snapshot immutability, provenance, empty-evidence rejection, manifest validation, idempotent re-registration, structural evidence validation, and identifier-contract validation:
 - reproducibility (same inputs -> same membership + same `membership_sha256`)
 - missing-provenance exclusion (never silently included)
 - manifest validation (real trace IDs, full `versions` lineage, no ground-truth leakage)
@@ -49,7 +54,7 @@ uv run --project ../../../../.. --no-sync pytest ../../../../../tests/unit/mlops
 | `manifest.py` | Builds the manifest: selection, ground-truth-isolation projection, lineage capture, `membership_sha256` |
 | `registry.py` | Immutable version registry — rejects content drift under an existing version |
 | `build_pilot_snapshot.py` | The one-command CLI described above |
-| `tests/unit/mlops/test_pilot_snapshot.py` | 68 unit tests covering snapshot generation, provenance, idempotent re-registration, structural evidence validation, identifier-contract validation, and manifest/registry integration |
+| `tests/unit/mlops/test_pilot_snapshot.py` | 72 unit tests covering snapshot generation, CLI output-path resolution, provenance, idempotent re-registration, structural evidence validation, identifier-contract validation, and manifest/registry integration |
 | `tests/fixtures/updated_schemas_v18.md` | Frozen schema fixture for pilot snapshot tests and build demonstration; copied from `docs/architecture/schemas/updated_schemas_v18.md`, SHA-256 `f2784b5b7dbf23c6d9d54111ab37d51c98af3042b12c443039ded43f3532e9fd` |
 
 ## Pilot manifest generation result
