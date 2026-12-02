@@ -50,7 +50,7 @@ def _require_db_url() -> str:
 def pg_schema() -> Iterator[tuple[psycopg.Connection[Any], str]]:
     """Provide a connection scoped to an isolated temporary PostgreSQL schema."""
     db_url = _require_db_url()
-    schema_name = f"pg_test_{uuid.uuid4().hex[:16]}"
+    schema_name = f"test_schema_{uuid.uuid4().hex[:16]}"
     with psycopg.connect(db_url, autocommit=True) as admin_conn:
         admin_conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema_name)))
     try:
