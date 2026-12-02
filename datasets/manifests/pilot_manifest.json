@@ -1,0 +1,83 @@
+{
+  "generated_at": "2026-11-29T20:37:52.572594+00:00",
+  "manifest_schema_version": "pilot-manifest-v1",
+  "membership_sha256": "e68ebf659e5289d35ae88fbe5151298ef8723678b0ee5b6810e74dc907d6ef0b",
+  "provenance_report": {
+    "accepted_count": 2,
+    "excluded": [],
+    "excluded_count": 0,
+    "release_clean": true,
+    "total_input_traces": 2
+  },
+  "source_label": "FIXTURE:updated_schemas_v18.md:WT1+WT4",
+  "trace_count": 2,
+  "trace_count_by_application_type": {
+    "agent": 1,
+    "rag": 1
+  },
+  "traces": [
+    {
+      "application_type": "agent",
+      "envelope_sha256": "f242d7ad769acd56996aa9229d8f4fae38cc5136091f810bff697a6e81896b4e",
+      "environment": "dataset_gen",
+      "execution_status": "COMPLETED",
+      "ingestion_mode": "MANUAL_FIXTURE",
+      "schema_version": "1.10.0-draft",
+      "trace_id": "tr_proc_101",
+      "versions": {
+        "application_version": "proc_app_v1.0.0",
+        "config_digest": "sha256:4a7d1ed414474e4033ac29ccb8653d9b00000000000000000000000000000001",
+        "configured_model_id": "gemini-3.8-flash",
+        "effective_config_ref": "cfg_proc_baseline_v1",
+        "effective_parameters": {
+          "approval_threshold_usd": "5000.00",
+          "retriever_top_k": 3,
+          "temperature": 0.0
+        },
+        "model_version": "model_a",
+        "policy_bundle_version": "proc_policies_v1.0",
+        "policy_kb_version": "kb_v3",
+        "prompt_version": "proc_v5",
+        "provider": "gemini",
+        "retriever_version": "retriever_v2",
+        "returned_model_version": "gemini-3.8-flash-001",
+        "sdk_version": "trustops_sdk_v0.1.0",
+        "supplier_directory_version": "sup_dir_v1",
+        "tool_schema_version": "proc_tools_v1.0"
+      }
+    },
+    {
+      "application_type": "rag",
+      "envelope_sha256": "22a44febf49ca32f2ccde83515e506338ccc66888d948515ab838c26fc917ed9",
+      "environment": "ci_gate",
+      "execution_status": "COMPLETED",
+      "ingestion_mode": "MANUAL_FIXTURE",
+      "schema_version": "1.10.0-draft",
+      "trace_id": "tr_rag_210",
+      "versions": {
+        "application_version": "rag_app_v1.0.0",
+        "config_digest": "sha256:c4ca4238a0b923820dcc509a6f75849b00000000000000000000000000000004",
+        "configured_model_id": "gemini-3.8-flash",
+        "corpus_version": "enterprise_kb_v2",
+        "effective_config_ref": "cfg_rag_candidate_v7",
+        "effective_parameters": {
+          "max_selected_chunks_in_fixture": 2,
+          "relevance_cutoff": null,
+          "retriever_top_k": 5,
+          "temperature": 0.1
+        },
+        "embedding_model_version": "gemini-embedding-001",
+        "index_version": "kb_snap_ent_v2",
+        "model_version": "model_b",
+        "policy_bundle_version": null,
+        "policy_kb_version": "enterprise_kb_v2",
+        "prompt_version": "rag_v7_candidate",
+        "provider": "gemini",
+        "retriever_version": "retriever_v4",
+        "returned_model_version": "gemini-3.8-flash-001",
+        "sdk_version": "trustops_sdk_v0.1.0",
+        "tool_schema_version": null
+      }
+    }
+  ]
+}
