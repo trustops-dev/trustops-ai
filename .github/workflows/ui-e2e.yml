@@ -1,5 +1,5 @@
-# INACTIVE TEMPLATE: see docs/operations/workflow-activation.md.
-# Move to .github/workflows/ with a .yml extension in the implementation PR.
+# Activated with the Trace Explorer browser tests. See docs/operations/testing.md.
+# Do not make this a required check until it has run green on a pull request.
 name: Browser CI
 
 on:
