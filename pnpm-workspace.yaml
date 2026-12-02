@@ -8,6 +8,12 @@ saveExact: true
 # Reject a different package manager version instead of silently switching it.
 pmOnFail: error
 
+# cross-spawn 7.0.x has a critical Windows command-injection advisory (GHSA-ghv9-86vm-4v8m).
+# It is only reached through eslint, which still allows ^7.0.6, so pin the patched release.
+# Remove this once eslint's own dependency resolves to >=7.1.0.
+overrides:
+  cross-spawn: 7.1.2
+
 # Native support for Next.js images. Review new install scripts explicitly.
 allowBuilds:
   sharp: true
