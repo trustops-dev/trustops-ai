@@ -39,6 +39,7 @@ jobs:
           --health-retries=10
     env:
       DATABASE_URL: postgresql://trustops:trustops_ci_only@localhost:5432/trustops_test
+      PYTHONPATH: .
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,4 +65,4 @@ jobs:
           uv run --no-sync python scripts/apply_migrations.py --check
 
       - name: Run PostgreSQL migration and claim-consumption integration tests
-        run: uv run --no-sync pytest -v tests/integration/test_migrations_and_claim_consumption_postgres.py
+        run: uv run --no-sync pytest -vv --tb=short tests/integration/test_migrations_and_claim_consumption_postgres.py

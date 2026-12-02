@@ -17,6 +17,7 @@ import psycopg
 from psycopg import sql
 
 MIGRATION_FILENAME_RE = re.compile(r"^([0-9]{3}_[a-z0-9_]+)\.sql$")
+SCHEMA_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DEFAULT_MIGRATIONS_DIR = Path("migrations")
 
 CREATE_SCHEMA_MIGRATIONS_SQL = """
@@ -115,6 +116,24 @@ def strip_outer_transaction(sql_text: str) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
+def _connect(
+    database_url: str,
+    *,
+    autocommit: bool,
+    schema: str | None,
+) -> psycopg.Connection[Any]:
+    """Open a PostgreSQL connection with optional session-level search_path isolation."""
+    if schema is not None:
+        if not SCHEMA_NAME_RE.fullmatch(schema):
+            raise MigrationError(f"Invalid PostgreSQL schema name: {schema!r}")
+        return psycopg.connect(
+            database_url,
+            autocommit=autocommit,
+            options=f"-c search_path={schema}",
+        )
+    return psycopg.connect(database_url, autocommit=autocommit)
+
+
 def _set_search_path(conn: psycopg.Connection[Any], schema: str | None) -> None:
     if schema is not None:
         conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
@@ -168,7 +187,7 @@ def get_migration_status(
 ) -> dict[str, Any]:
     """Inspect applied, pending, and checksum-drifted migrations without mutating DB."""
     migrations = discover_migrations(migrations_dir)
-    with psycopg.connect(database_url, autocommit=True) as conn:
+    with _connect(database_url, autocommit=True, schema=schema) as conn:
         _set_search_path(conn, schema)
         pg_version_row = conn.execute("SELECT version()").fetchone()
         pg_version = str(pg_version_row[0]) if pg_version_row else "unknown"
@@ -215,7 +234,7 @@ def apply_migrations(
     applied_now: list[dict[str, Any]] = []
     skipped: list[str] = []
 
-    with psycopg.connect(database_url, autocommit=False) as conn:
+    with _connect(database_url, autocommit=False, schema=schema) as conn:
         _set_search_path(conn, schema)
         pg_version_row = conn.execute("SELECT version()").fetchone()
         pg_version = str(pg_version_row[0]) if pg_version_row else "unknown"

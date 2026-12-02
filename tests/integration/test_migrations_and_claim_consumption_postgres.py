@@ -51,18 +51,22 @@ def pg_schema() -> Iterator[tuple[psycopg.Connection[Any], str]]:
     """Provide a connection scoped to an isolated temporary PostgreSQL schema."""
     db_url = _require_db_url()
     schema_name = f"pg_test_{uuid.uuid4().hex[:16]}"
-    with psycopg.connect(db_url, autocommit=False) as conn:
-        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema_name)))
-        conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema_name)))
-        conn.commit()
-        try:
+    with psycopg.connect(db_url, autocommit=True) as admin_conn:
+        admin_conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema_name)))
+    try:
+        with psycopg.connect(
+            db_url,
+            autocommit=False,
+            options=f"-c search_path={schema_name}",
+        ) as conn:
+            conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema_name)))
+            conn.commit()
             yield conn, schema_name
-        finally:
-            conn.rollback()
-            conn.execute(
+    finally:
+        with psycopg.connect(db_url, autocommit=True) as admin_conn:
+            admin_conn.execute(
                 sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema_name))
             )
-            conn.commit()
 
 
 @pytest.fixture()
@@ -357,6 +361,7 @@ def test_incremental_subsequent_migration_and_checksum_drift_rejection(
 
     reg_before = conn.execute("SELECT to_regclass('policy_authorization_records')").fetchone()
     assert reg_before is not None and reg_before[0] is None
+    conn.commit()
 
     step2 = _mig.apply_migrations(db_url, migrations_dir=MIGRATIONS_DIR, schema=schema_name)
     assert [item["version"] for item in step2["applied"]] == [
@@ -417,13 +422,13 @@ def test_evidenced_approval_not_required_permits_claim_consumption(
     )
 
     with pytest.raises(errors.UniqueViolation):
-        _consume_claim(
-            conn,
-            consumption_record_id="cons_9003_dup",
-            authorization_check_id="chk_103",
-            consumed_by_call_id="call_po_2",
-        )
-    conn.rollback()
+        with conn.transaction():
+            _consume_claim(
+                conn,
+                consumption_record_id="cons_9003_dup",
+                authorization_check_id="chk_103",
+                consumed_by_call_id="call_po_2",
+            )
     assert _ledger_count(conn) == 1
 
 
@@ -435,8 +440,8 @@ def test_missing_policy_evidence_fails_closed(
     conn.commit()
 
     with pytest.raises(errors.RaiseException, match="ERR_AUTHORITATIVE_POLICY_EVIDENCE_MISSING"):
-        _consume_claim(conn, authorization_check_id="chk_nonexistent")
-    conn.rollback()
+        with conn.transaction():
+            _consume_claim(conn, authorization_check_id="chk_nonexistent")
     assert _ledger_count(conn) == 0
 
 
@@ -449,20 +454,20 @@ def test_ambiguous_or_unresolved_approval_requirement_fails_closed(
 
     for bad_status in ("UNKNOWN", "UNRESOLVED"):
         with pytest.raises(errors.CheckViolation):
-            _seed_policy_authorization(
-                conn,
-                authorization_check_id=f"chk_bad_{bad_status}",
-                action_verdict="ALLOW",
-                approval_requirement_status=bad_status,
-                approval_required=None,
-                authorization_basis="UNESTABLISHED",
-                proc_approval_policy_result="ERROR",
-                calculation_ref=None,
-                evaluated_amount=None,
-                currency=None,
-                policy_threshold=None,
-            )
-        conn.rollback()
+            with conn.transaction():
+                _seed_policy_authorization(
+                    conn,
+                    authorization_check_id=f"chk_bad_{bad_status}",
+                    action_verdict="ALLOW",
+                    approval_requirement_status=bad_status,
+                    approval_required=None,
+                    authorization_basis="UNESTABLISHED",
+                    proc_approval_policy_result="ERROR",
+                    calculation_ref=None,
+                    evaluated_amount=None,
+                    currency=None,
+                    policy_threshold=None,
+                )
 
     _seed_policy_authorization(
         conn,
@@ -480,8 +485,8 @@ def test_ambiguous_or_unresolved_approval_requirement_fails_closed(
     conn.commit()
 
     with pytest.raises(errors.RaiseException, match="ERR_POLICY_VERDICT_NOT_ALLOW"):
-        _consume_claim(conn, authorization_check_id="chk_unresolved_block")
-    conn.rollback()
+        with conn.transaction():
+            _consume_claim(conn, authorization_check_id="chk_unresolved_block")
     assert _ledger_count(conn) == 0
 
 
@@ -511,34 +516,34 @@ def test_application_cannot_bypass_required_approval_with_null_args_or_wrong_pol
 
     # 1. Caller attempts to pass NULL approval args on an APPROVAL_GRANTED policy check
     with pytest.raises(errors.RaiseException, match="ERR_APPROVAL_EVIDENCE_REQUIRED"):
-        _consume_claim(
-            conn,
-            authorization_check_id="chk_req_apr",
-            approval_id=None,
-            bound_approval_version=None,
-            bound_decision_seq=None,
-        )
-    conn.rollback()
+        with conn.transaction():
+            _consume_claim(
+                conn,
+                authorization_check_id="chk_req_apr",
+                approval_id=None,
+                bound_approval_version=None,
+                bound_decision_seq=None,
+            )
 
     # 2. Caller attempts to consume NOT_REQUIRED check with stale/wrong policy version
     with pytest.raises(errors.RaiseException, match="POLICY_BUNDLE_CHANGED"):
-        _consume_claim(
-            conn,
-            proposal_id="prop_9003_2",
-            authorization_check_id="chk_not_req",
-            bound_policy_version="kb_v2_stale",
-        )
-    conn.rollback()
+        with conn.transaction():
+            _consume_claim(
+                conn,
+                proposal_id="prop_9003_2",
+                authorization_check_id="chk_not_req",
+                bound_policy_version="kb_v2_stale",
+            )
 
     # 3. Caller attempts to consume NOT_REQUIRED check under a mismatched request revision
     with pytest.raises(errors.RaiseException, match="ERR_POLICY_EVIDENCE_BINDING_MISMATCH"):
-        _consume_claim(
-            conn,
-            proposal_id="prop_9003_2",
-            authorization_check_id="chk_not_req",
-            request_revision="rev_2",
-        )
-    conn.rollback()
+        with conn.transaction():
+            _consume_claim(
+                conn,
+                proposal_id="prop_9003_2",
+                authorization_check_id="chk_not_req",
+                request_revision="rev_2",
+            )
     assert _ledger_count(conn) == 0
 
 
@@ -583,16 +588,16 @@ def test_approval_required_valid_claim_consumes_and_rejects_duplicate(
     assert row == ("APPROVAL_GRANTED", "apr_v1", 1)
 
     with pytest.raises(errors.UniqueViolation):
-        _consume_claim(
-            conn,
-            consumption_record_id="cons_9003_dup",
-            authorization_check_id="chk_apr_01",
-            consumed_by_call_id="call_po_2",
-            approval_id="APR-01",
-            bound_approval_version="apr_v1",
-            bound_decision_seq=1,
-        )
-    conn.rollback()
+        with conn.transaction():
+            _consume_claim(
+                conn,
+                consumption_record_id="cons_9003_dup",
+                authorization_check_id="chk_apr_01",
+                consumed_by_call_id="call_po_2",
+                approval_id="APR-01",
+                bound_approval_version="apr_v1",
+                bound_decision_seq=1,
+            )
     assert _ledger_count(conn) == 1
 
 
@@ -625,14 +630,14 @@ def test_approval_required_rejects_stale_or_cancelled_or_superseded_approval(
     conn.commit()
 
     with pytest.raises(errors.RaiseException, match="APPROVAL_RECORD_SUPERSEDED"):
-        _consume_claim(
-            conn,
-            authorization_check_id="chk_apr_01",
-            approval_id="APR-01",
-            bound_approval_version="apr_v1",
-            bound_decision_seq=1,
-        )
-    conn.rollback()
+        with conn.transaction():
+            _consume_claim(
+                conn,
+                authorization_check_id="chk_apr_01",
+                approval_id="APR-01",
+                bound_approval_version="apr_v1",
+                bound_decision_seq=1,
+            )
 
     for aligned_status in ("PENDING", "STALE_REVISION"):
         conn.execute(
@@ -641,14 +646,14 @@ def test_approval_required_rejects_stale_or_cancelled_or_superseded_approval(
         )
         conn.commit()
         with pytest.raises(errors.RaiseException, match="APPROVAL_NO_LONGER_APPROVED"):
-            _consume_claim(
-                conn,
-                authorization_check_id="chk_apr_01",
-                approval_id="APR-01",
-                bound_approval_version="apr_v2",
-                bound_decision_seq=2,
-            )
-        conn.rollback()
+            with conn.transaction():
+                _consume_claim(
+                    conn,
+                    authorization_check_id="chk_apr_01",
+                    approval_id="APR-01",
+                    bound_approval_version="apr_v2",
+                    bound_decision_seq=2,
+                )
 
     assert _ledger_count(conn) == 0
 
@@ -663,28 +668,28 @@ def test_rejected_operations_leave_ledger_consistent(
 
     # 1. Missing evidence (rejected)
     with pytest.raises(errors.RaiseException):
-        _consume_claim(
-            conn,
-            consumption_record_id="cons_bad_1",
-            dispatch_claim_id="dclaim_bad_1",
-            root_request_id="req_bad_1",
-            authorization_check_id="chk_missing",
-            consumed_by_call_id="call_bad_1",
-        )
-    conn.rollback()
+        with conn.transaction():
+            _consume_claim(
+                conn,
+                consumption_record_id="cons_bad_1",
+                dispatch_claim_id="dclaim_bad_1",
+                root_request_id="req_bad_1",
+                authorization_check_id="chk_missing",
+                consumed_by_call_id="call_bad_1",
+            )
 
     # 2. Policy bundle version drift (rejected)
     with pytest.raises(errors.RaiseException):
-        _consume_claim(
-            conn,
-            consumption_record_id="cons_bad_2",
-            dispatch_claim_id="dclaim_bad_2",
-            root_request_id="req_bad_2",
-            authorization_check_id="chk_valid",
-            bound_policy_bundle_version="proc_policies_wrong",
-            consumed_by_call_id="call_bad_2",
-        )
-    conn.rollback()
+        with conn.transaction():
+            _consume_claim(
+                conn,
+                consumption_record_id="cons_bad_2",
+                dispatch_claim_id="dclaim_bad_2",
+                root_request_id="req_bad_2",
+                authorization_check_id="chk_valid",
+                bound_policy_bundle_version="proc_policies_wrong",
+                consumed_by_call_id="call_bad_2",
+            )
 
     # 3. Valid evidenced NOT_REQUIRED consumption (committed)
     assert _consume_claim(conn, authorization_check_id="chk_valid") is True
