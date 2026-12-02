@@ -47,7 +47,7 @@ export type TimelineAnalysis = {
   received: number;
   /** The highest sequence number among the events received (0 when none). */
   highestSequence: number;
-  /** How many events are shown as missing: gap sizes plus unplaced entries. */
+  /** How many events are shown as missing: gap sizes plus unplaced entries, each counted once. */
   missingCount: number;
   /** Why the state is "inconsistent". */
   inconsistency?: "count-below-highest" | "listed-but-all-present";
@@ -65,6 +65,20 @@ const toRanges = (sequences: number[]): Array<{ from: number; to: number }> => {
   }
   return ranges;
 };
+
+/**
+ * The listed events with no sequence number that are missing beyond what the gaps already show.
+ *
+ * Without a usable expected count, nothing else accounts for them, so each counts once. With one,
+ * the number of missing events is already fixed at `count - received`; the positioned gaps are
+ * part of that total, and an unplaced event can only be one of the events left over. Counting it
+ * on top of a gap that already covers it would count the same missing event twice.
+ */
+const unplacedStillMissing = (
+  unplaced: Array<string | null>,
+  deficitNotYetShown: number | null,
+): Array<string | null> =>
+  deficitNotYetShown === null ? unplaced : unplaced.slice(0, Math.max(0, deficitNotYetShown));
 
 export const analyzeTimeline = (
   events: TraceEvent[],
@@ -112,14 +126,18 @@ export const analyzeTimeline = (
     items.push(gapItem(range.from, range.to));
   }
 
-  const unplaced = listed.filter((entry) => entry.sequenceNumber === null).map((entry) => entry.eventType);
+  const positionedMissing = items.reduce(
+    (total, item) => (item.kind === "gap" ? total + (item.to - item.from + 1) : total),
+    0,
+  );
+  const unplaced = unplacedStillMissing(
+    listed.filter((entry) => entry.sequenceNumber === null).map((entry) => entry.eventType),
+    usableCount === null ? null : usableCount - events.length - positionedMissing,
+  );
   if (unplaced.length > 0) items.push({ kind: "unplaced", eventTypes: unplaced });
 
-  const missingCount = items.reduce((total, item) => {
-    if (item.kind === "gap") return total + (item.to - item.from + 1);
-    if (item.kind === "unplaced") return total + item.eventTypes.length;
-    return total;
-  }, 0);
+  // Every missing event is counted once: positioned gaps by their size, unplaced entries one each.
+  const missingCount = positionedMissing + unplaced.length;
 
   const nothingRecorded = expected.count === null && expected.missing === null;
   const base = { items, expectedCount: usableCount, received: events.length, highestSequence, missingCount };

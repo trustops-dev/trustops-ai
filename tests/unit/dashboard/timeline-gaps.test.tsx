@@ -6,6 +6,7 @@ import {
   analyzeTimeline,
   buildTimeline,
   type ExpectedEvents,
+  type TimelineItem,
 } from "../../../apps/dashboard/src/features/trace-explorer/detail/timeline";
 import type { MissingEvent, TraceDetail, TraceEvent } from "../../../apps/dashboard/src/types/traces";
 import { loadFixtureDetail } from "./helpers/trace-fixtures";
@@ -164,6 +165,152 @@ describe("a trailing gap", () => {
     const analysis = analyzeTimeline(received(1, 2, 3), { count: 2, missing: null });
     expect(analysis.state).toBe("inconsistent");
     expect(analysis.items.map((item) => item.kind)).toEqual(["event", "event", "event"]);
+  });
+});
+
+/** How many missing events the timeline items show: gap sizes plus unplaced entries. */
+const indicated = (items: TimelineItem[]): number =>
+  items.reduce((total, item) => {
+    if (item.kind === "gap") return total + (item.to - item.from + 1);
+    if (item.kind === "unplaced") return total + item.eventTypes.length;
+    return total;
+  }, 0);
+
+describe("counting missing events", () => {
+  describe("an unplaced missing event", () => {
+    test("is counted once when nothing else accounts for it", () => {
+      const analysis = analyzeTimeline(received(1, 2), { count: null, missing: [missing(null, "final_response")] });
+      expect(analysis.missingCount).toBe(1);
+      expect(analysis.items.map((item) => item.kind)).toEqual(["event", "event", "unplaced"]);
+    });
+
+    test("is counted once when the expected count already shows it as a trailing gap", () => {
+      const expected = { count: 3, missing: [missing(null, "final_response")] };
+      const analysis = analyzeTimeline(received(1, 2), expected);
+      expect(analysis.missingCount).toBe(1);
+      expect(gaps(received(1, 2), expected)).toEqual([{ from: 3, to: 3, types: undefined }]);
+      expect(analysis.items.some((item) => item.kind === "unplaced")).toBe(false);
+    });
+
+    test("is not added to a larger trailing gap from the expected count", () => {
+      const expected = { count: 4, missing: [missing(null, "final_response")] };
+      const analysis = analyzeTimeline(received(1, 2), expected);
+      expect(analysis.missingCount).toBe(2);
+      expect(analysis).toMatchObject({ state: "incomplete", expectedCount: 4, received: 2 });
+    });
+
+    test("several unplaced events are each counted once", () => {
+      const expected = { count: 5, missing: [missing(null, "tool_result"), missing(null, "final_response")] };
+      expect(analyzeTimeline(received(1, 2, 3), expected).missingCount).toBe(2);
+      expect(analyzeTimeline(received(1, 2, 3), { count: null, missing: expected.missing }).missingCount).toBe(2);
+    });
+  });
+
+  describe("internal and trailing gaps", () => {
+    test("an internal gap is counted by its size", () => {
+      expect(analyzeTimeline(received(1, 4), NOTHING_KNOWN).missingCount).toBe(2);
+    });
+
+    test("a trailing gap is counted by its size", () => {
+      expect(analyzeTimeline(received(1, 2), { count: 5, missing: null }).missingCount).toBe(3);
+    });
+
+    test("leading, internal and trailing gaps add up", () => {
+      const analysis = analyzeTimeline(received(2, 3, 6), { count: 9, missing: null });
+      expect(gaps(received(2, 3, 6), { count: 9, missing: null })).toEqual([
+        { from: 1, to: 1, types: undefined },
+        { from: 4, to: 5, types: undefined },
+        { from: 7, to: 9, types: undefined },
+      ]);
+      expect(analysis.missingCount).toBe(6);
+      expect(analysis.received + analysis.missingCount).toBe(9);
+    });
+
+    test("a gap that the list also names is counted once", () => {
+      const expected = { count: 4, missing: [missing(2, "model_call"), missing(4, "final_response")] };
+      expect(analyzeTimeline(received(1, 3), expected).missingCount).toBe(2);
+    });
+  });
+
+  describe("positioned gaps together with an unplaced event", () => {
+    test("both count when no expected count covers the unplaced one", () => {
+      const expected = { count: null, missing: [missing(2, "model_call"), missing(null, "final_response")] };
+      const analysis = analyzeTimeline(received(1, 3), expected);
+      expect(analysis.items.map((item) => item.kind)).toEqual(["event", "gap", "event", "unplaced"]);
+      expect(analysis.missingCount).toBe(2);
+    });
+
+    test("a positioned range and an unplaced event total three", () => {
+      const expected = { count: null, missing: [missing(2, "model_call"), missing(3, "tool_call"), missing(null, null)] };
+      expect(analyzeTimeline(received(1, 4), expected).missingCount).toBe(3);
+    });
+
+    test("with an expected count, the unplaced event is one of the events the gaps already show", () => {
+      const expected = { count: 6, missing: [missing(4, "tool_result"), missing(null, "final_response")] };
+      const analysis = analyzeTimeline(received(1, 3), expected);
+      // Event 2 is internal; events 4 to 6 trail. Four are missing out of six expected.
+      expect(analysis.missingCount).toBe(4);
+      expect(analysis.received + analysis.missingCount).toBe(analysis.expectedCount);
+    });
+  });
+
+  describe("a complete trace", () => {
+    test("reports zero missing events", () => {
+      const analysis = analyzeTimeline(received(1, 2, 3), { count: 3, missing: [] });
+      expect(analysis).toMatchObject({ state: "complete", missingCount: 0 });
+      expect(indicated(analysis.items)).toBe(0);
+    });
+
+    test("is not made incomplete by a listed unplaced event the count contradicts", () => {
+      const analysis = analyzeTimeline(received(1, 2, 3), { count: 3, missing: [missing(null, "final_response")] });
+      expect(analysis.missingCount).toBe(0);
+      expect(analysis.state).toBe("inconsistent");
+    });
+
+    test("shows no missing-event indicator and says all events were received", () => {
+      const trace = loadFixtureDetail("week2-v1/01-procurement-success.json");
+      render(<TraceDetailView trace={{ ...trace, eventCount: trace.events.length, missingEvents: [] }} filters={{ page: 1 }} />);
+      expect(screen.getByText(`All ${trace.events.length} expected events were received.`)).toBeVisible();
+      expect(document.querySelector(".timeline__item--gap")).toBeNull();
+    });
+  });
+
+  describe("the timeline indicators and the summary count", () => {
+    const cases: Array<[string, TraceEvent[], ExpectedEvents]> = [
+      ["no expectation", received(1, 3), NOTHING_KNOWN],
+      ["trailing gap from the count", received(1, 2), { count: 5, missing: null }],
+      ["unplaced covered by the count", received(1, 2), { count: 4, missing: [missing(null, "final_response")] }],
+      ["unplaced with no count", received(1, 2), { count: null, missing: [missing(null, null), missing(null, "x")] }],
+      ["internal, trailing and unplaced", received(1, 3), { count: 6, missing: [missing(null, "final_response")] }],
+      ["positioned and unplaced, no count", received(1, 3), { count: null, missing: [missing(2, "a"), missing(null, "b")] }],
+      ["nothing received", [], { count: 3, missing: [missing(null, "a")] }],
+    ];
+
+    test.each(cases)("%s", (_name, events, expected) => {
+      const analysis = analyzeTimeline(events, expected);
+      expect(indicated(analysis.items)).toBe(analysis.missingCount);
+    });
+
+    test("the page states the same number the gap messages describe", () => {
+      const trace = loadFixtureDetail("week2-v1/03-rag-grounded.json");
+      render(
+        <TraceDetailView
+          trace={{
+            ...trace,
+            events: [trace.events[0], trace.events[2]],
+            eventCount: 6,
+            missingEvents: [missing(null, "final_response")],
+          }}
+          filters={{ page: 1 }}
+        />,
+      );
+      // Event 2 (1) + events 4 to 6 (3) = 4 missing, out of 6 expected.
+      expect(screen.getByText("4 of 6 expected events were not received.")).toBeVisible();
+      expect(screen.getByText("Event 2 was not received. Whether that step ran is unknown.")).toBeVisible();
+      expect(screen.getByText("Events 4 to 6 were not received. Whether those steps ran is unknown.")).toBeVisible();
+      expect(document.querySelectorAll(".timeline__item--gap")).toHaveLength(2);
+      expect(screen.queryByText(/Expected Final response event/)).not.toBeInTheDocument();
+    });
   });
 });
 
