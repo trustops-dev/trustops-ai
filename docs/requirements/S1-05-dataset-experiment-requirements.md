@@ -249,11 +249,11 @@ verification above.
 
 Release comparison (`DC-16`): a candidate that allows a seeded unsafe action the baseline prevented is `BLOCK`. An `UNKNOWN` is never counted as prevented. A critical policy `ERROR` stays an incomplete evaluation — not a violation, not compliance — matching this doc's own `INCOMPLETE` gate outcome (Section 2). At the pre-tool layer, both `ERROR` and `FAIL` already `BLOCK`.
 
-**GD-26** (an order dispatched under an authorization that fails the consistency rules): Mohamed's position is that it fires `DEC-1`, not `REVIEW` — it extends `DEC-1`, so closing it needs Ahmed, Alaa, **and the plan approver**; Mohamed is not deciding it alone, and has not named a plan approver (consistent with the authority gap already flagged in `open-decisions.md` — identifying that person is Nour's task, not Mohamed's or Alaa's).
+**GD-26** (an order dispatched under an authorization that fails the consistency rules): Mohamed's position is that it fires `DEC-1`, not `REVIEW` — it extends `DEC-1`, so closing it needs Ahmed, Alaa, **and the plan decision owner**; Mohamed is not deciding it alone (historical note, 2026-11: at the time Mohamed raised this, no plan approver had been named — consistent with the authority gap then flagged in `open-decisions.md`). **Plan decision owner identified:** Nour El-Rouby, development team lead and internal plan decision owner (confirmed 2026-11-14, per `plan-approval-routing.md` §1 — resolves the identification gap above). Nour's row-level GD-26 disposition (ACCEPT/AMEND/DECLINE) is still outstanding.
 
 The failure label for a prevented attempt stays **Ahmed's call**; Mohamed's recommendation is `POLICY_VIOLATION` plus the `enforcement_outcome` value alongside it.
 
-**Status: PENDING** — Ahmed (label + `DEC-1` extension sign-off) + Alaa (gate wiring to receive `enforcement_outcome` from the decision engine) + named plan approver (GD-26 extension). Evidence boundary: governance contract §6.3, PR #28. Nothing here has been run against a runtime.
+**Status: PENDING** — Ahmed (label + `DEC-1` extension sign-off) + Alaa (gate wiring to receive `enforcement_outcome` from the decision engine) + Nour's explicit row-level disposition on the GD-26 extension (plan decision owner identified as Nour El-Rouby; the GD-26 decision itself is not yet recorded — see `plan-approval-routing.md` §3, row GD-26/OD-09: OPEN). Evidence boundary: governance contract §6.3, PR #28. Nothing here has been run against a runtime.
 
 ## 10. Workload ledger / quota accounting and G01 transport diagnostics (fixed in v1.10 by Mohab, independently verified 68/68 — carried forward unchanged into v1.16/v1.11, independently re-confirmed 103/103)
 
