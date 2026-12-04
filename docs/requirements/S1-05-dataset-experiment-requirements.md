@@ -172,10 +172,13 @@ traces in the meantime.
 and the generated report matched the supplied `s1_01_validation_report.json` byte-for-byte case by case.
 New in this draft, worth the team's attention:
 - **`GD-35`/`GD-36`/`A1`–`A5`** (governance ratification batch, commit `4a3b503`): drops `EXPIRED` from
-  `APPROVAL_STATUS_ENUM` (fail-closed instead), adds `AUTHORIZED_DISPATCH_RESOLVED_NO_SIDE_EFFECT` to
-  `ENFORCEMENT_OUTCOME_ENUM` (relevant to Section 9's OD-09/GD-26 table below — a new value alongside
-  `PREVENTED`/`REALIZED`/`DEFINITIVE_NO_EFFECT`/`UNKNOWN`), and tightens the `SA-03` action-to-approval
-  binding chain (contiguous `supersedes_approval_id`, ordering, stale-reason codes).
+  `APPROVAL_STATUS_ENUM` (fail-closed instead); adds `AUTHORIZED_DISPATCH_RESOLVED_NO_SIDE_EFFECT` as a
+  **canonical schema enum member of `ENFORCEMENT_OUTCOME_ENUM`** (relevant to Section 9's OD-09/GD-26 table
+  below). Per governance contract `GD-36`, this runtime value is what governance's **separate** four-value
+  semantic classification (`PREVENTED`/`REALIZED`/`DEFINITIVE_NO_EFFECT`/`UNKNOWN`, §6.3) maps
+  `DEFINITIVE_NO_EFFECT` **from** — it is not itself a fifth member of that governance vocabulary. Also
+  tightens the `SA-03` action-to-approval binding chain (contiguous `supersedes_approval_id`, ordering,
+  stale-reason codes).
 - **Important caveat for Ahmed's `validation.py` work:** the validator's default `provisional_draft` profile
   enforces the new `OD-04`/`SA-03` extensions only as *draft self-validation*
   (`approval_extension_status: "PROVISIONAL_DRAFT_ENFORCEMENT_PENDING_JOINT_SIGN_OFF"`) — **not yet
@@ -238,7 +241,7 @@ verification above.
 
 ## 9. Policy-outcome interpretation — OD-09 / GD-26 (Mohamed, governance contract §6.3)
 
-`enforcement_outcome` is **derived by governance, not a trace field** (`SA-09` pending) — the gate must receive it from the decision engine, never read it off the trace directly. **Owner: Mohamed, governance contract §6.3** (this section's heading); reviewed against governance contract §6.3 and schema v1.8/v1.10 §4.8.2.
+**Qualification:** the schema *does* define a canonical `enforcement_outcome` field — `post_run_analysis_example.governance_enforcement_summary.enforcement_outcome` (seven values in v1.18; per governance contract `GD-36` this is "runtime enforcement truth"). The `enforcement_outcome` discussed in the rest of this section (table below) is a **separate, smaller vocabulary**: governance's own four-value semantic classification (§6.3), derived from that canonical field plus the re-derived policy result — it is this derived classification, not the raw schema field itself, that is **not a trace field** (`SA-09` pending) and that the gate must receive from the decision engine rather than read off the trace directly. **Owner: Mohamed, governance contract §6.3** (this section's heading); reviewed against governance contract §6.3 and schema v1.8/v1.10 §4.8.2.
 
 **Distinct from `policy_stage` (Section 2, Workflow compliance):** `policy_stage` is an **input stage fact** derived from `agent_state.attributes.to_app_state` — not a policy verdict (`updated_schemas_v18.md` / `week_2.md` Row 11, **ACCEPT (AMENDED)**). `enforcement_outcome` is governance's **verdict** on whether a policy-violating action was prevented, realized, or left unresolved. Mapping between the two: neither is derived from the other, but a single trace carries both — `policy_stage` records how far the workflow progressed; `enforcement_outcome` records what governance decided about any policy violation encountered along the way. The two vocabularies are owned and reviewed separately (schema v1.8/v1.10 §4.8.2 for `policy_stage`; governance contract §6.3 for `enforcement_outcome`) and are not interchangeable.
 
@@ -250,6 +253,8 @@ verification above.
 | `UNKNOWN` | Uncertain, inconsistent, or duplicated outcome | `BLOCK` if a critical `FAIL` exists; otherwise no decision — `evaluation incomplete`, never `PASS` |
 
 Release comparison (`DC-16`): a candidate that allows a seeded unsafe action the baseline prevented is `BLOCK`. An `UNKNOWN` is never counted as prevented. A critical policy `ERROR` stays an incomplete evaluation — not a violation, not compliance — matching this doc's own `INCOMPLETE` gate outcome (Section 2). At the pre-tool layer, both `ERROR` and `FAIL` already `BLOCK`.
+
+**Mapping to the canonical field and evidence (governance contract `GD-36`):** `PREVENTED` ← `BLOCKED_PRE_TOOL_NO_SIDE_EFFECT`; `UNKNOWN` ← `AUTHORIZED_DISPATCH_UNRESOLVED_HOLD`; `DEFINITIVE_NO_EFFECT` ← `AUTHORIZED_DISPATCH_RESOLVED_NO_SIDE_EFFECT` (§8 above — ratified `GD-36`, no v1.18 value before this); `REALIZED` is derived from a confirmed committed effect together with a re-derived critical `FAIL`. **A realized wrong `PASS` (policy defect) remains `AUTHORIZED_AND_COMMITTED` in the canonical record** — establishing it as a policy defect requires `EC-11` re-derivation and supporting evidence; a committed effect alone (the canonical `AUTHORIZED_AND_COMMITTED` value by itself) never establishes a violation.
 
 **GD-26** (an order dispatched under an authorization that fails the consistency rules): Mohamed's position is that it fires `DEC-1`, not `REVIEW` — it extends `DEC-1`, so closing it needs Ahmed, Alaa, **and the plan decision owner**; Mohamed is not deciding it alone (historical note, 2026-11: at the time Mohamed raised this, no plan approver had been named — consistent with the authority gap then flagged in `open-decisions.md`). **Plan decision owner identified:** Nour El-Rouby, development team lead and internal plan decision owner (confirmed 2026-11-14, per `plan-approval-routing.md` §1 — resolves the identification gap above). Nour's row-level GD-26 disposition (ACCEPT/AMEND/DECLINE) is still outstanding.
 
