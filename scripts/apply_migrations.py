@@ -185,7 +185,7 @@ def get_migration_status(
     migrations_dir: Path = DEFAULT_MIGRATIONS_DIR,
     schema: str | None = None,
 ) -> dict[str, Any]:
-    """Inspect applied, pending, and checksum-drifted migrations without mutating DB."""
+    """Inspect applied, pending, drifted, and missing-on-disk migrations without mutating DB."""
     migrations = discover_migrations(migrations_dir)
     with _connect(database_url, autocommit=True, schema=schema) as conn:
         _set_search_path(conn, schema)
@@ -193,9 +193,15 @@ def get_migration_status(
         pg_version = str(pg_version_row[0]) if pg_version_row else "unknown"
         applied_map = _fetch_applied_checksums(conn, schema)
 
+    disk_by_version = {mig.version: mig for mig in migrations}
     applied: list[str] = []
     pending: list[str] = []
     drifted: list[dict[str, str]] = []
+    missing_from_disk: list[dict[str, str]] = [
+        {"version": ver, "filename": applied_filename}
+        for ver, (applied_filename, _) in sorted(applied_map.items())
+        if ver not in disk_by_version
+    ]
 
     for mig in migrations:
         if mig.version not in applied_map:
@@ -217,7 +223,13 @@ def get_migration_status(
         "applied": applied,
         "pending": pending,
         "drifted": drifted,
+        "missing_from_disk": missing_from_disk,
     }
+
+
+def _format_missing_from_disk_message(missing_from_disk: list[dict[str, str]]) -> str:
+    details = ", ".join(f"{item['version']} ({item['filename']})" for item in missing_from_disk)
+    return f"Applied migration(s) recorded in schema_migrations are missing from disk: {details}"
 
 
 def apply_migrations(
@@ -243,14 +255,18 @@ def apply_migrations(
 
         applied_map = _fetch_applied_checksums(conn, schema)
 
-        # Always verify checksums of ALL already-applied migrations before applying new ones
+        # Always verify applied migrations exist on disk and match recorded checksums
         by_version = {m.version: m for m in all_migrations}
+        missing_from_disk = [
+            {"version": ver, "filename": fname}
+            for ver, (fname, _) in sorted(applied_map.items())
+            if ver not in by_version
+        ]
+        if missing_from_disk:
+            raise MigrationError(_format_missing_from_disk_message(missing_from_disk))
+
         for applied_ver, (applied_filename, applied_checksum) in applied_map.items():
-            disk_mig = by_version.get(applied_ver)
-            if disk_mig is None:
-                raise MigrationError(
-                    f"Applied migration {applied_ver!r} is missing from {migrations_dir}"
-                )
+            disk_mig = by_version[applied_ver]
             if (
                 disk_mig.checksum_sha256 != applied_checksum
                 or disk_mig.filename != applied_filename
@@ -292,6 +308,7 @@ def apply_migrations(
         "postgres_version": pg_version,
         "applied": applied_now,
         "skipped": skipped,
+        "missing_from_disk": [],
     }
 
 
@@ -324,12 +341,18 @@ def _build_parser() -> argparse.ArgumentParser:
     mode_group.add_argument(
         "--status",
         action="store_true",
-        help="Report applied, pending, and drifted migrations without executing DDL.",
+        help=(
+            "Report applied, pending, drifted, and missing-on-disk migrations "
+            "without executing DDL."
+        ),
     )
     mode_group.add_argument(
         "--check",
         action="store_true",
-        help="Exit non-zero if any migrations are pending or have checksum drift.",
+        help=(
+            "Exit non-zero if any migrations are pending, have checksum drift, "
+            "or are missing from disk."
+        ),
     )
     return parser
 
@@ -354,7 +377,14 @@ def main(argv: list[str] | None = None) -> int:
                 schema=args.schema,
             )
             print(json.dumps(status, indent=2))
-            if args.check and (status["pending"] or status["drifted"]):
+            if status["missing_from_disk"]:
+                print(
+                    f"ERROR: {_format_missing_from_disk_message(status['missing_from_disk'])}",
+                    file=sys.stderr,
+                )
+            if args.check and (
+                status["pending"] or status["drifted"] or status["missing_from_disk"]
+            ):
                 return 1
             return 0
 

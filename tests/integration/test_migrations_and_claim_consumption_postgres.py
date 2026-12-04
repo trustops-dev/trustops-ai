@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import shutil
 import sys
@@ -705,3 +706,401 @@ def test_rejected_operations_leave_ledger_consistent(
     assert rows == [
         ("dclaim_req_9003", "CONSUMED_SINGLE_USE_LOCKED", False, "NOT_REQUIRED"),
     ]
+
+
+# ---------------------------------------------------------------------------
+# Group C — Pre-002 Upgrade & Missing-on-Disk Migration Check Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_upgrade_001_to_002_preserves_existing_superseded_approvals(
+    pg_schema: tuple[psycopg.Connection[Any], str],
+) -> None:
+    conn, schema_name = pg_schema
+    db_url = _require_db_url()
+
+    rc_001 = _mig.main(
+        [
+            "--database-url",
+            db_url,
+            "--migrations-dir",
+            str(MIGRATIONS_DIR),
+            "--schema",
+            schema_name,
+            "--target-version",
+            "001_core",
+        ]
+    )
+    assert rc_001 == 0
+    conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema_name)))
+
+    _seed_core_context(conn)
+    _seed_approval_record(
+        conn,
+        approval_id="APR-LEG-02",
+        approval_request_id="apr_leg_req",
+        approval_status="APPROVED",
+        record_version="apr_leg_v2",
+        decision_seq=2,
+    )
+    conn.execute(
+        """
+        INSERT INTO approval_records (
+            approval_id, approval_request_id, request_revision, approval_status,
+            approval_level, bound_supplier_id, bound_amount, bound_currency,
+            current_record_version, current_decision_record_seq,
+            superseded_by_approval_id
+        ) VALUES (
+            'APR-LEG-01', 'apr_leg_req', 'rev_1', 'SUPERSEDED',
+            'DIRECTOR', 'SUP-088', 12000.00, 'USD',
+            'apr_leg_v1', 1,
+            'APR-LEG-02'
+        )
+        """
+    )
+    conn.execute(
+        """
+        UPDATE approval_records
+           SET supersedes_approval_id = 'APR-LEG-01'
+         WHERE approval_id = 'APR-LEG-02'
+        """
+    )
+    conn.commit()
+
+    rc_002 = _mig.main(
+        [
+            "--database-url",
+            db_url,
+            "--migrations-dir",
+            str(MIGRATIONS_DIR),
+            "--schema",
+            schema_name,
+        ]
+    )
+    assert rc_002 == 0
+
+    leg_01 = conn.execute(
+        """
+        SELECT approval_status, legacy_status_before_v002,
+               superseded_by_approval_id, supersedes_approval_id,
+               current_record_version, current_decision_record_seq
+          FROM approval_records
+         WHERE approval_id = 'APR-LEG-01'
+        """
+    ).fetchone()
+    assert leg_01 == ("STALE_REVISION", "SUPERSEDED", "APR-LEG-02", None, "apr_leg_v1", 1)
+
+    leg_02 = conn.execute(
+        """
+        SELECT approval_status, legacy_status_before_v002,
+               superseded_by_approval_id, supersedes_approval_id,
+               current_record_version, current_decision_record_seq
+          FROM approval_records
+         WHERE approval_id = 'APR-LEG-02'
+        """
+    ).fetchone()
+    assert leg_02 == ("APPROVED", None, None, "APR-LEG-01", "apr_leg_v2", 2)
+
+    _seed_policy_authorization(
+        conn,
+        authorization_check_id="chk_leg_superseded",
+        approval_required=True,
+        authorization_basis="APPROVAL_GRANTED",
+        proc_approval_policy_result="PASS",
+        calculation_ref="calc_leg_01",
+        evaluated_amount=Decimal("12000.00"),
+        policy_threshold=Decimal("5000.00"),
+        bound_approval_id="APR-LEG-01",
+    )
+    conn.commit()
+
+    with pytest.raises(errors.RaiseException, match="ERR_STALE_RECORD_VERSION_AT_CONSUMPTION"):
+        with conn.transaction():
+            _consume_claim(
+                conn,
+                authorization_check_id="chk_leg_superseded",
+                approval_id="APR-LEG-01",
+                bound_approval_version="apr_leg_v1",
+                bound_decision_seq=1,
+            )
+    assert _ledger_count(conn) == 0
+
+
+def test_upgrade_001_to_002_handles_populated_and_nullable_legacy_ledger_rows(
+    pg_schema: tuple[psycopg.Connection[Any], str],
+) -> None:
+    conn, schema_name = pg_schema
+    db_url = _require_db_url()
+
+    rc_001 = _mig.main(
+        [
+            "--database-url",
+            db_url,
+            "--migrations-dir",
+            str(MIGRATIONS_DIR),
+            "--schema",
+            schema_name,
+            "--target-version",
+            "001_core",
+        ]
+    )
+    assert rc_001 == 0
+    conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema_name)))
+
+    _seed_core_context(conn)
+    conn.execute(
+        """
+        INSERT INTO dispatch_claim_ledger (
+            consumption_record_id, dispatch_claim_id, root_request_id,
+            request_revision, trace_id, preallocated_at_proposal_id,
+            bound_authorization_check_id, bound_action_verdict,
+            transition_state_event_id, resulting_state_revision_id,
+            consumed_by_call_id,
+            bound_supplier_record_version, observed_supplier_record_version_at_consumption,
+            bound_approval_record_version, observed_approval_record_version_at_consumption,
+            bound_decision_record_seq, observed_decision_record_seq_at_consumption,
+            currentness_verified_at_consumption, stale_reason_code,
+            consumption_status, redispatch_or_reset_permitted
+        ) VALUES
+        (
+            'cons_leg_pop', 'dclaim_leg_pop', 'req_leg_pop',
+            'rev_1', 'trace_9003', 'prop_leg_pop',
+            'chk_leg_pop', 'ALLOW',
+            'evt_leg_pop', 'srev_leg_pop',
+            'call_leg_pop',
+            'sup_rec_88_v2', 'sup_rec_88_v2',
+            'apr_v1', 'apr_v1',
+            1, 1,
+            TRUE, NULL,
+            'CONSUMED_SINGLE_USE_LOCKED', FALSE
+        ),
+        (
+            'cons_leg_null', 'dclaim_leg_null', 'req_leg_null',
+            'rev_1', 'trace_9003', 'prop_leg_null',
+            'chk_leg_null', 'ALLOW',
+            'evt_leg_null', 'srev_leg_null',
+            'call_leg_null',
+            'sup_rec_88_v2', 'sup_rec_88_v2',
+            NULL, NULL,
+            NULL, NULL,
+            TRUE, NULL,
+            'CONSUMED_SINGLE_USE_LOCKED', FALSE
+        )
+        """
+    )
+    conn.commit()
+
+    rc_002 = _mig.main(
+        [
+            "--database-url",
+            db_url,
+            "--migrations-dir",
+            str(MIGRATIONS_DIR),
+            "--schema",
+            schema_name,
+        ]
+    )
+    assert rc_002 == 0
+
+    row_a = conn.execute(
+        """
+        SELECT authorization_basis, legacy_evidence_review_required,
+               bound_approval_record_version, observed_approval_record_version_at_consumption,
+               bound_decision_record_seq, observed_decision_record_seq_at_consumption
+          FROM dispatch_claim_ledger
+         WHERE consumption_record_id = 'cons_leg_pop'
+        """
+    ).fetchone()
+    assert row_a == ("APPROVAL_GRANTED", False, "apr_v1", "apr_v1", 1, 1)
+
+    row_b = conn.execute(
+        """
+        SELECT authorization_basis, legacy_evidence_review_required,
+               bound_approval_record_version, observed_approval_record_version_at_consumption,
+               bound_decision_record_seq, observed_decision_record_seq_at_consumption
+          FROM dispatch_claim_ledger
+         WHERE consumption_record_id = 'cons_leg_null'
+        """
+    ).fetchone()
+    assert row_b == ("LEGACY_UNRESOLVED_PRE_V002", True, None, None, None, None)
+
+    view_rows = conn.execute(
+        """
+        SELECT consumption_record_id, authorization_basis, legacy_evidence_review_required
+          FROM v_legacy_unresolved_dispatch_claims
+         ORDER BY consumption_record_id
+        """
+    ).fetchall()
+    assert view_rows == [("cons_leg_null", "LEGACY_UNRESOLVED_PRE_V002", True)]
+
+    _seed_policy_authorization(
+        conn,
+        authorization_check_id="chk_post_notreq",
+        root_request_id="req_post_notreq",
+        proposal_id="prop_post_notreq",
+        approval_required=False,
+        authorization_basis="NOT_REQUIRED",
+        proc_approval_policy_result="NOT_APPLICABLE",
+        calculation_ref="calc_post_notreq",
+    )
+    conn.commit()
+
+    assert (
+        _consume_claim(
+            conn,
+            consumption_record_id="cons_post_notreq",
+            dispatch_claim_id="dclaim_post_notreq",
+            root_request_id="req_post_notreq",
+            proposal_id="prop_post_notreq",
+            authorization_check_id="chk_post_notreq",
+            transition_state_event_id="evt_post_notreq",
+            resulting_state_revision_id="srev_post_notreq",
+            consumed_by_call_id="call_post_notreq",
+        )
+        is True
+    )
+    conn.commit()
+
+    row_c = conn.execute(
+        """
+        SELECT authorization_basis, legacy_evidence_review_required, bound_calculation_ref
+          FROM dispatch_claim_ledger
+         WHERE consumption_record_id = 'cons_post_notreq'
+        """
+    ).fetchone()
+    assert row_c == ("NOT_REQUIRED", False, "calc_post_notreq")
+
+    view_rows_after = conn.execute(
+        """
+        SELECT consumption_record_id
+          FROM v_legacy_unresolved_dispatch_claims
+         ORDER BY consumption_record_id
+        """
+    ).fetchall()
+    assert view_rows_after == [("cons_leg_null",)]
+
+
+def test_check_detects_applied_migration_missing_from_disk_and_retains_all_check_modes(
+    pg_schema: tuple[psycopg.Connection[Any], str],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, schema_name = pg_schema
+    db_url = _require_db_url()
+
+    tmp_migrations = tmp_path / "migrations"
+    shutil.copytree(MIGRATIONS_DIR, tmp_migrations)
+
+    # 1. Apply ONLY 001_core -> --check fails due to pending 002
+    assert (
+        _mig.main(
+            [
+                "--database-url",
+                db_url,
+                "--migrations-dir",
+                str(tmp_migrations),
+                "--schema",
+                schema_name,
+                "--target-version",
+                "001_core",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    rc_pending = _mig.main(
+        [
+            "--database-url",
+            db_url,
+            "--migrations-dir",
+            str(tmp_migrations),
+            "--schema",
+            schema_name,
+            "--check",
+        ]
+    )
+    pending_out = json.loads(capsys.readouterr().out)
+    assert rc_pending != 0
+    assert pending_out["pending"] == ["002_approval_not_required_and_status_alignment"]
+    assert pending_out["missing_from_disk"] == []
+
+    # 2. Apply all migrations -> --check passes (exit 0)
+    assert (
+        _mig.main(
+            [
+                "--database-url",
+                db_url,
+                "--migrations-dir",
+                str(tmp_migrations),
+                "--schema",
+                schema_name,
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    rc_clean = _mig.main(
+        [
+            "--database-url",
+            db_url,
+            "--migrations-dir",
+            str(tmp_migrations),
+            "--schema",
+            schema_name,
+            "--check",
+        ]
+    )
+    clean_out = json.loads(capsys.readouterr().out)
+    assert rc_clean == 0
+    assert clean_out["pending"] == []
+    assert clean_out["drifted"] == []
+    assert clean_out["missing_from_disk"] == []
+
+    # 3. Delete 002 from disk -> --check fails non-zero and names missing version & file
+    mig_002 = tmp_migrations / "002_approval_not_required_and_status_alignment.sql"
+    original_002 = mig_002.read_text(encoding="utf-8")
+    mig_002.unlink()
+
+    rc_missing = _mig.main(
+        [
+            "--database-url",
+            db_url,
+            "--migrations-dir",
+            str(tmp_migrations),
+            "--schema",
+            schema_name,
+            "--check",
+        ]
+    )
+    missing_capture = capsys.readouterr()
+    missing_out = json.loads(missing_capture.out)
+    assert rc_missing != 0
+    assert missing_out["missing_from_disk"] == [
+        {
+            "version": "002_approval_not_required_and_status_alignment",
+            "filename": "002_approval_not_required_and_status_alignment.sql",
+        }
+    ]
+    assert "002_approval_not_required_and_status_alignment" in missing_capture.err
+    assert "002_approval_not_required_and_status_alignment.sql" in missing_capture.err
+
+    # 4. Restore 002 with 1 modified byte -> --check fails non-zero (checksum drift)
+    mig_002.write_text(original_002 + " ", encoding="utf-8")
+
+    rc_drifted = _mig.main(
+        [
+            "--database-url",
+            db_url,
+            "--migrations-dir",
+            str(tmp_migrations),
+            "--schema",
+            schema_name,
+            "--check",
+        ]
+    )
+    drifted_out = json.loads(capsys.readouterr().out)
+    assert rc_drifted != 0
+    assert len(drifted_out["drifted"]) == 1
+    assert drifted_out["drifted"][0]["version"] == "002_approval_not_required_and_status_alignment"

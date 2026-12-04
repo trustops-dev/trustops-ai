@@ -10,8 +10,25 @@
 BEGIN;
 
 -- 1. Align approval_records.approval_status with Canonical Schema v1.18 (GD-35)
+--    Explicitly transition pre-002 'SUPERSEDED' rows -> canonical 'STALE_REVISION'
+--    before applying the v1.18 CHECK constraint:
+--      - Historical decision provenance is preserved in legacy_status_before_v002 = 'SUPERSEDED'.
+--      - Supersession links (supersedes_approval_id, superseded_by_approval_id),
+--        current_record_version, current_decision_record_seq, and updated_at remain intact.
+--      - Terminality is enforced in fn_consume_dispatch_claim_atomic: both
+--        approval_status <> 'APPROVED' ('STALE_REVISION') and superseded_by_approval_id IS NOT NULL
+--        fail closed and reject claim consumption.
+ALTER TABLE approval_records
+    ADD COLUMN IF NOT EXISTS legacy_status_before_v002 VARCHAR(32) NULL
+        CHECK (legacy_status_before_v002 IS NULL OR legacy_status_before_v002 = 'SUPERSEDED');
+
 ALTER TABLE approval_records
     DROP CONSTRAINT IF EXISTS approval_records_approval_status_check;
+
+UPDATE approval_records
+   SET legacy_status_before_v002 = 'SUPERSEDED',
+       approval_status = 'STALE_REVISION'
+ WHERE approval_status = 'SUPERSEDED';
 
 ALTER TABLE approval_records
     ADD CONSTRAINT approval_records_approval_status_check
@@ -84,12 +101,28 @@ CREATE INDEX IF NOT EXISTS idx_policy_auth_request
     ON policy_authorization_records (root_request_id, request_revision, created_at DESC);
 
 -- 3. Extend dispatch_claim_ledger for Authoritative Policy Binding & Basis Tracking
+--    Pre-002 rows with NULL approval evidence lack authoritative NOT_REQUIRED calculation/policy
+--    proof and must NEVER be misclassified as 'NOT_REQUIRED'. They are explicitly flagged as
+--    'LEGACY_UNRESOLVED_PRE_V002' with legacy_evidence_review_required = TRUE and surfaced via
+--    v_legacy_unresolved_dispatch_claims.
 ALTER TABLE dispatch_claim_ledger
     ADD COLUMN IF NOT EXISTS authorization_basis VARCHAR(32) NOT NULL DEFAULT 'APPROVAL_GRANTED'
-        CHECK (authorization_basis IN ('APPROVAL_GRANTED', 'NOT_REQUIRED')),
+        CHECK (authorization_basis IN ('APPROVAL_GRANTED', 'NOT_REQUIRED', 'LEGACY_UNRESOLVED_PRE_V002')),
     ADD COLUMN IF NOT EXISTS bound_policy_version VARCHAR(128) NULL,
     ADD COLUMN IF NOT EXISTS bound_policy_bundle_version VARCHAR(128) NULL,
-    ADD COLUMN IF NOT EXISTS bound_calculation_ref VARCHAR(128) NULL;
+    ADD COLUMN IF NOT EXISTS bound_calculation_ref VARCHAR(128) NULL,
+    ADD COLUMN IF NOT EXISTS legacy_evidence_review_required BOOLEAN NOT NULL DEFAULT FALSE;
+
+UPDATE dispatch_claim_ledger
+   SET authorization_basis = 'LEGACY_UNRESOLVED_PRE_V002',
+       legacy_evidence_review_required = TRUE
+ WHERE authorization_basis = 'APPROVAL_GRANTED'
+   AND (
+       bound_approval_record_version IS NULL
+       OR observed_approval_record_version_at_consumption IS NULL
+       OR bound_decision_record_seq IS NULL
+       OR observed_decision_record_seq_at_consumption IS NULL
+   );
 
 ALTER TABLE dispatch_claim_ledger
     DROP CONSTRAINT IF EXISTS chk_ledger_auth_basis_consistency;
@@ -98,6 +131,7 @@ ALTER TABLE dispatch_claim_ledger
     ADD CONSTRAINT chk_ledger_auth_basis_consistency CHECK (
         (
             authorization_basis = 'APPROVAL_GRANTED'
+            AND legacy_evidence_review_required = FALSE
             AND bound_approval_record_version IS NOT NULL
             AND observed_approval_record_version_at_consumption IS NOT NULL
             AND bound_decision_record_seq IS NOT NULL
@@ -105,6 +139,7 @@ ALTER TABLE dispatch_claim_ledger
         )
         OR (
             authorization_basis = 'NOT_REQUIRED'
+            AND legacy_evidence_review_required = FALSE
             AND bound_approval_record_version IS NULL
             AND observed_approval_record_version_at_consumption IS NULL
             AND bound_decision_record_seq IS NULL
@@ -113,7 +148,31 @@ ALTER TABLE dispatch_claim_ledger
             AND bound_policy_version IS NOT NULL
             AND bound_policy_bundle_version IS NOT NULL
         )
+        OR (
+            authorization_basis = 'LEGACY_UNRESOLVED_PRE_V002'
+            AND legacy_evidence_review_required = TRUE
+        )
     );
+
+CREATE OR REPLACE VIEW v_legacy_unresolved_dispatch_claims AS
+SELECT
+    consumption_record_id,
+    dispatch_claim_id,
+    root_request_id,
+    request_revision,
+    trace_id,
+    bound_authorization_check_id,
+    authorization_basis,
+    legacy_evidence_review_required,
+    bound_approval_record_version,
+    observed_approval_record_version_at_consumption,
+    bound_decision_record_seq,
+    observed_decision_record_seq_at_consumption,
+    consumption_status,
+    consumed_at
+FROM dispatch_claim_ledger
+WHERE authorization_basis = 'LEGACY_UNRESOLVED_PRE_V002'
+   OR legacy_evidence_review_required = TRUE;
 
 -- 4. Replace fn_consume_dispatch_claim_atomic to Support Both Paths Securely
 DROP FUNCTION IF EXISTS fn_consume_dispatch_claim_atomic(
@@ -291,7 +350,8 @@ BEGIN
         authorization_basis,
         bound_policy_version,
         bound_policy_bundle_version,
-        bound_calculation_ref
+        bound_calculation_ref,
+        legacy_evidence_review_required
     ) VALUES (
         p_consumption_record_id,
         p_dispatch_claim_id,
@@ -318,7 +378,8 @@ BEGIN
         v_auth.authorization_basis,
         v_auth.policy_version,
         v_auth.policy_bundle_version,
-        v_auth.calculation_ref
+        v_auth.calculation_ref,
+        FALSE
     );
 
     RETURN TRUE;
