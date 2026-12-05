@@ -1,0 +1,3 @@
+# First Codex session
+
+> Initialize TrustOps AI from this worktree in read-only mode. Report the checkout root, branch, HEAD, working-tree status and loaded instructions. Read AGENTS.md and docs/development/CONTEXT_INDEX.md, then locate the requirements, decisions, source register, task registry, progress, handoff and open questions. Verify the controlling task or PR revision when freshness matters. Check main for released behavior or promotion work. Label unavailable evidence and distinguish draft, stub and live acceptance. Confirm discovery of the seven TrustOps repo skills. Propose the next reviewable work package and prerequisites. Stop after the report. Implementation requires a separately authorized task.
