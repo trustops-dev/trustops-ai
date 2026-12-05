@@ -9,15 +9,17 @@ import re
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
-from sqlalchemy import and_, func, insert, or_, select, text
+from sqlalchemy import and_, column, exists, func, insert, or_, select, table, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from trustops_platform.domain.application_registry import ApplicationNotFoundError
 from trustops_platform.domain.trace_aggregate import (
+    FAILURE_CLASSES_ENUM,
     ClaimConsumptionError,
     ConflictingTraceReplayError,
     IngestionOutcome,
+    InvalidFilterError,
     QuarantinedTraceRecord,
     TraceEventRecord,
     TracePage,
@@ -34,6 +36,11 @@ from .models import (
 )
 
 _ERR_CODE_RE = re.compile(r"(ERR_[A-Z0-9_]+)")
+_FAILURE_PREDICTIONS_TBL = table(
+    "failure_predictions",
+    column("trace_id"),
+    column("primary_failure_class"),
+)
 
 
 def _encode_cursor(started_at: datetime, trace_id: str) -> str:
@@ -331,13 +338,19 @@ class PostgresTraceRepository:
         application_id: str | None = None,
         application_type: str | None = None,
         execution_status: str | None = None,
+        failure_class: str | None = None,
         from_ts: datetime | None = None,
         to_ts: datetime | None = None,
         limit: int = 25,
         cursor: str | None = None,
+        projection: TraceProjection = "inference_safe",
     ) -> TracePage:
         if limit < 1 or limit > 100:
             raise ValueError(f"limit must be between 1 and 100 inclusive, got {limit}")
+        if failure_class is not None and failure_class not in FAILURE_CLASSES_ENUM:
+            raise InvalidFilterError(f"Unsupported failure_class filter: {failure_class!r}")
+        if projection not in ("ui_detail", "inference_safe"):
+            raise InvalidFilterError(f"Unsupported trace projection: {projection!r}")
 
         stmt = select(TraceModel)
         if application_id is not None:
@@ -346,6 +359,22 @@ class PostgresTraceRepository:
             stmt = stmt.where(TraceModel.application_type == application_type)
         if execution_status is not None:
             stmt = stmt.where(TraceModel.execution_status == execution_status)
+        if failure_class is not None:
+            pred_exists = exists(
+                select(1)
+                .select_from(_FAILURE_PREDICTIONS_TBL)
+                .where(
+                    _FAILURE_PREDICTIONS_TBL.c.trace_id == TraceModel.trace_id,
+                    _FAILURE_PREDICTIONS_TBL.c.primary_failure_class == failure_class,
+                )
+            )
+            stmt = stmt.where(
+                or_(
+                    TraceModel.scenario_metadata_json["injected_failure_class"].astext
+                    == failure_class,
+                    pred_exists,
+                )
+            )
         if from_ts is not None:
             stmt = stmt.where(TraceModel.started_at >= from_ts)
         if to_ts is not None:
@@ -399,6 +428,11 @@ class PostgresTraceRepository:
                 event_count=event_counts.get(r.trace_id, 0),
                 last_app_state=r.last_app_state,
                 last_rag_stage=r.last_rag_stage,
+                scenario_metadata=(
+                    copy.deepcopy(r.scenario_metadata_json)
+                    if projection == "ui_detail" and r.scenario_metadata_json is not None
+                    else None
+                ),
             )
             for r in page_rows
         )

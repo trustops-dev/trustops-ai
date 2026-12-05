@@ -78,6 +78,7 @@ class TraceSummaryResponse(BaseModel):
     event_count: int
     last_app_state: str | None
     last_rag_stage: str | None
+    scenario_metadata: dict[str, Any] | None = None
 
 
 class TraceListResponse(BaseModel):

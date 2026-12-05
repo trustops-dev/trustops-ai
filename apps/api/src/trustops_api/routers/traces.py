@@ -96,20 +96,24 @@ def list_traces(
     application_id: Annotated[str | None, Query()] = None,
     application_type: Annotated[Literal["agent", "rag"] | None, Query()] = None,
     execution_status: Annotated[str | None, Query()] = None,
+    failure_class: Annotated[str | None, Query()] = None,
     from_ts: Annotated[datetime | None, Query()] = None,
     to_ts: Annotated[datetime | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 25,
     cursor: Annotated[str | None, Query()] = None,
+    projection: Literal["inference_safe", "ui_detail"] = Query(default="inference_safe"),
     use_case: ListTracesUseCase = Depends(get_list_traces_use_case),  # noqa: B008
 ) -> TraceListResponse:
     page = use_case.execute(
         application_id=application_id,
         application_type=application_type,
         execution_status=execution_status,
+        failure_class=failure_class,
         from_ts=from_ts,
         to_ts=to_ts,
         limit=limit,
         cursor=cursor,
+        projection=projection,
     )
     return TraceListResponse(
         items=[
@@ -127,6 +131,7 @@ def list_traces(
                 event_count=item.event_count,
                 last_app_state=item.last_app_state,
                 last_rag_stage=item.last_rag_stage,
+                scenario_metadata=item.scenario_metadata,
             )
             for item in page.items
         ],

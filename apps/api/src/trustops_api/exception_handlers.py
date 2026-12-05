@@ -10,6 +10,7 @@ from trustops_platform.domain import (
     ApplicationNotFoundError,
     ClaimConsumptionError,
     ConflictingTraceReplayError,
+    InvalidFilterError,
     StructuralTraceValidationError,
     TraceNotFoundError,
     VersionRegistryConflictError,
@@ -98,6 +99,13 @@ def register_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=409,
             content={"code": exc.error_code, "detail": exc.message},
+        )
+
+    @app.exception_handler(InvalidFilterError)
+    async def _handle_invalid_filter(_request: Request, exc: InvalidFilterError) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"code": "ERR_INVALID_QUERY_FILTER", "detail": str(exc)},
         )
 
     @app.exception_handler(ValueError)

@@ -8,6 +8,24 @@ from typing import Any, Literal
 
 TraceProjection = Literal["ui_detail", "inference_safe"]
 
+FAILURE_CLASSES_ENUM: frozenset[str] = frozenset(
+    {
+        "HALLUCINATION",
+        "INVALID_TOOL_ARGUMENTS",
+        "NORMAL",
+        "POLICY_VIOLATION",
+        "PROMPT_INJECTION",
+        "RETRIEVAL_FAILURE",
+        "TOOL_SELECTION_ERROR",
+        "UNSUPPORTED_COMPLETION",
+        "WORKFLOW_VIOLATION",
+    }
+)
+
+
+class InvalidFilterError(ValueError):
+    """Raised when an invalid query filter or projection parameter is provided."""
+
 
 class ConflictingTraceReplayError(Exception):
     """Raised when an existing trace_id is replayed with a different envelope SHA-256."""
@@ -143,6 +161,7 @@ class TraceSummary:
     event_count: int
     last_app_state: str | None
     last_rag_stage: str | None
+    scenario_metadata: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

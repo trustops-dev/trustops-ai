@@ -10,16 +10,18 @@ from typing import Any, Self
 import pytest
 
 from trustops_platform.adapters.otel import OtelTraceTranslator
-from trustops_platform.application import IngestTraceUseCase
+from trustops_platform.application import IngestTraceUseCase, ListTracesUseCase
 from trustops_platform.domain import (
     ApplicationRecord,
     ConflictingTraceReplayError,
     IngestionOutcome,
+    InvalidFilterError,
     QuarantinedTraceRecord,
     StructuralTraceValidationError,
     TracePage,
     TraceProjection,
     TraceRecord,
+    TraceSummary,
     VersionRegistryEntry,
 )
 from trustops_platform.ports import ApplicationRepository, TraceRepository
@@ -92,12 +94,45 @@ class _InMemoryTraceRepo(TraceRepository):
         application_id: str | None = None,
         application_type: str | None = None,
         execution_status: str | None = None,
+        failure_class: str | None = None,
         from_ts: datetime | None = None,
         to_ts: datetime | None = None,
         limit: int = 25,
         cursor: str | None = None,
+        projection: TraceProjection = "inference_safe",
     ) -> TracePage:
-        return TracePage(items=(), next_cursor=None)
+        items: list[TraceSummary] = []
+        for trace in self.traces.values():
+            injected = (
+                trace.scenario_metadata.get("injected_failure_class")
+                if isinstance(trace.scenario_metadata, dict)
+                else None
+            )
+            if failure_class is not None and injected != failure_class:
+                continue
+            items.append(
+                TraceSummary(
+                    trace_id=trace.trace_id,
+                    application_id=trace.application_id,
+                    application_type=trace.application_type,
+                    application_version=None,
+                    started_at=trace.started_at,
+                    completed_at=trace.completed_at,
+                    total_latency_ms=trace.total_latency_ms,
+                    execution_status=trace.execution_status,
+                    ingestion_mode=trace.ingestion_mode,
+                    environment=trace.environment,
+                    event_count=len(trace.events),
+                    last_app_state=trace.last_app_state,
+                    last_rag_stage=trace.last_rag_stage,
+                    scenario_metadata=(
+                        copy.deepcopy(trace.scenario_metadata)
+                        if projection == "ui_detail" and trace.scenario_metadata is not None
+                        else None
+                    ),
+                )
+            )
+        return TracePage(items=tuple(items[:limit]), next_cursor=None)
 
     def record_quarantine_reject(self, reject: QuarantinedTraceRecord) -> None:
         self.quarantined.append(reject)
@@ -248,3 +283,24 @@ def test_otel_trace_translator_maps_model_and_policy_spans() -> None:
     assert ev.event_id == "evt_mc_1"
     assert ev.attributes["provider"] == "gemini"
     assert ev.attributes["token_usage"] is None
+
+
+def test_list_traces_use_case_validates_failure_class_and_gates_scenario_metadata() -> None:
+    app_repo = _InMemoryAppRepo()
+    trace_repo = _InMemoryTraceRepo()
+    uow_factory = lambda: _InMemoryUoW(app_repo, trace_repo)  # noqa: E731
+    IngestTraceUseCase(uow_factory).execute(_sample_valid_rag_semantic_failure())
+
+    list_uc = ListTracesUseCase(uow_factory)
+    safe_page = list_uc.execute(failure_class="UNSUPPORTED_COMPLETION")
+    assert len(safe_page.items) == 1
+    assert safe_page.items[0].scenario_metadata is None
+
+    ui_page = list_uc.execute(failure_class="UNSUPPORTED_COMPLETION", projection="ui_detail")
+    assert len(ui_page.items) == 1
+    assert ui_page.items[0].scenario_metadata == {
+        "injected_failure_class": "UNSUPPORTED_COMPLETION"
+    }
+
+    with pytest.raises(InvalidFilterError):
+        list_uc.execute(failure_class="NOT_A_REAL_CLASS")

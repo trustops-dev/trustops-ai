@@ -357,3 +357,36 @@ def test_api_vertical_slice_sdk_to_postgres_and_queries(api_container: AppContai
         )
         assert prod_res.status_code == 403
         assert prod_res.json()["code"] == "ERR_POLICY_CHECK_MODE_INVALID"
+
+        # 9. GET /api/v1/traces failure_class filter + projection-gated scenario_metadata
+        wv_payload = copy.deepcopy(rag_payload)
+        wv_payload["trace_id"] = "tr_e2e_wv_01"
+        wv_payload["application_id"] = "procurement-agent"
+        wv_payload["application_type"] = "agent"
+        wv_payload["last_app_state"] = "COMPLETION"
+        wv_payload["last_rag_stage"] = None
+        wv_payload["scenario_metadata"] = {
+            "scenario_id": "scen_wv_e2e",
+            "injected_failure_class": "WORKFLOW_VIOLATION",
+        }
+        assert client.post("/api/v1/traces", json=wv_payload).status_code == 201
+
+        ui_list_res = client.get(
+            "/api/v1/traces",
+            params={"failure_class": "WORKFLOW_VIOLATION", "projection": "ui_detail"},
+        )
+        assert ui_list_res.status_code == 200
+        ui_items = ui_list_res.json()["items"]
+        assert [i["trace_id"] for i in ui_items] == ["tr_e2e_wv_01"]
+        assert ui_items[0]["scenario_metadata"] == {
+            "scenario_id": "scen_wv_e2e",
+            "injected_failure_class": "WORKFLOW_VIOLATION",
+        }
+
+        default_list_res = client.get("/api/v1/traces")
+        assert default_list_res.status_code == 200
+        assert all(i["scenario_metadata"] is None for i in default_list_res.json()["items"])
+
+        invalid_fc_res = client.get("/api/v1/traces", params={"failure_class": "NOT_A_REAL_CLASS"})
+        assert invalid_fc_res.status_code == 422
+        assert invalid_fc_res.json()["code"] == "ERR_INVALID_QUERY_FILTER"

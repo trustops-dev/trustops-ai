@@ -101,10 +101,16 @@ def _build_agent_trace(
     started_at: datetime | None = None,
     execution_status: str = "COMPLETED",
     envelope_sha256: str | None = None,
+    scenario_metadata: dict[str, Any] | None = None,
 ) -> TraceRecord:
     base_ts = started_at or datetime(2026, 11, 20, 10, 0, 0, tzinfo=UTC)
     completed_ts = base_ts + timedelta(seconds=2)
     env_hash = envelope_sha256 or ("a" * 64)
+    effective_scenario_metadata = (
+        scenario_metadata
+        if scenario_metadata is not None
+        else {"scenario_id": "scen_test_01", "injected_failure_class": "NORMAL"}
+    )
     return TraceRecord(
         trace_id=trace_id,
         schema_version="1.18.0-draft",
@@ -132,7 +138,7 @@ def _build_agent_trace(
         metadata_availability={"token_usage": {"status": "AVAILABLE"}},
         request={"request_id": f"req_{trace_id}", "user_query": "Buy 10 laptops"},
         execution_budget_telemetry={"step_count": 2},
-        scenario_metadata={"scenario_id": "scen_test_01", "injected_failure_class": "NORMAL"},
+        scenario_metadata=effective_scenario_metadata,
         events=(
             TraceEventRecord(
                 trace_id=trace_id,
@@ -462,6 +468,146 @@ def test_list_traces_deterministic_keyset_pagination_and_filters(
 
         failed_only = uow.traces.list_traces(execution_status="FAILED")
         assert [i.trace_id for i in failed_only.items] == ["tr_b_2"]
+
+
+def test_list_traces_failure_class_filter_pagination_and_projection_gating(
+    migrated_pg_engine: tuple[Engine, str],
+) -> None:
+    engine, _ = migrated_pg_engine
+    uow = SqlAlchemyPlatformUnitOfWork(create_session_factory(engine))
+
+    t1 = datetime(2026, 11, 20, 13, 0, 0, tzinfo=UTC)
+    t2 = datetime(2026, 11, 20, 13, 5, 0, tzinfo=UTC)
+    t3 = datetime(2026, 11, 20, 13, 10, 0, tzinfo=UTC)
+
+    with uow:
+        uow.applications.register_application(
+            ApplicationRecord("procurement-agent", "agent", "Procurement", "apps")
+        )
+        uow.applications.register_application(
+            ApplicationRecord("enterprise-rag", "rag", "RAG", "apps")
+        )
+        uow.traces.ingest_trace_atomic(
+            _build_agent_trace(
+                trace_id="tr_fc_wv_1",
+                started_at=t1,
+                scenario_metadata={
+                    "scenario_id": "scen_wv_1",
+                    "injected_failure_class": "WORKFLOW_VIOLATION",
+                },
+            )
+        )
+        uow.traces.ingest_trace_atomic(
+            _build_agent_trace(
+                trace_id="tr_fc_wv_2_b",
+                started_at=t2,
+                scenario_metadata={
+                    "scenario_id": "scen_wv_2b",
+                    "injected_failure_class": "WORKFLOW_VIOLATION",
+                },
+            )
+        )
+        uow.traces.ingest_trace_atomic(
+            _build_agent_trace(
+                trace_id="tr_fc_wv_2_a",
+                started_at=t2,
+                scenario_metadata={
+                    "scenario_id": "scen_wv_2a",
+                    "injected_failure_class": "WORKFLOW_VIOLATION",
+                },
+            )
+        )
+        # Normal scenario_metadata but post-eval prediction classifies as WORKFLOW_VIOLATION
+        uow.traces.ingest_trace_atomic(
+            _build_agent_trace(
+                trace_id="tr_fc_pred_wv",
+                started_at=t3,
+                scenario_metadata={
+                    "scenario_id": "scen_pred",
+                    "injected_failure_class": "NORMAL",
+                },
+            )
+        )
+        # Non-matching trace
+        uow.traces.ingest_trace_atomic(_build_rag_trace(trace_id="tr_fc_pi", started_at=t3))
+        uow.session.execute(
+            text(
+                """
+                INSERT INTO evaluation_runs (
+                    evaluation_run_id,
+                    evaluator_suite_version,
+                    dataset_version,
+                    decision_config_version,
+                    run_status
+                )
+                VALUES ('eval_run_1', 'suite_v1', 'ds_v1', 'dec_v1', 'COMPLETED')
+                """
+            )
+        )
+        uow.session.execute(
+            text(
+                """
+                INSERT INTO failure_predictions (
+                    prediction_id,
+                    evaluation_run_id,
+                    trace_id,
+                    classifier_type,
+                    classifier_version,
+                    primary_failure_class
+                )
+                VALUES (
+                    'pred_wv_1',
+                    'eval_run_1',
+                    'tr_fc_pred_wv',
+                    'RULE_BASELINE',
+                    'rules_v1',
+                    'WORKFLOW_VIOLATION'
+                )
+                """
+            )
+        )
+        uow.commit()
+
+    with uow:
+        # Default inference_safe never exposes scenario_metadata
+        safe_page = uow.traces.list_traces(failure_class="WORKFLOW_VIOLATION", limit=2)
+        assert [i.trace_id for i in safe_page.items] == ["tr_fc_pred_wv", "tr_fc_wv_2_a"]
+        assert all(i.scenario_metadata is None for i in safe_page.items)
+        assert safe_page.next_cursor is not None
+
+        # ui_detail exposes scenario_metadata and preserves exact (started_at DESC, trace_id ASC) pagination
+        ui_p1 = uow.traces.list_traces(
+            failure_class="WORKFLOW_VIOLATION",
+            limit=2,
+            projection="ui_detail",
+        )
+        assert [i.trace_id for i in ui_p1.items] == ["tr_fc_pred_wv", "tr_fc_wv_2_a"]
+        assert ui_p1.items[0].scenario_metadata == {
+            "scenario_id": "scen_pred",
+            "injected_failure_class": "NORMAL",
+        }
+        assert ui_p1.items[1].scenario_metadata == {
+            "scenario_id": "scen_wv_2a",
+            "injected_failure_class": "WORKFLOW_VIOLATION",
+        }
+        assert ui_p1.next_cursor is not None
+
+        ui_p2 = uow.traces.list_traces(
+            failure_class="WORKFLOW_VIOLATION",
+            limit=2,
+            cursor=ui_p1.next_cursor,
+            projection="ui_detail",
+        )
+        assert [i.trace_id for i in ui_p2.items] == ["tr_fc_wv_2_b", "tr_fc_wv_1"]
+        assert ui_p2.items[0].scenario_metadata == {
+            "scenario_id": "scen_wv_2b",
+            "injected_failure_class": "WORKFLOW_VIOLATION",
+        }
+        assert ui_p2.items[1].scenario_metadata == {
+            "scenario_id": "scen_wv_1",
+            "injected_failure_class": "WORKFLOW_VIOLATION",
+        }
+        assert ui_p2.next_cursor is None
 
 
 def test_quarantine_reject_persistence(

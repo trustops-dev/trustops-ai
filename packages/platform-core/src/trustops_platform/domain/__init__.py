@@ -8,9 +8,11 @@ from .application_registry import (
     VersionRegistryEntry,
 )
 from .trace_aggregate import (
+    FAILURE_CLASSES_ENUM,
     ClaimConsumptionError,
     ConflictingTraceReplayError,
     IngestionOutcome,
+    InvalidFilterError,
     QuarantinedTraceRecord,
     StructuralTraceValidationError,
     TraceEventRecord,
@@ -27,7 +29,9 @@ __all__ = [
     "ApplicationRecord",
     "ClaimConsumptionError",
     "ConflictingTraceReplayError",
+    "FAILURE_CLASSES_ENUM",
     "IngestionOutcome",
+    "InvalidFilterError",
     "QuarantinedTraceRecord",
     "StructuralTraceValidationError",
     "TraceEventRecord",

@@ -5,7 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime
 
-from trustops_platform.domain.trace_aggregate import TracePage
+from trustops_platform.domain.trace_aggregate import (
+    FAILURE_CLASSES_ENUM,
+    InvalidFilterError,
+    TracePage,
+    TraceProjection,
+)
 from trustops_platform.ports.unit_of_work import PlatformUnitOfWork
 
 
@@ -21,20 +26,28 @@ class ListTracesUseCase:
         application_id: str | None = None,
         application_type: str | None = None,
         execution_status: str | None = None,
+        failure_class: str | None = None,
         from_ts: datetime | None = None,
         to_ts: datetime | None = None,
         limit: int = 25,
         cursor: str | None = None,
+        projection: TraceProjection = "inference_safe",
     ) -> TracePage:
         if limit < 1 or limit > 100:
             raise ValueError(f"limit must be between 1 and 100 inclusive, got {limit}")
+        if failure_class is not None and failure_class not in FAILURE_CLASSES_ENUM:
+            raise InvalidFilterError(f"Unsupported failure_class filter: {failure_class!r}")
+        if projection not in ("ui_detail", "inference_safe"):
+            raise InvalidFilterError(f"Unsupported trace projection: {projection!r}")
         with self._uow_factory() as uow:
             return uow.traces.list_traces(
                 application_id=application_id,
                 application_type=application_type,
                 execution_status=execution_status,
+                failure_class=failure_class,
                 from_ts=from_ts,
                 to_ts=to_ts,
                 limit=limit,
                 cursor=cursor,
+                projection=projection,
             )
