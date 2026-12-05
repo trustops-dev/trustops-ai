@@ -83,11 +83,27 @@ def supplier_configuration() -> dict[str, Any]:
     return {"policies": {POLICY_SUPPLIER: supplier_block()}}
 
 
+def policy_set_block() -> dict[str, Any]:
+    """An enabled policy set with a complete acceptance record. Clearly labelled test values.
+
+    Only a set like this lets the pre-tool check allow an action. The draft policy set in the
+    repository is not like this: it is not runtime-enabled and its acceptance fields are null.
+    """
+    return {
+        "id": "test-policy-set",
+        "version": "test",
+        "runtime_enabled": True,
+        "accepted_by": "test-fixture-acceptor",
+        "accepted_at": "2000-01-01T00:00:00Z",
+        "acceptance_evidence": "test-fixture-acceptance-record",
+    }
+
+
 @pytest.fixture
 def full_configuration() -> dict[str, Any]:
-    """A usable configuration of all three policies, with the policy set identity."""
+    """A usable configuration of all three policies, with an enabled and accepted policy set."""
     return {
-        "policy_set": {"id": "test-policy-set", "version": "test"},
+        "policy_set": policy_set_block(),
         "policies": {
             POLICY_APPROVAL: approval_block(),
             POLICY_TOOL_STAGE: tool_stage_block(),

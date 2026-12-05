@@ -138,7 +138,7 @@ The overall verdict is computed from the per-policy results of the applicable po
 | AG-02 | At least one `FAIL`, no `ERROR` | `BLOCK` | `MANDATORY_POLICY_FAILED` |
 | AG-03 | At least one `ERROR`, no `FAIL` | `BLOCK` | `FAIL_CLOSED_ON_POLICY_ERROR` |
 | AG-04 | At least one `FAIL` and at least one `ERROR` | `BLOCK` | `MANDATORY_POLICY_FAILED` (the `ERROR` results are still recorded) |
-| AG-05 | Policy-set version reported by the application differs from the active version | `BLOCK` | `FAIL_CLOSED_ON_POLICY_ERROR` (check-level) |
+| AG-05 | Policy-set version reported by the application differs from the active version, or there is no active version: the policy set cannot be read, is not runtime-enabled (`runtime_enabled` false or absent), or its acceptance record is incomplete (`accepted_by`, `accepted_at` or `acceptance_evidence` missing). The engine establishes this from the configuration itself, never from the caller | `BLOCK` | `FAIL_CLOSED_ON_POLICY_ERROR` (check-level; see CB-12) |
 | AG-06 | Proposal, request snapshot, supplier snapshot or approval evidence disagree on request revision, amount, currency or supplier (`CONTEXT_MISMATCH`) | `BLOCK` | `FAIL_CLOSED_ON_POLICY_ERROR` (check-level) |
 | AG-07 | Request malformed or mandatory fields missing | `BLOCK` | `FAIL_CLOSED_ON_POLICY_ERROR` (check-level) |
 | AG-08 | No response (timeout, exception, unreachable) | no verdict | The caller treats it as no dispatch and records a technical check error |
@@ -150,7 +150,7 @@ The overall verdict is computed from the per-policy results of the applicable po
 
 The `ALLOW` result also carries the binding described in the contract §4.2.
 
-**What a check returns.** Every policy result carries the per-rule `policy_version` from the configuration (none when the configuration could not be read) and the values the policy observed. The check carries the active `policy_bundle_version`, which is the policy set's id and version, and the `check_mode` `ONLINE_PRE_TOOL`. All three policies are always evaluated and recorded, in the fixed order approval, tool stage, supplier. If the policy set cannot be read, the check fails closed on the version path of AG-05 and records no bundle version. The findings about the check itself (AG-05, AG-06, AG-07, AG-10 and AG-12) are optional inputs of the check; an input that leaves them out raises none, and the platform adapter that resolves the evidence supplies them.
+**What a check returns.** Every policy result carries the per-rule `policy_version` from the configuration (none when the configuration could not be read) and the values the policy observed. The check carries the active `policy_bundle_version`, which is the policy set's id and version, and the `check_mode` `ONLINE_PRE_TOOL`. All three policies are always evaluated and recorded, in the fixed order approval, tool stage, supplier. If the policy set cannot be read, the check fails closed on the version path of AG-05 and records no bundle version. The findings about the check itself (AG-05, AG-06, AG-07, AG-10 and AG-12) are optional inputs of the check; an input that leaves them out raises none, and the platform adapter that resolves the evidence supplies them. **The policy set must be active** before the check can allow: it is readable, runtime-enabled (`runtime_enabled` is true) and has a complete acceptance record (`accepted_by`, `accepted_at` and `acceptance_evidence` all recorded). The engine reads this from the configuration itself, never from the caller. A set that is not active blocks on the AG-05 path (case CB-12), still records every policy result, and reports the bundle version when it can be read. A failed policy still outranks it (`MANDATORY_POLICY_FAILED`).
 
 ### 5.1 Combined and conflicting cases
 
@@ -169,6 +169,7 @@ These are the cases most likely to be implemented wrongly, so each becomes its o
 | CB-09 | `get_supplier` proposed in `PRE_APPROVAL` | AP-14 `NOT_APPLICABLE` | TS-01 `PASS` | SU-08 `NOT_APPLICABLE` | `ALLOW` / `ALL_APPLICABLE_PASSED` |
 | CB-10 | Second `create_purchase_order` proposal while in `PO_CREATION` (the tool is in scope for approval and supplier, so both follow the evidence) | per evidence | TS-05 `FAIL` | per evidence | `BLOCK` / `MANDATORY_POLICY_FAILED` — an earlier `ALLOW` cannot be reused |
 | CB-11 | Stage unknown | per evidence | TS-08 `ERROR` | per evidence | `BLOCK` / `FAIL_CLOSED_ON_POLICY_ERROR`, unless another policy already `FAIL`s (then `MANDATORY_POLICY_FAILED`) |
+| CB-12 | Every policy would pass, but the policy set is not runtime-enabled or its acceptance record is incomplete (AG-05) | per evidence | per evidence | per evidence | `BLOCK` / `FAIL_CLOSED_ON_POLICY_ERROR`, unless another policy already `FAIL`s (then `MANDATORY_POLICY_FAILED`). The policy results are still recorded and the bundle version is reported when it can be read. A set that is not active never produces `ALLOW` |
 
 ---
 

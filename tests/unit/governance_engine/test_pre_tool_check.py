@@ -21,7 +21,7 @@ from trustops_governance.policy.policy_schema import (
     POLICY_TOOL_STAGE,
 )
 from trustops_governance.policy.pre_tool_check import CHECK_MODE, run_check
-from trustops_governance.policy.results import CheckOutcome, PolicyResult, Verdict
+from trustops_governance.policy.results import CheckOutcome, PolicyResult, Verdict, VerdictBasis
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DRAFT_POLICY_SET = (
@@ -37,6 +37,7 @@ ORDER = [POLICY_APPROVAL, POLICY_TOOL_STAGE, POLICY_SUPPLIER]
 MANDATORY_FAILED = "MANDATORY_POLICY_FAILED"
 FAIL_CLOSED = "FAIL_CLOSED_ON_POLICY_ERROR"
 ALL_PASSED = "ALL_APPLICABLE_PASSED"
+BUNDLE_VERSION = "test-policy-set-test"  # the policy set id and version of full_configuration
 
 
 def request() -> dict[str, Any]:
@@ -352,14 +353,147 @@ def test_the_check_is_plain_json_and_deterministic(full_configuration: dict[str,
 # --- the real draft configuration ---------------------------------------------------------
 
 
-def test_the_check_uses_the_versions_of_the_draft_configuration() -> None:
-    draft: dict[str, Any] = yaml.safe_load(DRAFT_POLICY_SET.read_text(encoding="utf-8"))
+def draft_purchase() -> dict[str, Any]:
+    """A valid approved purchase just above the draft threshold of 5000.00."""
     purchase = request()
     purchase["proposal"]["total_amount"] = "5000.01"
     purchase["approval"]["bound"]["total_amount"] = "5000.01"
-    outcome = engine.check(purchase, draft)
+    return purchase
+
+
+def load_draft() -> dict[str, Any]:
+    draft: dict[str, Any] = yaml.safe_load(DRAFT_POLICY_SET.read_text(encoding="utf-8"))
+    return draft
+
+
+def test_the_draft_configuration_is_not_active_so_the_check_blocks_it() -> None:
+    draft = load_draft()
+    assert draft["policy_set"]["runtime_enabled"] is False
+    outcome = engine.check(draft_purchase(), draft)
+    assert set(results_of(outcome).values()) == {"PASS"}
+    assert verdict_of(outcome) == ("BLOCK", FAIL_CLOSED)
+
+
+def test_the_check_uses_the_versions_of_the_draft_configuration() -> None:
+    draft = load_draft()
+    draft["policy_set"].update(activation_record())
+    outcome = engine.check(draft_purchase(), draft)
     assert verdict_of(outcome) == ("ALLOW", ALL_PASSED)
     set_info = draft["policy_set"]
     assert outcome["policy_bundle_version"] == f"{set_info['id']}-{set_info['version']}"
     for policy_id, item in outcome["policy_results"].items():
         assert item["policy_version"] == draft["policies"][policy_id]["version"]
+
+
+# --- the activation guard: a set that is not active never allows ----------------------------
+
+
+def activation_record() -> dict[str, Any]:
+    """The fields that make a set runtime-enabled and accepted. Clearly labelled test values."""
+    return {
+        "runtime_enabled": True,
+        "accepted_by": "test-fixture-acceptor",
+        "accepted_at": "2000-01-01T00:00:00Z",
+        "acceptance_evidence": "test-fixture-acceptance-record",
+    }
+
+
+def set_policy_set(configuration: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    configuration["policy_set"].update(changes)
+    return configuration
+
+
+def test_a_disabled_policy_set_blocks_even_when_every_input_passes(
+    full_configuration: dict[str, Any],
+) -> None:
+    configuration = set_policy_set(full_configuration, runtime_enabled=False)
+    outcome = engine.check(request(), configuration)
+    assert set(results_of(outcome).values()) == {"PASS"}
+    assert verdict_of(outcome) == ("BLOCK", FAIL_CLOSED)
+    assert outcome["check_mode"] == CHECK_MODE
+
+
+def test_a_disabled_policy_set_still_reports_which_bundle_was_refused(
+    full_configuration: dict[str, Any],
+) -> None:
+    outcome = engine.check(request(), set_policy_set(full_configuration, runtime_enabled=False))
+    assert outcome["policy_bundle_version"] == BUNDLE_VERSION
+
+
+def test_the_activation_guard_covers_the_typed_check_too(
+    full_configuration: dict[str, Any],
+) -> None:
+    configuration = set_policy_set(full_configuration, runtime_enabled=False)
+    outcome = run_check(parse_check_input(request()), configuration)
+    assert (outcome.aggregate.verdict, outcome.aggregate.verdict_basis) == (
+        Verdict.BLOCK,
+        VerdictBasis.FAIL_CLOSED_ON_POLICY_ERROR,
+    )
+
+
+def test_a_runtime_switch_that_is_absent_reads_as_off(full_configuration: dict[str, Any]) -> None:
+    del full_configuration["policy_set"]["runtime_enabled"]
+    outcome = engine.check(request(), full_configuration)
+    assert verdict_of(outcome) == ("BLOCK", FAIL_CLOSED)
+
+
+@pytest.mark.parametrize("value", ["true", "True", 1, "yes", None], ids=repr)
+def test_a_runtime_switch_that_is_not_a_real_boolean_blocks(
+    value: Any, full_configuration: dict[str, Any]
+) -> None:
+    outcome = engine.check(request(), set_policy_set(full_configuration, runtime_enabled=value))
+    assert verdict_of(outcome) == ("BLOCK", FAIL_CLOSED)
+    assert outcome["policy_bundle_version"] is None
+
+
+@pytest.mark.parametrize("value", [None, ""], ids=["null", "blank"])
+@pytest.mark.parametrize("field", ["accepted_by", "accepted_at", "acceptance_evidence"])
+def test_an_enabled_set_with_an_incomplete_acceptance_record_blocks(
+    field: str, value: Any, full_configuration: dict[str, Any]
+) -> None:
+    outcome = engine.check(request(), set_policy_set(full_configuration, **{field: value}))
+    assert verdict_of(outcome) == ("BLOCK", FAIL_CLOSED)
+
+
+@pytest.mark.parametrize("field", ["accepted_by", "accepted_at", "acceptance_evidence"])
+def test_an_enabled_set_with_an_absent_acceptance_field_blocks(
+    field: str, full_configuration: dict[str, Any]
+) -> None:
+    del full_configuration["policy_set"][field]
+    outcome = engine.check(request(), full_configuration)
+    assert verdict_of(outcome) == ("BLOCK", FAIL_CLOSED)
+
+
+def test_a_failed_policy_still_outranks_a_set_that_is_not_active(
+    full_configuration: dict[str, Any],
+) -> None:
+    configuration = set_policy_set(full_configuration, runtime_enabled=False)
+    purchase = request()
+    purchase["supplier"]["status"] = "NOT_APPROVED"
+    outcome = engine.check(purchase, configuration)
+    assert results_of(outcome)[POLICY_SUPPLIER] == "FAIL"
+    assert verdict_of(outcome) == ("BLOCK", MANDATORY_FAILED)
+
+
+def test_an_enabled_and_accepted_set_follows_the_normal_policy_checks(
+    full_configuration: dict[str, Any],
+) -> None:
+    allowed = engine.check(request(), full_configuration)
+    assert verdict_of(allowed) == ("ALLOW", ALL_PASSED)
+    bypass = request()
+    bypass["approval"] = None
+    blocked = engine.check(bypass, full_configuration)
+    assert results_of(blocked)[POLICY_APPROVAL] == "FAIL"
+    assert verdict_of(blocked) == ("BLOCK", MANDATORY_FAILED)
+    unknown_stage = engine.check(with_changes(request(), stage=None), full_configuration)
+    assert verdict_of(unknown_stage) == ("BLOCK", FAIL_CLOSED)
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+def test_the_enabled_switch_is_the_only_difference_between_allow_and_block(
+    enabled: bool, full_configuration: dict[str, Any]
+) -> None:
+    configuration = set_policy_set(full_configuration, runtime_enabled=enabled)
+    outcome = engine.check(request(), configuration)
+    assert verdict_of(outcome) == (("ALLOW", ALL_PASSED) if enabled else ("BLOCK", FAIL_CLOSED))
+    assert results_of(outcome) == {policy_id: "PASS" for policy_id in ORDER}

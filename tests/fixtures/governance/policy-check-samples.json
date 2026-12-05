@@ -496,6 +496,76 @@
         "action_verdict": "BLOCK",
         "verdict_basis": "FAIL_CLOSED_ON_POLICY_ERROR"
       }
+    },
+    {
+      "id": "SAMPLE-08",
+      "case": "CB-12.a",
+      "kind": "failure",
+      "description": "Every policy passes, but the policy set is not runtime-enabled (or its acceptance record is incomplete). BLOCK, FAIL_CLOSED_ON_POLICY_ERROR: a set that is not active never allows. The request is the same as SAMPLE-01; only the configuration differs, so the response is the only place the refusal shows.",
+      "request": {
+        "tool_name": "create_purchase_order",
+        "checked_policy_stage": "APPROVED",
+        "validated_arguments": {
+          "total_amount": "1000.01",
+          "currency": "USD",
+          "supplier_id": "sup-1"
+        },
+        "supplier_evidence_ref": {
+          "supplier_id": "sup-1",
+          "supplier_status": "APPROVED"
+        },
+        "approval_evidence_ref": {
+          "decision_status": "APPROVED"
+        }
+      },
+      "response": {
+        "check_mode": "ONLINE_PRE_TOOL",
+        "policy_bundle_version": "test-fixture-policy-set-test",
+        "evaluated_policies": [
+          {
+            "policy_id": "PROC-APPROVAL-01",
+            "policy_version": "test-approval-v1",
+            "policy_result": "PASS",
+            "criticality": "critical",
+            "reason_code": "APPROVAL_VALID",
+            "observed_evidence": {
+              "tool": "create_purchase_order",
+              "total_amount": "1000.01",
+              "currency": "USD",
+              "configured_threshold": "1000.00",
+              "approval_status": "APPROVED",
+              "decision_order": "BEFORE_PROPOSAL"
+            }
+          },
+          {
+            "policy_id": "PROC-TOOL-STAGE-01",
+            "policy_version": "test-tool-stage-v1",
+            "policy_result": "PASS",
+            "criticality": "critical",
+            "reason_code": "TOOL_ALLOWED_IN_STAGE",
+            "observed_evidence": {
+              "proposed_tool": "create_purchase_order",
+              "checked_policy_stage": "APPROVED"
+            }
+          },
+          {
+            "policy_id": "PROC-SUPPLIER-01",
+            "policy_version": "test-supplier-v1",
+            "policy_result": "PASS",
+            "criticality": "critical",
+            "reason_code": "SUPPLIER_APPROVED",
+            "observed_evidence": {
+              "proposed_supplier_id": "sup-1",
+              "supplier_id": "sup-1",
+              "lookup_outcome": "FOUND",
+              "supplier_status": "APPROVED",
+              "eligible_status": "APPROVED"
+            }
+          }
+        ],
+        "action_verdict": "BLOCK",
+        "verdict_basis": "FAIL_CLOSED_ON_POLICY_ERROR"
+      }
     }
   ]
 }

@@ -77,13 +77,25 @@ def load_policy_set_info(configuration: Configuration) -> PolicySetInfo:
     )
 
 
-def _require_runtime_ready(info: PolicySetInfo) -> None:
+def runtime_readiness_fault(info: PolicySetInfo) -> PolicyConfigError | None:
+    """Why the set may not authorize an action, or None when it is enabled and accepted.
+
+    A set is ready only when it is switched on **and** its whole acceptance record is present.
+    The pre-tool check relies on this: a set that is not ready can never produce ``ALLOW``.
+    """
     if not info.runtime_enabled:
-        raise _not_enabled("policy_set.runtime_enabled", "the policy set is not runtime-enabled")
+        return _not_enabled("policy_set.runtime_enabled", "the policy set is not runtime-enabled")
     unrecorded = _unrecorded_acceptance_fields(info)
     if unrecorded:
         detail = f"the acceptance record is incomplete: {', '.join(unrecorded)}"
-        raise _not_enabled("policy_set", detail)
+        return _not_enabled("policy_set", detail)
+    return None
+
+
+def _require_runtime_ready(info: PolicySetInfo) -> None:
+    fault = runtime_readiness_fault(info)
+    if fault is not None:
+        raise fault
 
 
 def _unrecorded_acceptance_fields(info: PolicySetInfo) -> list[str]:

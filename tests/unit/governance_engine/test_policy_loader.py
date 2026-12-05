@@ -21,6 +21,7 @@ from trustops_governance.policy.loader import (
     load_policy_set_info,
     load_supplier_policy,
     load_tool_stage_policy,
+    runtime_readiness_fault,
 )
 from trustops_governance.policy.policy_schema import (
     POLICY_APPROVAL,
@@ -650,6 +651,39 @@ def test_an_enabled_set_with_an_incomplete_acceptance_record_is_refused(
         load_policy_set(configuration)
     assert caught.value.code is NOT_ENABLED
     assert field in caught.value.detail
+
+
+def test_an_enabled_and_accepted_set_has_no_readiness_fault() -> None:
+    info = load_policy_set_info(runtime_ready_configuration())
+    assert runtime_readiness_fault(info) is None
+
+
+def test_a_set_that_is_not_enabled_has_a_readiness_fault_naming_the_switch() -> None:
+    fault = runtime_readiness_fault(load_policy_set_info(valid_configuration()))
+    assert fault is not None
+    assert (fault.code, fault.path) == (NOT_ENABLED, "policy_set.runtime_enabled")
+
+
+@pytest.mark.parametrize("field", ["accepted_by", "accepted_at", "acceptance_evidence"])
+def test_an_incomplete_acceptance_record_is_a_readiness_fault_naming_the_field(field: str) -> None:
+    configuration = apply_edit(runtime_ready_configuration(), f"policy_set.{field}", None)
+    fault = runtime_readiness_fault(load_policy_set_info(configuration))
+    assert fault is not None
+    assert fault.code is NOT_ENABLED
+    assert field in fault.detail
+
+
+def test_the_readiness_fault_and_the_loader_refusal_are_the_same_fault() -> None:
+    configuration = valid_configuration()
+    fault = runtime_readiness_fault(load_policy_set_info(configuration))
+    with pytest.raises(PolicyConfigError) as caught:
+        load_policy_set(configuration)
+    assert fault is not None
+    assert (caught.value.code, caught.value.path, caught.value.detail) == (
+        fault.code,
+        fault.path,
+        fault.detail,
+    )
 
 
 def test_the_opt_in_does_not_excuse_an_invalid_policy() -> None:
