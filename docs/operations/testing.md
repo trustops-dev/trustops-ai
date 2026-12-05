@@ -64,13 +64,25 @@ Set `TRUSTOPS_RECORD_VIDEO=1` to record each test as a video under `test-results
 
 `Frontend checks` is already required on both `dev` and `main`, alongside `Python checks` and `Secret scan`. Keep both permanent branches. New workflows are activated in implementation PRs targeting `dev`, then promoted with their implementation to `main`.
 
+## Database migrations and PostgreSQL integration tests
+
+Root [`migrations/`](../../migrations/README.md) is the single authoritative SQL migration directory. Apply and verify migrations against PostgreSQL 17 using:
+
+```sh
+uv run --locked --all-packages python scripts/apply_migrations.py
+uv run --locked --all-packages python scripts/apply_migrations.py --check
+uv run --locked --all-packages pytest -v tests/integration/test_migrations_and_claim_consumption_postgres.py
+```
+
+`PostgreSQL Integration CI` (`.github/workflows/integration-tests.yml`) runs these commands against a disposable PostgreSQL 17 service container on PRs and pushes to `main` and `dev`. Each integration test executes inside a temporary isolated schema and cleans it up on teardown.
+
 ## Remaining stages
 
 Inactive templates are prepared in `.github/workflow-templates/`. Follow the
 [workflow activation guide](workflow-activation.md) to activate each in the same
 PR as its implementation and tests. They do not currently run or count as checks.
 
-- Database, migrations, API integration, and end-to-end tests: add with the first working API and database setup.
+- Full API integration and end-to-end tests (`compose.test.yml`, `tests/e2e/api`): add with the first working FastAPI routes and Compose stack.
 - Container builds and Compose validation: add with real Dockerfiles and Compose services.
 - Prompt-injection, approval-bypass, and redaction tests: add with the features they exercise.
 - AI quality gate: add with an executable evaluation script, versioned evaluation data, and agreed thresholds.
