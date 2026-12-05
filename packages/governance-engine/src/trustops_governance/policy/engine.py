@@ -11,6 +11,11 @@ Three functions take and return plain dictionaries (see ``boundary``):
 All three mandatory policies are implemented: PROC-APPROVAL-01, PROC-TOOL-STAGE-01 and
 PROC-SUPPLIER-01. A malformed input raises ``InvalidCheckInput``, which the caller must treat as
 "no verdict, nothing dispatched".
+
+Only ``check`` can authorize an action, and only against an active policy set: one that is
+readable, runtime-enabled and has a complete acceptance record. ``evaluate_policy`` returns one
+policy result, not a verdict, and ``aggregate`` combines results and findings its caller supplies;
+neither reads the policy set's activation state.
 """
 
 from collections.abc import Callable, Mapping
