@@ -20,7 +20,7 @@ from trustops_platform.application import (
 )
 from trustops_platform.domain import ApplicationRecord, VersionRegistryEntry
 
-router = APIRouter(prefix="/api/v1/applications", tags=["applications"])
+router = APIRouter(prefix="/v1/applications", tags=["applications"])
 
 
 def _to_app_response(record: ApplicationRecord) -> ApplicationResponse:
@@ -30,6 +30,7 @@ def _to_app_response(record: ApplicationRecord) -> ApplicationResponse:
         display_name=record.display_name,
         owner_team=record.owner_team,
         created_at=record.created_at,
+        versions=list(record.versions),
     )
 
 

@@ -38,7 +38,7 @@ def test_trace_context_sequence_parent_links_versions_and_unavailable_tokens() -
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         captured_payloads.append(body)
-        if request.url.path == "/api/v1/traces":
+        if request.url.path == "/v1/traces":
             return httpx.Response(
                 201,
                 json={
@@ -47,7 +47,7 @@ def test_trace_context_sequence_parent_links_versions_and_unavailable_tokens() -
                     "envelope_sha256": "a" * 64,
                 },
             )
-        if request.url.path == "/api/v1/policy/check":
+        if request.url.path == "/v1/policy/check":
             return httpx.Response(
                 200,
                 json={

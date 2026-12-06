@@ -16,16 +16,21 @@ from trustops_platform.domain.application_registry import (
     VersionRegistryEntry,
 )
 
-from .models import ApplicationModel, VersionRegistryModel
+from .models import ApplicationModel, TraceModel, VersionRegistryModel
 
 
-def _to_application_record(row: ApplicationModel) -> ApplicationRecord:
+def _to_application_record(
+    row: ApplicationModel,
+    *,
+    versions: tuple[str, ...] = (),
+) -> ApplicationRecord:
     return ApplicationRecord(
         application_id=row.application_id,
         application_type=cast(Literal["agent", "rag"], row.application_type),
         display_name=row.display_name,
         owner_team=row.owner_team,
         created_at=row.created_at,
+        versions=versions,
     )
 
 
@@ -63,16 +68,46 @@ class PostgresApplicationRepository:
         self._session.refresh(model)
         return _to_application_record(model)
 
+    def _versions_by_application(
+        self, application_id: str | None = None
+    ) -> dict[str, tuple[str, ...]]:
+        grouped: dict[str, set[str]] = {}
+        app_ver_expr = TraceModel.versions_json["application_version"].astext
+        trace_stmt = select(TraceModel.application_id, app_ver_expr).where(
+            app_ver_expr.is_not(None), app_ver_expr != ""
+        )
+        if application_id is not None:
+            trace_stmt = trace_stmt.where(TraceModel.application_id == application_id)
+        for app_id, ver_tag in self._session.execute(trace_stmt.distinct()).all():
+            if isinstance(ver_tag, str) and ver_tag:
+                grouped.setdefault(str(app_id), set()).add(ver_tag)
+
+        reg_stmt = select(
+            VersionRegistryModel.application_id, VersionRegistryModel.version_tag
+        ).where(VersionRegistryModel.artifact_kind == "agent_version")
+        if application_id is not None:
+            reg_stmt = reg_stmt.where(VersionRegistryModel.application_id == application_id)
+        for app_id, ver_tag in self._session.execute(reg_stmt.distinct()).all():
+            if isinstance(ver_tag, str) and ver_tag:
+                grouped.setdefault(str(app_id), set()).add(ver_tag)
+
+        return {app_id: tuple(sorted(tags)) for app_id, tags in grouped.items()}
+
     def get_application(self, application_id: str) -> ApplicationRecord | None:
         row = self._session.get(ApplicationModel, application_id)
         if row is None:
             return None
-        return _to_application_record(row)
+        versions = self._versions_by_application(application_id).get(application_id, ())
+        return _to_application_record(row, versions=versions)
 
     def list_applications(self) -> tuple[ApplicationRecord, ...]:
         stmt = select(ApplicationModel).order_by(ApplicationModel.application_id.asc())
         rows = self._session.scalars(stmt).all()
-        return tuple(_to_application_record(row) for row in rows)
+        versions_by_app = self._versions_by_application()
+        return tuple(
+            _to_application_record(row, versions=versions_by_app.get(row.application_id, ()))
+            for row in rows
+        )
 
     def register_version(self, entry: VersionRegistryEntry) -> VersionRegistryEntry:
         if self._session.get(ApplicationModel, entry.application_id) is None:

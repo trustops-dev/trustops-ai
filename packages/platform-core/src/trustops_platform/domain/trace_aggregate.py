@@ -166,10 +166,13 @@ class TraceSummary:
 
 @dataclass(frozen=True)
 class TracePage:
-    """Deterministic keyset-paginated slice of trace summaries."""
+    """Deterministic paginated slice of trace summaries."""
 
     items: tuple[TraceSummary, ...]
     next_cursor: str | None
+    page: int = 1
+    page_size: int = 25
+    total: int = 0
 
 
 @dataclass(frozen=True)

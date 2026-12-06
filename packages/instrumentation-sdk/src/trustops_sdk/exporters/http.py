@@ -43,16 +43,16 @@ class HttpTraceExporter:
         self._client.close()
 
     def export_trace(self, trace_envelope: dict[str, Any]) -> dict[str, Any]:
-        """POST a redacted trace envelope to `/api/v1/traces`."""
-        response = self._client.post("/api/v1/traces", json=trace_envelope)
+        """POST a redacted trace envelope to `/v1/traces`."""
+        response = self._client.post("/v1/traces", json=trace_envelope)
         payload = self._safe_json(response)
         if response.status_code in (200, 201):
             return dict(payload) if isinstance(payload, dict) else {"raw": payload}
         raise HttpExportError(response.status_code, payload)
 
     def check_pre_tool_policy(self, check_request: dict[str, Any]) -> dict[str, Any]:
-        """POST a pre-tool policy check request to `/api/v1/policy/check`."""
-        response = self._client.post("/api/v1/policy/check", json=check_request)
+        """POST a pre-tool policy check request to `/v1/policy/check`."""
+        response = self._client.post("/v1/policy/check", json=check_request)
         payload = self._safe_json(response)
         if response.status_code == 200 and isinstance(payload, dict):
             return payload

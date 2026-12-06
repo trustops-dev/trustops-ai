@@ -64,6 +64,7 @@ class ApplicationRecord:
     display_name: str
     owner_team: str
     created_at: datetime | None = None
+    versions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+import re
+from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, Depends, Query
@@ -25,17 +26,67 @@ from trustops_platform.application import (
     IngestTraceUseCase,
     ListTracesUseCase,
 )
-from trustops_platform.domain import TraceRecord
+from trustops_platform.domain import InvalidFilterError, TraceRecord
 
-router = APIRouter(prefix="/api/v1/traces", tags=["traces"])
+router = APIRouter(prefix="/v1/traces", tags=["traces"])
+_CALENDAR_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_bound_timestamp(
+    raw: str | None, *, field_name: str, end_of_day: bool
+) -> datetime | None:
+    if raw is None or not raw.strip():
+        return None
+    text = raw.strip()
+    if _CALENDAR_DATE_RE.match(text):
+        try:
+            parsed_date = date.fromisoformat(text)
+        except ValueError as exc:
+            raise InvalidFilterError(f"Invalid {field_name} date: {raw!r}") from exc
+        if end_of_day:
+            return datetime(
+                parsed_date.year,
+                parsed_date.month,
+                parsed_date.day,
+                23,
+                59,
+                59,
+                999999,
+                tzinfo=UTC,
+            )
+        return datetime(
+            parsed_date.year, parsed_date.month, parsed_date.day, 0, 0, 0, 0, tzinfo=UTC
+        )
+
+    normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        parsed_dt = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise InvalidFilterError(f"Invalid {field_name} timestamp: {raw!r}") from exc
+    if parsed_dt.tzinfo is None:
+        return parsed_dt.replace(tzinfo=UTC)
+    return parsed_dt
 
 
 def _to_trace_detail_response(trace: TraceRecord) -> TraceDetailResponse:
+    raw_app_version = trace.versions.get("application_version")
+    application_version = (
+        raw_app_version if isinstance(raw_app_version, str) and raw_app_version else None
+    )
+    raw_expected_count = trace.execution_budget_telemetry.get("expected_event_count")
+    expected_count = (
+        raw_expected_count
+        if isinstance(raw_expected_count, int)
+        and not isinstance(raw_expected_count, bool)
+        and raw_expected_count >= 0
+        else None
+    )
     return TraceDetailResponse(
         trace_id=trace.trace_id,
         schema_version=trace.schema_version,
         application_id=trace.application_id,
         application_type=trace.application_type,
+        application_version=application_version,
         ingestion_mode=trace.ingestion_mode,
         is_partial_walkthrough=trace.is_partial_walkthrough,
         environment=trace.environment,
@@ -43,6 +94,9 @@ def _to_trace_detail_response(trace: TraceRecord) -> TraceDetailResponse:
         completed_at=trace.completed_at,
         total_latency_ms=trace.total_latency_ms,
         execution_status=trace.execution_status,
+        event_count=expected_count,
+        evidence_completeness=None,
+        application_outcome=None,
         last_app_state=trace.last_app_state,
         last_rag_stage=trace.last_rag_stage,
         root_request_id=trace.root_request_id,
@@ -73,6 +127,7 @@ def _to_trace_detail_response(trace: TraceRecord) -> TraceDetailResponse:
             )
             for ev in trace.events
         ],
+        missing_events=None,
     )
 
 
@@ -95,24 +150,28 @@ def ingest_trace(
 def list_traces(
     application_id: Annotated[str | None, Query()] = None,
     application_type: Annotated[Literal["agent", "rag"] | None, Query()] = None,
+    application_version: Annotated[str | None, Query()] = None,
     execution_status: Annotated[str | None, Query()] = None,
     failure_class: Annotated[str | None, Query()] = None,
-    from_ts: Annotated[datetime | None, Query()] = None,
-    to_ts: Annotated[datetime | None, Query()] = None,
-    limit: Annotated[int, Query(ge=1, le=100)] = 25,
-    cursor: Annotated[str | None, Query()] = None,
+    started_from: Annotated[str | None, Query()] = None,
+    started_to: Annotated[str | None, Query()] = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 25,
     projection: Literal["inference_safe", "ui_detail"] = Query(default="inference_safe"),
     use_case: ListTracesUseCase = Depends(get_list_traces_use_case),  # noqa: B008
 ) -> TraceListResponse:
-    page = use_case.execute(
+    from_ts = _parse_bound_timestamp(started_from, field_name="started_from", end_of_day=False)
+    to_ts = _parse_bound_timestamp(started_to, field_name="started_to", end_of_day=True)
+    result = use_case.execute(
         application_id=application_id,
         application_type=application_type,
+        application_version=application_version,
         execution_status=execution_status,
         failure_class=failure_class,
         from_ts=from_ts,
         to_ts=to_ts,
-        limit=limit,
-        cursor=cursor,
+        page=page,
+        page_size=page_size,
         projection=projection,
     )
     return TraceListResponse(
@@ -129,13 +188,17 @@ def list_traces(
                 ingestion_mode=item.ingestion_mode,
                 environment=item.environment,
                 event_count=item.event_count,
+                evidence_completeness=None,
+                application_outcome=None,
                 last_app_state=item.last_app_state,
                 last_rag_stage=item.last_rag_stage,
                 scenario_metadata=item.scenario_metadata,
             )
-            for item in page.items
+            for item in result.items
         ],
-        next_cursor=page.next_cursor,
+        page=result.page,
+        page_size=result.page_size,
+        total=result.total,
     )
 
 

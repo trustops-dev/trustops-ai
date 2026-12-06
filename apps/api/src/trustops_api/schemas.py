@@ -30,6 +30,7 @@ class ApplicationResponse(BaseModel):
     display_name: str
     owner_team: str
     created_at: datetime | None
+    versions: list[str] = Field(default_factory=list)
 
 
 class ApplicationListResponse(BaseModel):
@@ -76,6 +77,8 @@ class TraceSummaryResponse(BaseModel):
     ingestion_mode: str
     environment: str
     event_count: int
+    evidence_completeness: Literal["COMPLETE", "INCOMPLETE", "INCONCLUSIVE"] | None = None
+    application_outcome: str | None = None
     last_app_state: str | None
     last_rag_stage: str | None
     scenario_metadata: dict[str, Any] | None = None
@@ -83,7 +86,9 @@ class TraceSummaryResponse(BaseModel):
 
 class TraceListResponse(BaseModel):
     items: list[TraceSummaryResponse]
-    next_cursor: str | None
+    page: int
+    page_size: int
+    total: int
 
 
 class TraceEventResponse(BaseModel):
@@ -107,6 +112,7 @@ class TraceDetailResponse(BaseModel):
     schema_version: str
     application_id: str
     application_type: Literal["agent", "rag"]
+    application_version: str | None = None
     ingestion_mode: str
     is_partial_walkthrough: bool
     environment: str
@@ -114,6 +120,9 @@ class TraceDetailResponse(BaseModel):
     completed_at: datetime
     total_latency_ms: int
     execution_status: str
+    event_count: int | None = None
+    evidence_completeness: Literal["COMPLETE", "INCOMPLETE", "INCONCLUSIVE"] | None = None
+    application_outcome: str | None = None
     last_app_state: str | None
     last_rag_stage: str | None
     root_request_id: str | None
@@ -127,6 +136,7 @@ class TraceDetailResponse(BaseModel):
     scenario_metadata: dict[str, Any] | None
     ingested_at: datetime | None
     events: list[TraceEventResponse]
+    missing_events: list[dict[str, Any]] | None = None
 
 
 class PreToolPolicyCheckRequest(BaseModel):

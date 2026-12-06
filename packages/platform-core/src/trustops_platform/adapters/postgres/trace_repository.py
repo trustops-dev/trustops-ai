@@ -337,28 +337,43 @@ class PostgresTraceRepository:
         *,
         application_id: str | None = None,
         application_type: str | None = None,
+        application_version: str | None = None,
         execution_status: str | None = None,
         failure_class: str | None = None,
         from_ts: datetime | None = None,
         to_ts: datetime | None = None,
         limit: int = 25,
         cursor: str | None = None,
+        page: int | None = None,
+        page_size: int | None = None,
         projection: TraceProjection = "inference_safe",
     ) -> TracePage:
-        if limit < 1 or limit > 100:
-            raise ValueError(f"limit must be between 1 and 100 inclusive, got {limit}")
+        effective_limit = page_size if page_size is not None else limit
+        effective_page = page if page is not None else 1
+        if effective_limit < 1 or effective_limit > 100:
+            raise InvalidFilterError(
+                f"page_size/limit must be between 1 and 100 inclusive, got {effective_limit}"
+            )
+        if effective_page < 1:
+            raise InvalidFilterError(f"page must be >= 1, got {effective_page}")
+        if from_ts is not None and to_ts is not None and from_ts > to_ts:
+            raise InvalidFilterError("started_from must be <= started_to.")
         if failure_class is not None and failure_class not in FAILURE_CLASSES_ENUM:
             raise InvalidFilterError(f"Unsupported failure_class filter: {failure_class!r}")
         if projection not in ("ui_detail", "inference_safe"):
             raise InvalidFilterError(f"Unsupported trace projection: {projection!r}")
 
-        stmt = select(TraceModel)
+        base_stmt = select(TraceModel)
         if application_id is not None:
-            stmt = stmt.where(TraceModel.application_id == application_id)
+            base_stmt = base_stmt.where(TraceModel.application_id == application_id)
         if application_type is not None:
-            stmt = stmt.where(TraceModel.application_type == application_type)
+            base_stmt = base_stmt.where(TraceModel.application_type == application_type)
+        if application_version is not None:
+            base_stmt = base_stmt.where(
+                TraceModel.versions_json["application_version"].astext == application_version
+            )
         if execution_status is not None:
-            stmt = stmt.where(TraceModel.execution_status == execution_status)
+            base_stmt = base_stmt.where(TraceModel.execution_status == execution_status)
         if failure_class is not None:
             pred_exists = exists(
                 select(1)
@@ -368,7 +383,7 @@ class PostgresTraceRepository:
                     _FAILURE_PREDICTIONS_TBL.c.primary_failure_class == failure_class,
                 )
             )
-            stmt = stmt.where(
+            base_stmt = base_stmt.where(
                 or_(
                     TraceModel.scenario_metadata_json["injected_failure_class"].astext
                     == failure_class,
@@ -376,10 +391,15 @@ class PostgresTraceRepository:
                 )
             )
         if from_ts is not None:
-            stmt = stmt.where(TraceModel.started_at >= from_ts)
+            base_stmt = base_stmt.where(TraceModel.started_at >= from_ts)
         if to_ts is not None:
-            stmt = stmt.where(TraceModel.started_at <= to_ts)
+            base_stmt = base_stmt.where(TraceModel.started_at <= to_ts)
 
+        total = int(
+            self._session.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0
+        )
+
+        stmt = base_stmt
         if cursor is not None:
             c_started_at, c_trace_id = _decode_cursor(cursor)
             stmt = stmt.where(
@@ -391,13 +411,21 @@ class PostgresTraceRepository:
                     ),
                 )
             )
-
-        stmt = stmt.order_by(TraceModel.started_at.desc(), TraceModel.trace_id.asc()).limit(
-            limit + 1
-        )
-        rows = list(self._session.scalars(stmt).all())
-        has_more = len(rows) > limit
-        page_rows = rows[:limit]
+            stmt = stmt.order_by(TraceModel.started_at.desc(), TraceModel.trace_id.asc()).limit(
+                effective_limit + 1
+            )
+            rows = list(self._session.scalars(stmt).all())
+            has_more = len(rows) > effective_limit
+            page_rows = rows[:effective_limit]
+        else:
+            offset = (effective_page - 1) * effective_limit
+            stmt = (
+                stmt.order_by(TraceModel.started_at.desc(), TraceModel.trace_id.asc())
+                .offset(offset)
+                .limit(effective_limit)
+            )
+            page_rows = list(self._session.scalars(stmt).all())
+            has_more = (offset + len(page_rows)) < total
 
         event_counts: dict[str, int] = {}
         if page_rows:
@@ -437,9 +465,17 @@ class PostgresTraceRepository:
             for r in page_rows
         )
         next_cursor = (
-            _encode_cursor(page_rows[-1].started_at, page_rows[-1].trace_id) if has_more else None
+            _encode_cursor(page_rows[-1].started_at, page_rows[-1].trace_id)
+            if has_more and page_rows
+            else None
         )
-        return TracePage(items=items, next_cursor=next_cursor)
+        return TracePage(
+            items=items,
+            next_cursor=next_cursor,
+            page=effective_page,
+            page_size=effective_limit,
+            total=total,
+        )
 
     def record_quarantine_reject(self, reject: QuarantinedTraceRecord) -> None:
         model = QuarantinedTraceRejectModel(

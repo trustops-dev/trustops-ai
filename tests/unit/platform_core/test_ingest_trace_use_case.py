@@ -93,16 +93,34 @@ class _InMemoryTraceRepo(TraceRepository):
         *,
         application_id: str | None = None,
         application_type: str | None = None,
+        application_version: str | None = None,
         execution_status: str | None = None,
         failure_class: str | None = None,
         from_ts: datetime | None = None,
         to_ts: datetime | None = None,
         limit: int = 25,
         cursor: str | None = None,
+        page: int | None = None,
+        page_size: int | None = None,
         projection: TraceProjection = "inference_safe",
     ) -> TracePage:
+        effective_limit = page_size if page_size is not None else limit
+        effective_page = page if page is not None else 1
         items: list[TraceSummary] = []
         for trace in self.traces.values():
+            if application_id is not None and trace.application_id != application_id:
+                continue
+            if application_type is not None and trace.application_type != application_type:
+                continue
+            app_ver = trace.versions.get("application_version")
+            if application_version is not None and app_ver != application_version:
+                continue
+            if execution_status is not None and trace.execution_status != execution_status:
+                continue
+            if from_ts is not None and trace.started_at < from_ts:
+                continue
+            if to_ts is not None and trace.started_at > to_ts:
+                continue
             injected = (
                 trace.scenario_metadata.get("injected_failure_class")
                 if isinstance(trace.scenario_metadata, dict)
@@ -115,7 +133,7 @@ class _InMemoryTraceRepo(TraceRepository):
                     trace_id=trace.trace_id,
                     application_id=trace.application_id,
                     application_type=trace.application_type,
-                    application_version=None,
+                    application_version=app_ver if isinstance(app_ver, str) else None,
                     started_at=trace.started_at,
                     completed_at=trace.completed_at,
                     total_latency_ms=trace.total_latency_ms,
@@ -132,7 +150,15 @@ class _InMemoryTraceRepo(TraceRepository):
                     ),
                 )
             )
-        return TracePage(items=tuple(items[:limit]), next_cursor=None)
+        offset = (effective_page - 1) * effective_limit
+        sliced = tuple(items[offset : offset + effective_limit])
+        return TracePage(
+            items=sliced,
+            next_cursor=None,
+            page=effective_page,
+            page_size=effective_limit,
+            total=len(items),
+        )
 
     def record_quarantine_reject(self, reject: QuarantinedTraceRecord) -> None:
         self.quarantined.append(reject)
@@ -304,3 +330,170 @@ def test_list_traces_use_case_validates_failure_class_and_gates_scenario_metadat
 
     with pytest.raises(InvalidFilterError):
         list_uc.execute(failure_class="NOT_A_REAL_CLASS")
+    with pytest.raises(InvalidFilterError):
+        list_uc.execute(page=0)
+    with pytest.raises(InvalidFilterError):
+        list_uc.execute(page_size=101)
+    with pytest.raises(InvalidFilterError):
+        list_uc.execute(
+            from_ts=datetime(2026, 11, 21, tzinfo=UTC),
+            to_ts=datetime(2026, 11, 20, tzinfo=UTC),
+        )
+
+    ver_page = list_uc.execute(application_version="rag_v1.0.0", page=1, page_size=10)
+    assert ver_page.total == 1
+    assert ver_page.page == 1
+    assert ver_page.page_size == 10
+    assert len(ver_page.items) == 1
+    assert list_uc.execute(application_version="rag_v9.9.9").total == 0
+
+
+def _sample_valid_agent_trace() -> dict[str, Any]:
+    """Schema-valid agent trace used as base for malformed-type and failure-preservation tests."""
+    return {
+        "trace_id": "tr_agent_base_01",
+        "schema_version": "1.18.0-draft",
+        "application_id": "procurement-agent",
+        "application_type": "agent",
+        "ingestion_mode": "LIVE_RUNTIME",
+        "is_partial_walkthrough": False,
+        "environment": "test",
+        "started_at": "2026-11-20T10:00:00.000Z",
+        "completed_at": "2026-11-20T10:00:01.000Z",
+        "total_latency_ms": 1000,
+        "execution_status": "COMPLETED",
+        "last_app_state": "COMPLETION",
+        "last_rag_stage": None,
+        "versions": {"application_version": "proc_v1.0.0"},
+        "metadata_availability": {"token_usage": {"status": "AVAILABLE"}},
+        "request": {
+            "request_id": "req_agent_1",
+            "request_revision": "rev_1",
+            "user_query": "Buy 5 laptops",
+        },
+        "execution_budget_telemetry": {"step_count": 2},
+        "events": [
+            {
+                "event_id": "e1",
+                "sequence_number": 1,
+                "timestamp": "2026-11-20T10:00:00.100Z",
+                "event_type": "agent_state",
+                "step_name": "state_transition",
+                "actor": "procurement_agent",
+                "parent_event_id": None,
+                "status": "OK",
+                "attributes": {"from_app_state": None, "to_app_state": "REQUEST_CAPTURED"},
+            },
+            {
+                "event_id": "e2",
+                "sequence_number": 2,
+                "timestamp": "2026-11-20T10:00:00.500Z",
+                "event_type": "final_response",
+                "step_name": "final_response",
+                "actor": "procurement_agent",
+                "parent_event_id": "e1",
+                "status": "OK",
+                "attributes": {"response_mode": "ACTION_CONFIRMATION"},
+            },
+        ],
+    }
+
+
+_MALFORMED_VALUES: list[tuple[str, Any]] = [
+    ("list_nonempty", ["agent"]),
+    ("list_empty", []),
+    ("dict_nonempty", {"type": "agent"}),
+    ("dict_empty", {}),
+    ("int", 123),
+    ("float", 1.5),
+    ("bool_true", True),
+    ("bool_false", False),
+    ("none", None),
+]
+
+
+@pytest.mark.parametrize(
+    ("field_name", "expected_code", "base_kind", "target"),
+    [
+        ("application_type", "ERR_APP_TYPE", "agent", "top"),
+        ("ingestion_mode", "ERR_INGESTION_MODE_INVALID", "agent", "top"),
+        ("environment", "ERR_ENVIRONMENT_INVALID", "agent", "top"),
+        ("execution_status", "ERR_EXECUTION_STATUS", "agent", "top"),
+        ("last_app_state", "ERR_STATE_STAGE_SEPARATION", "agent", "top"),
+        ("last_rag_stage", "ERR_STATE_STAGE_SEPARATION", "rag", "top"),
+        ("schema_version", "ERR_SCHEMA_VERSION_INVALID", "agent", "top"),
+        ("event_type", "ERR_EVENT_TYPE_INVALID", "agent", "event"),
+    ],
+)
+@pytest.mark.parametrize(("value_label", "bad_value"), _MALFORMED_VALUES)
+def test_malformed_field_types_quarantine_without_type_error(
+    field_name: str,
+    expected_code: str,
+    base_kind: str,
+    target: str,
+    value_label: str,
+    bad_value: Any,
+) -> None:
+    app_repo = _InMemoryAppRepo()
+    trace_repo = _InMemoryTraceRepo()
+    use_case = IngestTraceUseCase(lambda: _InMemoryUoW(app_repo, trace_repo))
+
+    payload = (
+        _sample_valid_agent_trace()
+        if base_kind == "agent"
+        else _sample_valid_rag_semantic_failure()
+    )
+    payload["trace_id"] = f"tr_bad_{field_name}_{value_label}"
+    if target == "top":
+        payload[field_name] = bad_value
+    elif target == "event":
+        payload["events"][0][field_name] = bad_value
+
+    with pytest.raises(StructuralTraceValidationError) as exc_info:
+        use_case.execute(payload)
+
+    assert expected_code in exc_info.value.failure_codes
+    assert len(trace_repo.quarantined) == 1
+    assert trace_repo.quarantined[0].quarantine_id == exc_info.value.quarantine_id
+    assert trace_repo.traces == {}
+
+
+@pytest.mark.parametrize(
+    ("value_label", "bad_value"),
+    [pair for pair in _MALFORMED_VALUES if pair[1] is not None] + [("empty_str", "")],
+)
+def test_malformed_parent_event_id_quarantines_without_type_error(
+    value_label: str,
+    bad_value: Any,
+) -> None:
+    app_repo = _InMemoryAppRepo()
+    trace_repo = _InMemoryTraceRepo()
+    use_case = IngestTraceUseCase(lambda: _InMemoryUoW(app_repo, trace_repo))
+
+    payload = _sample_valid_agent_trace()
+    payload["trace_id"] = f"tr_bad_parent_event_id_{value_label}"
+    payload["events"][1]["parent_event_id"] = bad_value
+
+    with pytest.raises(StructuralTraceValidationError) as exc_info:
+        use_case.execute(payload)
+
+    assert "ERR_PARENT_EVENT_UNRESOLVED" in exc_info.value.failure_codes
+    assert len(trace_repo.quarantined) == 1
+    assert trace_repo.quarantined[0].quarantine_id == exc_info.value.quarantine_id
+    assert trace_repo.traces == {}
+
+
+def test_structurally_valid_failed_execution_status_is_ingested_not_quarantined() -> None:
+    app_repo = _InMemoryAppRepo()
+    trace_repo = _InMemoryTraceRepo()
+    use_case = IngestTraceUseCase(lambda: _InMemoryUoW(app_repo, trace_repo))
+
+    payload = _sample_valid_agent_trace()
+    payload["trace_id"] = "tr_valid_app_failure_01"
+    payload["execution_status"] = "FAILED"
+
+    outcome = use_case.execute(payload)
+    assert outcome.status == "CREATED"
+    assert outcome.trace_id == "tr_valid_app_failure_01"
+    assert trace_repo.quarantined == []
+    assert trace_repo.traces["tr_valid_app_failure_01"].execution_status == "FAILED"

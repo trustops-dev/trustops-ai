@@ -109,7 +109,7 @@ class TrustOpsClient:
         authorization_snapshot: dict[str, Any],
         simulate_verdict: str = "ALLOW",
     ) -> dict[str, Any]:
-        """Call `/api/v1/policy/check` with explicit environment context."""
+        """Call `/v1/policy/check` with explicit environment context."""
         payload = {
             "check_id": check_id,
             "environment": self.config.environment,

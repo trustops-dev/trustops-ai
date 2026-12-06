@@ -35,12 +35,15 @@ class TraceRepository(Protocol):
         *,
         application_id: str | None = None,
         application_type: str | None = None,
+        application_version: str | None = None,
         execution_status: str | None = None,
         failure_class: str | None = None,
         from_ts: datetime | None = None,
         to_ts: datetime | None = None,
         limit: int = 25,
         cursor: str | None = None,
+        page: int | None = None,
+        page_size: int | None = None,
         projection: TraceProjection = "inference_safe",
     ) -> TracePage:
         """List traces ordered deterministically by (started_at DESC, trace_id ASC)."""

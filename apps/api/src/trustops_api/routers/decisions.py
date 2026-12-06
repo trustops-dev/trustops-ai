@@ -12,7 +12,7 @@ from trustops_api.dependencies import get_container
 from trustops_api.schemas import PreToolPolicyCheckRequest, PreToolPolicyCheckResponse
 from trustops_sdk.trustops_sdk import PreToolPolicyStubClient
 
-router = APIRouter(prefix="/api/v1/policy", tags=["policy-stub"])
+router = APIRouter(prefix="/v1/policy", tags=["policy-stub"])
 
 _STUB_NOTICE = (
     "STUB_CONTRACT_TEST only (Week 3 transport contract); "
