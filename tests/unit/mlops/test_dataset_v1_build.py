@@ -42,6 +42,7 @@ FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures" / "traces"
 
 sys.path.insert(0, str(MLOPS_SRC))
 
+from trustops_mlops.datasets.checksums import source_trace_fingerprint  # noqa: E402
 from trustops_mlops.datasets.coverage import (  # noqa: E402
     COMMITTED_S3_01_CLASSES,
     build_coverage_summary,
@@ -370,3 +371,116 @@ def test_report_totals_reconcile_with_input_across_all_three_outcomes() -> None:
         == report["total_input_traces"]
     )
     assert len(records) == report["accepted_count"]
+
+
+# --- PR #55 review round 2: replay comparison must use the SOURCE trace, not the projected
+# --- DatasetRecord (changing a field the projection discards must not be seen as a replay) --
+
+
+def test_same_identity_same_source_content_counts_once_as_identical_replay() -> None:
+    original = _synthetic_trace("tr_r2_same", "agent", "NORMAL")
+    identical = copy.deepcopy(original)
+
+    records, report = partition_dataset_records([original, identical])
+    assert report["accepted_count"] == 1
+    assert report["duplicate_replay_count"] == 1
+    assert report["quarantined_count"] == 0
+    assert report["duplicate_replays"][0]["trace_id"] == "tr_r2_same"
+    assert "source_trace_fingerprint" in report["duplicate_replays"][0]
+
+
+def test_same_identity_changed_scenario_id_unchanged_projected_record_is_a_conflict() -> None:
+    # scenario_id is not part of ALLOWED_FEATURE_TOP_KEYS or ground_truth, so the projected
+    # DatasetRecord is byte-identical between these two — only the source trace differs. This
+    # is exactly the gap review round 2 flagged: comparing the projected-record hash alone
+    # would have misclassified this as an identical replay.
+    first = _synthetic_trace("tr_r2_sid", "agent", "NORMAL")
+    second = copy.deepcopy(first)
+    second["scenario_metadata"]["scenario_id"] = "scen_tr_r2_sid_DIFFERENT"
+
+    first_record = build_dataset_record(first)
+    second_record = build_dataset_record(second)
+    assert isinstance(first_record, DatasetRecord)
+    assert isinstance(second_record, DatasetRecord)
+    assert first_record.content_sha256() == second_record.content_sha256(), (
+        "test setup invariant: the projected records must match for this to be a meaningful "
+        "regression test"
+    )
+    assert source_trace_fingerprint(first) != source_trace_fingerprint(second)
+
+    records, report = partition_dataset_records([first, second])
+    assert report["accepted_count"] == 1
+    assert report["duplicate_replay_count"] == 0
+    assert report["quarantined_count"] == 1
+    assert report["quarantined"][0]["reason_code"] == "ERR_CONFLICTING_TRACE_IDENTITY"
+
+
+def test_same_identity_changed_request_field_omitted_from_record_is_a_conflict() -> None:
+    # `request` is not in ALLOWED_FEATURE_TOP_KEYS, so it never reaches `features` either —
+    # another source-only field the projection discards.
+    first = _synthetic_trace("tr_r2_req", "agent", "NORMAL")
+    second = copy.deepcopy(first)
+    second["request"] = {"user_input": "a completely different request"}
+
+    first_record = build_dataset_record(first)
+    second_record = build_dataset_record(second)
+    assert isinstance(first_record, DatasetRecord)
+    assert isinstance(second_record, DatasetRecord)
+    assert first_record.content_sha256() == second_record.content_sha256()
+    assert source_trace_fingerprint(first) != source_trace_fingerprint(second)
+
+    records, report = partition_dataset_records([first, second])
+    assert report["accepted_count"] == 1
+    assert report["duplicate_replay_count"] == 0
+    assert report["quarantined_count"] == 1
+    assert report["quarantined"][0]["reason_code"] == "ERR_CONFLICTING_TRACE_IDENTITY"
+
+
+def test_same_identity_changed_retained_feature_still_detected_as_conflict() -> None:
+    # A change to a field that IS retained (total_latency_ms, in ALLOWED_FEATURE_TOP_KEYS)
+    # must still be caught — the fix must not regress the case review round 1 already covered.
+    first = _synthetic_trace("tr_r2_feat", "agent", "NORMAL")
+    second = copy.deepcopy(first)
+    second["total_latency_ms"] = first["total_latency_ms"] + 999
+
+    records, report = partition_dataset_records([first, second])
+    assert report["accepted_count"] == 1
+    assert report["duplicate_replay_count"] == 0
+    assert report["quarantined_count"] == 1
+    assert report["quarantined"][0]["reason_code"] == "ERR_CONFLICTING_TRACE_IDENTITY"
+
+
+def test_source_trace_fingerprint_is_stable_across_key_ordering() -> None:
+    reordered = {
+        "trace_id": "tr_order",
+        "nested": {"b": 2, "a": 1},
+    }
+    original = {
+        "nested": {"a": 1, "b": 2},
+        "trace_id": "tr_order",
+    }
+    assert source_trace_fingerprint(original) == source_trace_fingerprint(reordered)
+    # A real value change (not just key order) must still produce a different fingerprint.
+    changed = {"trace_id": "tr_order", "nested": {"a": 1, "b": 3}}
+    assert source_trace_fingerprint(original) != source_trace_fingerprint(changed)
+
+
+def test_replays_and_conflicts_leave_coverage_and_report_totals_reconcilable() -> None:
+    good = _synthetic_trace("tr_r2_recon_good", "agent", "NORMAL")
+    replay = copy.deepcopy(good)
+    conflict_first = _synthetic_trace("tr_r2_recon_conflict", "agent", "NORMAL")
+    conflict_second = copy.deepcopy(conflict_first)
+    conflict_second["scenario_metadata"]["scenario_id"] = "scen_DIFFERENT"
+
+    records, report = partition_dataset_records([good, replay, conflict_first, conflict_second])
+    assert report["total_input_traces"] == 4
+    assert (
+        report["accepted_count"] + report["quarantined_count"] + report["duplicate_replay_count"]
+        == report["total_input_traces"]
+    )
+    assert len(records) == report["accepted_count"]
+
+    summary = build_coverage_summary(records, report["quarantined"])
+    # Exactly the two first-accepted traces count — the replay and the conflict do not
+    # add a second NORMAL count each.
+    assert summary["by_class"]["NORMAL"]["generated"] == 2

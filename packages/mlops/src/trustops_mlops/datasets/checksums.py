@@ -37,6 +37,33 @@ def content_sha256(obj: Any) -> str:
     return f"sha256:{hashlib.sha256(canonical_bytes(obj)).hexdigest()}"
 
 
+def source_trace_fingerprint(raw_trace: Any) -> str:
+    """Canonical content fingerprint of the SOURCE trace, computed on the full raw trace
+    *before* any ground-truth projection or feature-whitelisting strips fields.
+
+    Deliberately distinct from `DatasetRecord.content_sha256()` (in validation.py), which
+    hashes only the *projected* `features`+`ground_truth` a record exposes downstream — two
+    source traces that differ only in a field the projection discards (e.g. `request`, or
+    `scenario_metadata.scenario_id`) hash identically there, which is exactly the gap PR #55
+    review round 2 (Nour El-Rouby) flagged: comparing projected-record hashes alone let a
+    source-content change under a repeated `trace_id` be misclassified as an identical replay.
+    `partition_dataset_records` uses *this* fingerprint, not the projected-record hash, to
+    decide identical-replay vs. conflicting-identity.
+
+    Same canonicalization as `content_sha256` (sorted keys, stable across key ordering) — this
+    is a thin, separately-named wrapper purely so call sites and diagnostics are explicit about
+    which content representation (source vs. projected) is being compared; it carries no
+    different hashing behavior of its own.
+
+    This fingerprint is used only for internal, offline identity bookkeeping in the report it
+    is attached to (`DuplicateReplayNotice`/`QuarantineIssue` detail) — it is a one-way SHA-256
+    digest of the source trace, never the source trace's own field values, and it is never
+    written into a `DatasetRecord.features`/`ground_truth` or any other value inference can
+    read; it does not change what `project_trace_for_inference`/`ALLOWED_FEATURE_TOP_KEYS`
+    already keep out of model-facing output."""
+    return content_sha256(raw_trace)
+
+
 def quarantine_id(trace_id: str, reason_code: str) -> str:
     """Stable identifier for one quarantine-log entry, derived from (trace_id, reason_code)
     rather than a random UUID — re-running the same build against the same rejected trace

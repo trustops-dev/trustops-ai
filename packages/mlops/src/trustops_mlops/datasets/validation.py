@@ -56,7 +56,7 @@ from trustops_sdk.validate_s1_01_schema_v1_11 import (
     project_trace_for_inference,
 )
 
-from .checksums import content_sha256
+from .checksums import content_sha256, source_trace_fingerprint
 
 # Final feature schema (S1-05 §RQ1, Ahmed ACCEPT WITH AMENDMENT): the whitelist of top-level
 # fields a dataset record's `features` namespace may carry. `trace_id` is row identity for
@@ -108,17 +108,23 @@ class QuarantineIssue:
 @dataclass
 class DuplicateReplayNotice:
     """Reports an *identical* repeat of an already-accepted trace_id (same trace_id, same
-    full record content) — not an error, and not quarantined, but explicitly reported rather
-    than silently re-counted: idempotent re-ingestion must not inflate accepted/validated
-    coverage. A repeat under the same trace_id with *different* content is a different case
-    (a genuine identity conflict) and is reported as a `QuarantineIssue` instead — see
-    `partition_dataset_records`."""
+    SOURCE trace content — see `source_trace_fingerprint`, not the projected `DatasetRecord`
+    content hash) — not an error, and not quarantined, but explicitly reported rather than
+    silently re-counted: idempotent re-ingestion must not inflate accepted/validated coverage.
+    A repeat under the same trace_id with *different* source content is a different case (a
+    genuine identity conflict) and is reported as a `QuarantineIssue` instead — see
+    `partition_dataset_records`. `source_trace_fingerprint` is the field name here (not
+    `content_sha256`) specifically to keep diagnostics explicit about which content
+    representation (source vs. projected) was compared (PR #55 review round 2)."""
 
     trace_id: str
-    content_sha256: str
+    source_trace_fingerprint: str
 
     def to_dict(self) -> dict[str, Any]:
-        return {"trace_id": self.trace_id, "content_sha256": self.content_sha256}
+        return {
+            "trace_id": self.trace_id,
+            "source_trace_fingerprint": self.source_trace_fingerprint,
+        }
 
 
 @dataclass
@@ -256,21 +262,27 @@ def partition_dataset_records(
     excluded for a malformed `trace_id` is reported under `"<unknown>"`, not its real broken
     value.
 
-    Repeated `trace_id` values (PR #55 review round 1, P2 finding 2) are handled separately
-    from `checksums.find_duplicate_content`'s batch-level duplicate-content report — that
-    helper is not wired into this pass, because repeated *identity* and duplicate *content*
-    are different questions here: a trace_id seen again with byte-identical record content is
-    an idempotent replay (reported, but must not inflate accepted/validated coverage — see
-    `DuplicateReplayNotice`); a trace_id seen again with *different* content is a genuine
-    identity conflict (quarantined under `ERR_CONFLICTING_TRACE_IDENTITY`, excluded from
-    coverage pending manual resolution, never silently accepted alongside the first). The
+    Repeated `trace_id` values (PR #55 review round 1, P2 finding 2; corrected in review
+    round 2 — see below) are handled separately from `checksums.find_duplicate_content`'s
+    batch-level duplicate-content report — that helper is not wired into this pass, because
+    repeated *identity* and duplicate *content* are different questions here: a trace_id seen
+    again with an identical SOURCE trace (by `source_trace_fingerprint`, computed on the raw
+    trace before projection) is an idempotent replay (reported, but must not inflate
+    accepted/validated coverage — see `DuplicateReplayNotice`); a trace_id seen again with a
+    *different* source trace is a genuine identity conflict (quarantined under
+    `ERR_CONFLICTING_TRACE_IDENTITY`, excluded from coverage pending manual resolution, never
+    silently accepted alongside the first) — even when the two source traces happen to project
+    to the same `DatasetRecord` (e.g. differing only in `request` or `scenario_metadata.
+    scenario_id`, fields the projection/whitelist discards). The comparison below is
+    deliberately on the SOURCE trace fingerprint, not `DatasetRecord.content_sha256()`: review
+    round 1 compared the latter, which missed exactly that case (PR #55 review round 2). The
     placeholder trace_id `"<unknown>"` (malformed/missing on the raw trace) is explicitly
     exempted from both checks — unrelated traces that each failed to carry a real identifier
     must not be treated as duplicates or conflicts of one another."""
     records: list[DatasetRecord] = []
     issues: list[QuarantineIssue] = []
     duplicate_replays: list[DuplicateReplayNotice] = []
-    seen_content_by_trace_id: dict[str, str] = {}
+    seen_fingerprint_by_trace_id: dict[str, str] = {}
 
     for t in raw_traces:
         result = build_dataset_record(t)
@@ -282,14 +294,18 @@ def partition_dataset_records(
             records.append(result)
             continue
 
-        content_hash = result.content_sha256()
-        prior_hash = seen_content_by_trace_id.get(result.trace_id)
-        if prior_hash is None:
-            seen_content_by_trace_id[result.trace_id] = content_hash
+        # Compared on `t` (the raw SOURCE trace), not on `result` (the projected
+        # DatasetRecord) — see the docstring above and PR #55 review round 2.
+        fingerprint = source_trace_fingerprint(t)
+        prior_fingerprint = seen_fingerprint_by_trace_id.get(result.trace_id)
+        if prior_fingerprint is None:
+            seen_fingerprint_by_trace_id[result.trace_id] = fingerprint
             records.append(result)
-        elif content_hash == prior_hash:
+        elif fingerprint == prior_fingerprint:
             duplicate_replays.append(
-                DuplicateReplayNotice(trace_id=result.trace_id, content_sha256=content_hash)
+                DuplicateReplayNotice(
+                    trace_id=result.trace_id, source_trace_fingerprint=fingerprint
+                )
             )
         else:
             issues.append(
@@ -297,10 +313,11 @@ def partition_dataset_records(
                     trace_id=result.trace_id,
                     reason_code="ERR_CONFLICTING_TRACE_IDENTITY",
                     detail=(
-                        f"trace_id {result.trace_id!r} was already accepted with different "
-                        "record content (content_sha256 differs); conflicting records are "
-                        "excluded from validated coverage pending manual resolution, not "
-                        "merged or silently preferred"
+                        f"trace_id {result.trace_id!r} was already accepted with a different "
+                        "source trace (source_trace_fingerprint differs, independent of "
+                        "whether the projected dataset records happen to match); conflicting "
+                        "records are excluded from validated coverage pending manual "
+                        "resolution, not merged or silently preferred"
                     ),
                 )
             )
