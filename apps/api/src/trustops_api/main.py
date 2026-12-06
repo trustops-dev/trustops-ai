@@ -31,6 +31,11 @@ def create_app(
     app = FastAPI(
         title="TrustOps AI Platform API",
         version="0.1.0",
+        description=(
+            "TrustOps AI ingestion, trace query, application registry, and Week 3 "
+            "STUB_CONTRACT_TEST pre-tool policy check API. "
+            "Authentication: None enforced in current revision; all endpoints are open."
+        ),
         lifespan=make_lifespan(
             container=container,
             database_url=database_url,

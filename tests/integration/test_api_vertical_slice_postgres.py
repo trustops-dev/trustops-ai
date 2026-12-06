@@ -27,6 +27,7 @@ from trustops_api import AppContainer, build_container, create_app
 from trustops_sdk import (
     REDACTED_PLACEHOLDER,
     ProcurementRuntimeEmitter,
+    RagRuntimeEmitter,
     SdkConfig,
     TrustOpsClient,
 )
@@ -496,6 +497,46 @@ def test_api_vertical_slice_sdk_to_postgres_and_queries(api_container: AppContai
         failed_res = client.post("/v1/traces", json=valid_failed)
         assert failed_res.status_code == 201
         assert failed_res.json()["status"] == "CREATED"
+
+        # 11. SDK-generated RagRuntimeEmitter trace (healthy zero-hit + abstention) -> POST/GET roundtrip
+        rag_sdk = TrustOpsClient(
+            SdkConfig(
+                api_base_url="http://testserver",
+                application_id="enterprise-rag",
+                application_type="rag",
+                environment="test",
+                versions={"application_version": "rag_v2.0.0", "retriever_version": "hybrid_v1"},
+            ),
+            transport=httpx.MockTransport(_testclient_handler),
+        )
+        try:
+            with rag_sdk.start_trace(
+                trace_id="tr_e2e_rag_sdk_zero_01",
+                request={"request_id": "req_rz_1", "request_revision": "r1", "user_query": "SLA?"},
+            ) as rag_ctx:
+                rag_em = RagRuntimeEmitter(rag_ctx)
+                rag_em.record_retrieval(
+                    retrieval_id="ret_zero_1",
+                    query_text="SLA?",
+                    returned_count=0,
+                    execution_status="COMPLETED_ZERO_HITS",
+                    retrieved_documents=[],
+                )
+                rag_em.record_final_response(
+                    response_mode="ABSTENTION",
+                    delivered_response_text="Insufficient evidence.",
+                    is_abstention=True,
+                )
+            rag_env = rag_ctx.to_envelope(execution_status="ABSTAINED")
+            rag_ingest = rag_sdk.submit_trace(rag_env)
+            assert rag_ingest["status"] == "CREATED"
+        finally:
+            rag_sdk.close()
+
+        rag_get = client.get("/v1/traces/tr_e2e_rag_sdk_zero_01")
+        assert rag_get.status_code == 200
+        assert rag_get.json()["last_rag_stage"] == "ABSTENTION"
+        assert rag_get.json()["application_version"] == "rag_v2.0.0"
 
 
 def test_dashboard_api_client_against_live_fastapi_postgres(

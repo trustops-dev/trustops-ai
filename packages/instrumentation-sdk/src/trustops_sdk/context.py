@@ -340,7 +340,7 @@ class TraceContext:
         **kwargs: Any,
     ) -> dict[str, Any]:
         if self.application_type == "rag":
-            self.last_rag_stage = "RETRIEVAL_COMPLETED"
+            self.last_rag_stage = "ERROR" if status == "ERROR" else "RETRIEVAL_COMPLETED"
         return self.emitter.emit(
             event_type="retrieval",
             step_name=step_name,

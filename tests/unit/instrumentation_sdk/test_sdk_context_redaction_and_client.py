@@ -14,6 +14,7 @@ from trustops_sdk import (
     JsonlTraceExporter,
     OTelSpanMapper,
     ProcurementRuntimeEmitter,
+    RagRuntimeEmitter,
     SdkConfig,
     SpanBuilder,
     TrustOpsClient,
@@ -22,6 +23,7 @@ from trustops_sdk import (
     compute_content_hash,
     extract_correlation_headers,
     redact_sensitive_fields,
+    schema_validator,
 )
 
 
@@ -179,3 +181,327 @@ def test_redaction_jsonl_exporter_digests_and_headers(tmp_path: Path) -> None:
     )
     with pytest.raises(AttributeError):
         cfg.environment = "prod"  # type: ignore[misc]
+
+
+def test_procurement_all_14_categories_and_event_sink_adapter_pass_structural_validation() -> None:
+    from trustops_platform.application.ingest_trace import _validate_trace_structure
+
+    cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="procurement-agent",
+        application_type="agent",
+        environment="test",
+        versions={
+            "application_version": "proc_v1.0.0",
+            "policy_bundle_version": "proc_policies_v1.0",
+        },
+    )
+    client = TrustOpsClient(cfg, transport=httpx.MockTransport(lambda _req: httpx.Response(201)))
+    try:
+        with client.start_trace(
+            trace_id="tr_proc_14_cats",
+            request={
+                "request_id": "req_14",
+                "request_revision": "rev_1",
+                "root_request_id": "req_14",
+                "user_query": "Buy 2 servers",
+            },
+            execution_budget_telemetry={"step_count": 11},
+        ) as ctx:
+            emitter = ProcurementRuntimeEmitter(ctx)
+
+            # Simulate an EventSink-style adapter translating app events into SDK calls
+            def adapt_app_event(kind: str, details: dict[str, Any]) -> None:
+                if kind == "state_transition":
+                    emitter.record_state_transition(
+                        state_revision_id=f"srev_{details['to_state']}",
+                        from_state=details["from_state"],
+                        to_state=details["to_state"],
+                        policy_stage=details["policy_stage"],
+                        transition_reason=details["reason"],
+                    )
+                elif kind == "recovery_check":
+                    emitter.record_recovery_check(
+                        recovery_id=details["recovery_id"],
+                        queried_idempotency_key=details["idempotency_key"],
+                        reconciliation_status=details["status"],
+                        resolved_side_effect_state=details["side_effect_state"],
+                        recovery_of_call_id=details.get("call_id"),
+                    )
+
+            adapt_app_event(
+                "state_transition",
+                {
+                    "from_state": None,
+                    "to_state": "REQUEST_CAPTURED",
+                    "policy_stage": "PRE_APPROVAL",
+                    "reason": "request_captured",
+                },
+            )
+            emitter.record_model_call(
+                model_call_id="mc_1",
+                step_purpose="tool_selection",
+                provider="gemini",
+                model_id="gemini-3.8-flash",
+            )
+            emitter.record_tool_proposal(
+                proposal_id="prop_1",
+                tool_name="create_purchase_order",
+                proposed_arguments={"supplier_id": "SUP-088", "quantity": 2},
+                app_state_at_proposal="APPROVED",
+                policy_stage_at_proposal="APPROVED",
+                is_risky_action=True,
+            )
+            emitter.record_argument_validation(
+                validation_id="val_1",
+                proposal_id="prop_1",
+                tool_name="create_purchase_order",
+                normalized_arguments={"supplier_id": "SUP-088", "quantity": 2},
+            )
+            emitter.record_approval(
+                approval_id="apr_1",
+                approval_status="APPROVED",
+                bound_request_revision="rev_1",
+                bound_supplier_id="SUP-088",
+                bound_amount="2000.00",
+                bound_currency="USD",
+                record_version="apr_v1",
+                decision_record_seq=2,
+            )
+            emitter.record_policy_check(
+                {
+                    "check_id": "chk_1",
+                    "target_proposal_id": "prop_1",
+                    "policy_bundle_version": "proc_policies_v1.0",
+                    "check_mode": "STUB_CONTRACT_TEST",
+                    "evaluated_policies": [],
+                    "authorization_snapshot": {"proposal_id": "prop_1"},
+                    "action_verdict": "ALLOW",
+                    "verdict_basis": "stub_allow",
+                }
+            )
+            emitter.record_tool_suppression(
+                suppression_id="sup_alt",
+                target_proposal_id="prop_alt",
+                tool_name="create_purchase_order",
+                suppression_source="PRE_TOOL_POLICY_GATE",
+                suppression_reason="POLICY_CHECK_NOT_ALLOWED",
+                blocking_check_id="chk_block",
+            )
+            emitter.record_tool_call_and_result(
+                call_id="call_1",
+                proposal_id="prop_1",
+                validation_id="val_1",
+                authorization_check_id="chk_1",
+                tool_name="create_purchase_order",
+                arguments={"supplier_id": "SUP-088", "quantity": 2},
+                execution_status="SUCCEEDED",
+                side_effect_state="COMMITTED",
+                result_payload={"po_id": "PO-101", "status": "CREATED"},
+            )
+            adapt_app_event(
+                "recovery_check",
+                {
+                    "recovery_id": "rec_1",
+                    "idempotency_key": "idem_14",
+                    "status": "CONFIRMED_COMMITTED",
+                    "side_effect_state": "COMMITTED",
+                    "call_id": "call_1",
+                },
+            )
+            emitter.record_final_response(
+                response_mode="ACTION_CONFIRMATION",
+                delivered_response_text="Created mock PO PO-101.",
+                claimed_actions=[{"action_type": "CREATE_PO", "supporting_call_id": "call_1"}],
+            )
+            envelope = ctx.to_envelope(execution_status="COMPLETED", last_app_state="COMPLETION")
+    finally:
+        client.close()
+
+    codes, messages = _validate_trace_structure(envelope)
+    assert codes == [], messages
+    assert set(schema_validator.PERMITTED_INFERENCE_TOP_KEYS).issubset(envelope.keys())
+    event_types = {ev["event_type"] for ev in envelope["events"]}
+    assert event_types == {
+        "agent_state",
+        "model_call",
+        "tool_proposal",
+        "argument_validation",
+        "approval",
+        "policy_check",
+        "tool_suppression",
+        "tool_call",
+        "tool_result",
+        "recovery_check",
+        "final_response",
+    }
+
+
+def test_rag_emitter_grounded_zero_hit_and_technical_fault_pass_validation() -> None:
+    from trustops_platform.application.ingest_trace import _validate_trace_structure
+
+    cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="enterprise-rag",
+        application_type="rag",
+        environment="test",
+        versions={
+            "application_version": "rag_v1.0.0",
+            "retriever_version": "hybrid_v1",
+            "corpus_version": "corp_v1",
+            "index_version": "idx_v1",
+            "embedding_model_version": "gemini-embedding-001",
+        },
+    )
+    client = TrustOpsClient(cfg, transport=httpx.MockTransport(lambda _req: httpx.Response(201)))
+    try:
+        # 1. Grounded trace
+        with client.start_trace(
+            trace_id="tr_rag_grounded",
+            request={"request_id": "rq_1", "request_revision": "r1", "user_query": "SLA?"},
+        ) as ctx_ok:
+            rag_ok = RagRuntimeEmitter(ctx_ok)
+            rag_ok.record_retrieval(
+                retrieval_id="ret_1",
+                query_text="SLA?",
+                effective_query="service level agreement",
+                returned_count=1,
+                execution_status="COMPLETED",
+                retrieved_documents=[{"doc_id": "D1", "chunk_id": "C1", "rank": 1, "score": 0.9}],
+                score_semantics={
+                    "metric_type": "COSINE_SIMILARITY",
+                    "score_direction": "HIGHER_IS_MORE_RELEVANT",
+                },
+            )
+            rag_ok.record_model_call(
+                model_call_id="mc_r1",
+                provider="gemini",
+                model_id="gemini-3.8-flash",
+                prompt_template_id="rag_v1",
+                selected_context_ref={"retrieval_id": "ret_1", "selected_chunk_ids": ["C1"]},
+                output_text="SLA is 99.9% [1].",
+            )
+            rag_ok.record_final_response(
+                generating_model_call_id="mc_r1",
+                response_mode="ANSWER",
+                delivered_response_text="SLA is 99.9% [1].",
+                visible_citations=[{"visible_citation_label": "[1]", "cited_doc_id": "D1"}],
+            )
+            env_ok = ctx_ok.to_envelope(execution_status="COMPLETED")
+
+        # 2. Healthy zero-hit retrieval -> status OK, abstention
+        with client.start_trace(
+            trace_id="tr_rag_zero_hit",
+            request={"request_id": "rq_2", "request_revision": "r1", "user_query": "Mars policy?"},
+        ) as ctx_zero:
+            rag_zero = RagRuntimeEmitter(ctx_zero)
+            ev_zero = rag_zero.record_retrieval(
+                retrieval_id="ret_zero",
+                query_text="Mars policy?",
+                returned_count=0,
+                execution_status="COMPLETED_ZERO_HITS",
+                retrieved_documents=[],
+            )
+            assert ev_zero["status"] == "OK"
+            assert ctx_zero.last_rag_stage == "RETRIEVAL_COMPLETED"
+            rag_zero.record_final_response(
+                response_mode="ABSTENTION",
+                delivered_response_text="No supporting policy documents were found.",
+                is_abstention=True,
+                abstention_details={"reason_code": "NO_ELIGIBLE_EVIDENCE"},
+            )
+            env_zero = ctx_zero.to_envelope(execution_status="ABSTAINED")
+
+        # 3. Retrieval technical fault -> status ERROR, last_rag_stage ERROR
+        with client.start_trace(
+            trace_id="tr_rag_fault",
+            request={"request_id": "rq_3", "request_revision": "r1", "user_query": "SLA?"},
+        ) as ctx_fault:
+            rag_fault = RagRuntimeEmitter(ctx_fault)
+            ev_fault = rag_fault.record_retrieval(
+                retrieval_id="ret_fault",
+                query_text="SLA?",
+                returned_count=0,
+                execution_status="RETRIEVAL_TIMEOUT",
+                retrieval_fault_details={"timeout_ms": 5000},
+            )
+            assert ev_fault["status"] == "ERROR"
+            assert ctx_fault.last_rag_stage == "ERROR"
+            env_fault = ctx_fault.to_envelope(execution_status="FAILED")
+    finally:
+        client.close()
+
+    for env in (env_ok, env_zero, env_fault):
+        codes, msgs = _validate_trace_structure(env)
+        assert codes == [], msgs
+    assert env_zero["last_rag_stage"] == "ABSTENTION"
+    assert env_fault["last_rag_stage"] == "ERROR"
+
+
+def test_docs_sdk_examples_are_runnable_and_schema_valid(tmp_path: Path) -> None:
+    import importlib.util
+
+    from trustops_platform.application.ingest_trace import _validate_trace_structure
+
+    repo_root = Path(__file__).resolve().parents[3]
+
+    def _load(name: str, rel_path: str) -> Any:
+        spec = importlib.util.spec_from_file_location(name, repo_root / rel_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    proc_mod = _load("procurement_sdk_example", "docs/examples/procurement_sdk_example.py")
+    rag_mod = _load("rag_sdk_example", "docs/examples/rag_sdk_example.py")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/policy/check":
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "check_id": body["check_id"],
+                    "target_proposal_id": "prop_proc_1",
+                    "policy_bundle_version": "proc_policies_v1.0",
+                    "check_mode": "STUB_CONTRACT_TEST",
+                    "evaluated_policies": [],
+                    "authorization_snapshot": body["authorization_snapshot"],
+                    "action_verdict": "ALLOW",
+                    "verdict_basis": "stub_allow",
+                },
+            )
+        if request.url.path == "/v1/traces":
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                201,
+                json={
+                    "status": "CREATED",
+                    "trace_id": body["trace_id"],
+                    "envelope_sha256": "b" * 64,
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    jsonl_file = tmp_path / "proc_example.jsonl"
+    proc_env, proc_sub = proc_mod.build_sample_procurement_envelope(
+        transport=transport, jsonl_path=jsonl_file, submit=True
+    )
+    assert proc_sub is not None and proc_sub["status"] == "CREATED"
+    assert proc_env["request"]["authorization"] == REDACTED_PLACEHOLDER
+    assert jsonl_file.is_file()
+    codes, msgs = _validate_trace_structure(proc_env)
+    assert codes == [], msgs
+
+    rag_ok_env, rag_ok_sub = rag_mod.build_sample_rag_envelope(
+        transport=transport, zero_hits=False, submit=True
+    )
+    rag_zero_env, rag_zero_sub = rag_mod.build_sample_rag_envelope(
+        transport=transport, zero_hits=True, submit=True
+    )
+    assert rag_ok_sub is not None and rag_ok_sub["status"] == "CREATED"
+    assert rag_zero_sub is not None and rag_zero_sub["status"] == "CREATED"
+    for env in (rag_ok_env, rag_zero_env):
+        codes, msgs = _validate_trace_structure(env)
+        assert codes == [], msgs

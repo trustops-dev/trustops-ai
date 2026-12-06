@@ -1,6 +1,6 @@
 # Trace Explorer API contract (dashboard side)
 
-Status: **aligned with `apps/api` for `/v1/applications`, `/v1/traces`, `/v1/traces/{trace_id}`, and `/v1/policy/check`.** `POST /v1/auth/login` and server-side route authentication are not yet implemented in `apps/api` (deferred from the current database/API slice). This page records what the dashboard calls and tolerates, so the API and dashboard stay aligned in one place (`apps/dashboard/src/lib/api/`). Nothing here overrides the Trace Schema; field names are taken from `migrations/001_core.sql` and the Week 2 trace fixtures.
+Status: **aligned with `apps/api` for `/v1/applications`, `/v1/traces`, `/v1/traces/{trace_id}`, and `/v1/policy/check` (replaces earlier `/api/v1/*` draft paths).** Authentication: None enforced in current revision; all endpoints are open (`POST /v1/auth/login` and server-side route auth remain deferred from this database/API slice). This page records what the dashboard calls and tolerates, so the API and dashboard stay aligned in one place (`apps/dashboard/src/lib/api/`). Nothing here overrides the Trace Schema; field names are taken from `migrations/001_core.sql` and the Week 2 trace fixtures.
 
 The dashboard calls the API from the server only. The browser never sees the API address or the access token.
 
