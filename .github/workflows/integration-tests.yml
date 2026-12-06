@@ -1,0 +1,68 @@
+name: PostgreSQL Integration CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  postgres-migrations-and-claims:
+    name: PostgreSQL 17 migrations and claim consumption
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: trustops
+          POSTGRES_PASSWORD: trustops_ci_only
+          POSTGRES_DB: trustops_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U trustops -d trustops_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: postgresql://trustops:trustops_ci_only@localhost:5432/trustops_test
+      PYTHONPATH: .
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          version: "0.13.0"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install locked workspace
+        run: uv sync --locked --all-packages --all-groups --no-editable
+
+      - name: Apply authoritative SQL migrations on clean PostgreSQL 17
+        run: |
+          uv run --no-sync python scripts/apply_migrations.py
+          uv run --no-sync python scripts/apply_migrations.py --check
+
+      - name: Run PostgreSQL migration and claim-consumption integration tests
+        run: uv run --no-sync pytest -vv --tb=short tests/integration/test_migrations_and_claim_consumption_postgres.py
