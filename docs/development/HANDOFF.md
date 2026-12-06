@@ -1,0 +1,196 @@
+# Latest handoff · 6 December 2026
+
+## S2-01 Procurement Increment 1 submission handoff
+
+Nour El-Rouby's Sprint 2, Week 3 Procurement Increment 1 is implemented, validated, and documented for commit in `STUB_CONTRACT_TEST` scope. Branch `codex/s2-01-procurement-vertical-slice` fast-forwarded from `93dbdbc512a9d51a6f242e6d2a8cd0b55ac2d173` to verified GitHub `dev` at `ba8d5a33e06d1b62b6ff84562a8c38352b86edd3`. The six-file diff stayed byte-identical through synchronization and remains unstaged and uncommitted. The Procurement source and test files retain their accepted hashes.
+
+### Review disposition and pre-push findings
+
+Six independent review rounds and six remediation rounds were completed. On 6 December 2026, Nour El-Rouby waived Independent Verification Round 7 and accepted the residual independent-verification risk for this increment. The comprehensive pre-push assessment verified F-02, R-01, and R-07. All four original R-07 scenarios passed across retained or removed root indexes and original or replacement keys. They produced zero additional PO dispatches, create invocations, or business effects. The assessment supplies local evidence. Human Code Owner approval remains a separate pending submission step.
+
+F-01, F-03, F-04, F-05, F-06, R-02, R-04, R-05, and R-06 retain their earlier independent closures. R-03 remains deferred under OD-12 for process-local retention and recovery limits.
+
+- **PP-01 resolved.** The inherited `filelock==4.2.1` pin produced 30 distinct advisories in the complete Python audit. The isolated local correction was implemented and validated at `1314dec1d5cf0a826822f73d7012b61a718e0535`. Retain that commit as a local fallback only. Mohab's PR #49 delivered `filelock==4.3.3` on 6 December 2026 at `ba8d5a33e06d1b62b6ff84562a8c38352b86edd3`. The hosted post-merge audit passed, and the synchronized Procurement branch inherited the pin with an empty dependency diff against `dev`. The complete local audit also passed after synchronization. [PR #49](https://github.com/trustops-dev/trustops-ai/pull/49) · [Hosted Python dependency audit](https://github.com/trustops-dev/trustops-ai/actions/runs/47630086137/job/146020383392)
+- **PP-02 resolved.** The current task registry, progress, and handoff record the owner waiver, residual-risk acceptance, and completed pre-push verification. Earlier review entries preserve their original dispositions and next actions as historical records.
+- **PP-03 open, nonblocking.** The two moderate frontend `minimatch` advisories remain a dependency-maintenance follow-up. The prior required high-severity frontend audit passed. [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249) · [GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4)
+
+### Post-synchronization validation
+
+The local checks ran on the synchronized worktree using the approved PowerShell 7.7 environment, Python 3.12.10, and uv 0.13.0. The rebuilt non-editable Procurement wheel matched `workflow.py`, `mock_tools.py`, and `trace.py` byte for byte. The full unit and contract suite used the approved Windows host method for the MLOps hard-link tests. The post-sync audit used the complete locked export and the unchanged workflow flags `--require-hashes --disable-pip --strict`. [Testing guide](../operations/testing.md) · [Audit workflow](../../.github/workflows/dependency-checks.yml)
+
+| Validation | Verified local result |
+| --- | --- |
+| Full Python dependency audit | Exit 0, 54 dependencies, zero known vulnerabilities, zero skips. Included `filelock==4.3.3`. |
+| `uv lock --check` | 64 packages resolved. |
+| Ruff lint and formatting | Passed, 231 files already formatted. |
+| mypy | 63 source files checked. |
+| Import boundaries | Five kept, zero broken. |
+| Focused recovery and authorization | 73 passed. |
+| Procurement scaffold and boundaries | 157 passed. |
+| Full unit and contract suite | 1,668 passed, 46 existing governance skips, 12 passing subtests. |
+| G01 and SDK smoke | 34 passed. |
+| Week 2 authored proof fixtures | Both passed with zero findings against schema commit `882505573b3d28db362532e038100a91e9c0ea52`. |
+| Authoritative schema regression | 113/113 cases matched, with 2,788 passing baseline assertions. |
+| Git integrity | Whitespace and diff checks passed. The complete Procurement diff after sync retained raw SHA-256 `60c81f8fb0f2632d28d213a536c14bdcd3d73943761a255a738c57403557353b` before documentation finalization. |
+
+The counts above come from the post-sync local run. Earlier local results are retained below at their original revisions. The hosted Python audit, Python checks, and PostgreSQL 17 integration job passed on merged `dev`. Hosted CI for the Procurement change set awaits its task PR. [Checks on merged dev](https://github.com/trustops-dev/trustops-ai/commit/ba8d5a33e06d1b62b6ff84562a8c38352b86edd3/checks)
+
+### Open integration work
+
+| PR | GitHub status verified 6 December 2026 |
+| --- | --- |
+| [#38](https://github.com/trustops-dev/trustops-ai/pull/38) | Open against `dev`, behind its base, review required. Full pre-tool governance remains pending. |
+| [#39](https://github.com/trustops-dev/trustops-ai/pull/39) | Open and stacked on #38. Governance-side OD-04 and SA-03 amendments remain pending integration. |
+| [#49](https://github.com/trustops-dev/trustops-ai/pull/49) | Merged into `dev`. Migration runner, PostgreSQL 17 CI, and the corrected dependency are on the baseline. |
+| [#51](https://github.com/trustops-dev/trustops-ai/pull/51) | Open against `dev`. GitHub reports merge conflicts and requires review. SDK, API, and database integration remain pending. |
+| [#52](https://github.com/trustops-dev/trustops-ai/pull/52) | Open and stacked on #39. Governance follow-up remains pending integration. |
+
+Canonical SDK trace mapping, real governance enforcement in `ONLINE_PRE_TOOL`, durable recovery, atomic platform claims, PostgreSQL application integration, and dashboard integration remain open. The full RAG vertical slice and Week 4 joint acceptance for both applications are also open. OD-02, the operative OD-03 release, OD-04, OD-05, OD-06, OD-12, OD-14, and proposed GD-38 retain their recorded dispositions. [Decisions](../handover/DECISIONS.md) · [Open questions](../handover/OPEN_QUESTIONS.md)
+
+### Submission sequence
+
+After the documentation consistency check, the next pending action is the local commit, subject to Nour's authorization.
+
+1. Verify consistency across the task registry, progress, and handoff.
+2. Commit S2-01 Increment 1 locally.
+3. Push the task branch.
+4. Create a pull request targeting `dev`.
+5. Verify the mandatory GitHub CI checks on the submitted revision.
+6. Obtain Human Code Owner approval.
+7. Merge through protected-branch governance.
+8. Recover context and assess Increment 2 readiness.
+
+The entries below are historical checkpoints. Their review states and next actions describe the evidence available at the time.
+
+## S2-01 Procurement Increment 1 · Round 6 review remediation
+
+**Review state.** R-07 is resolved pending independent verification in `STUB_CONTRACT_TEST` scope. R-06 is independently closed across its 16 original reproductions. Recheck F-02 and R-01 with the R-07 evidence. The starting six-file unstaged diff at `codex/s2-01-procurement-vertical-slice` was 130,207 bytes with raw SHA-256 `5cb0028252ef74a1cf3c3e6abb3f2724ac3e806eb20fa5f2c48c025d69f51c41`. HEAD and verified GitHub `dev` were both `93dbdbc512a9d51a6f242e6d2a8cd0b55ac2d173`.
+
+**Recovery architecture.** The adapter call was inside the same error handler as status comparison, binding admission, and effect inspection. Comparing the adapter's status to `IDENTITY_CONFLICT` could raise before a valid root/key was retained. The adapter call now has its own error boundary. The owned response record supplies the root, key, and optional receipt. The workflow checks their types and consistency with retained mappings before using equality or indexing. A literal conflict can explain an off-pair binding. It still needs a relevant, coherent owner, and a same-pair conflict echo proves no ownership. An unusable status cannot veto coherent same-pair evidence. A damaged full receipt can support partial ownership only through a coherent independent root index. No new response types, statuses, or stores are needed. [State contract](../architecture/reference-applications/procurement-state-contract.md#unknown-po-outcome-and-recovery) · [Tool contract](../architecture/reference-applications/procurement-tool-contracts.md)
+
+**Settlement and dispatch.** Full payload and revision must verify before settlement. The workflow inspects effect fields after retaining ownership and keeps an unusable effect pending. Accepted PO identifiers are plain text before settlement comparison and event projection. An inconsistent effect cannot replace the first verified settlement or its correlation references. Evidence emission follows retention and has its own caller-owned failure behavior. Only an exact `None` with no known dispatch or accepted binding can reach the initial-flow branch. That flow still requires bound authorization and current evidence and records dispatch before invoking the creating adapter.
+
+**Validation.** Four before-fix probes from a genuine root-index-only response reached one extra PO call and create invocation each. Both cases with the index removed created `mock-po-2`. After the fix all four retained ownership, added zero PO calls, create invocations, or effects, and later recovered `mock-po-1` through its valid full receipt. The 13 new cases comprise four genuine R-07 sequences, six field-admission cases, and three bounded transitions covering off-pair conflicts, a verified abort through a status fault, and contradictory committed evidence. The locked Procurement wheel matched the worktree. PowerShell 7.7 offline passed 73 focused cases and all 157 Procurement cases. The approved host run of `pytest -q --tb=short tests/unit tests/contract` passed 1,668 tests and 12 subtests, with 46 existing governance skips. Ruff, mypy, all five import contracts, both Week 2 fixtures, and 113/113 schema cases with 2,788 baseline assertions passed. Use the commands in the initial review baseline with schema receipt `trustops-s2-01-round6-schema-regression.json` in the temporary directory. PR #53 still has zero submitted reviews in GitHub's API.
+
+**Next action.** Independently review R-07 and the remaining F-02/R-01 evidence. R-03 remains a nonblocking OD-12 follow-up. A fresh workflow with no trustworthy ledger evidence cannot infer lost ownership or history. Durability, retention, atomic claims, canonical SDK mapping, OD-06, and live Week 4 acceptance remain open.
+
+## S2-01 Procurement Increment 1 · Round 5 review remediation
+
+**Review state.** R-06 is resolved pending independent verification in `STUB_CONTRACT_TEST` scope. R-05 is independently closed. Recheck the outstanding F-02 and R-01 evidence with R-06. The starting six-file unstaged diff was 1,696 insertions and 118 deletions with raw SHA-256 `956243bec6a169960447c4d67a83c893949e273b67751ae33edce491f9d484f1`. The task branch remains `codex/s2-01-procurement-vertical-slice`. HEAD and verified GitHub `dev` are `93dbdbc512a9d51a6f242e6d2a8cd0b55ac2d173`.
+
+**R-06.** Root-index evidence used to survive only selected statuses. The same coupling caused earlier rounds to forget a root under a replacement key, a full binding under unusable settlement, or the actual owner under a conflict. The workflow now admits and retains coherent root/key ownership before inspecting settlement. Full request data must match the bound payload and revision to settle a lookup. A consistent root index fences dispatch through an invalid settlement, decoding failure, or weaker later reply. Later trusted full evidence can enrich the binding and settle the original effect. Contradictory, unrelated, or echoed conflict assertions cannot replace or fabricate ownership. The first verified settlement and available execution references remain intact. [State and recovery contract](../architecture/reference-applications/procurement-state-contract.md#unknown-po-outcome-and-recovery) · [Tool contract](../architecture/reference-applications/procurement-tool-contracts.md)
+
+| Recovery observation | Retained evidence and next action |
+| --- | --- |
+| Empty lookup with no known dispatch or accepted binding | Initial execution can proceed through the existing authorization and current-evidence checks. A prior pre-dispatch suppression leaves this path eligible. |
+| Typed, coherent root/key evidence with no usable full request | Retain the original key. The original request stays read-only through empty, malformed, unavailable, and unusable replies. Block replacement keys and borrowed occupied keys. No PO ID, full revision, or no-effect claim may be inferred. |
+| Coherent full binding | Retain payload and revision. Only a consistent, fully bound committed record or abort tombstone can settle. A contradictory or weaker observation preserves the earlier settlement and history. |
+| Conflict, contradiction, or untrusted evidence | A genuine conflict may establish the actual owner's binding. An unrelated or echoed conflict establishes none. An incompatible retained binding blocks before lookup. A fresh unrelated root can use its own unused key after a trustworthy empty lookup. |
+
+**Validation.** All 16 before-fix probes started from a real mock PO and its genuine root-index-only response. Each reached one additional PO call and create invocation. All eight with the root index removed produced `mock-po-2`. The same probes after remediation recorded zero additional PO calls, create invocations, or effects. The 20 new parameterized cases include malformed status, invalid commit, contradictory abort, a partial-reply settlement inspection error, contradictory ownership, and enrichment by full committed and abort records. The 60 focused cases and all 144 Procurement cases passed. The approved Windows host run of `pytest -q --tb=short tests/unit tests/contract` passed 1,655 tests and 12 subtests, with 46 existing governance skips. The locked non-editable wheel matched `workflow.py` and `mock_tools.py` in the worktree. Ruff lint and format, mypy, all five import contracts, both Week 2 fixtures, and 113/113 schema cases with 2,788 baseline assertions passed. The commands in the initial review baseline apply with the Round 5 schema receipt `trustops-s2-01-round5-schema-regression.json` in the temporary directory.
+
+**Next action.** Independently review R-06 and the remaining F-02/R-01 evidence before accepting the increment. Previously closed findings retain their disposition. R-03 remains a nonblocking OD-12 follow-up. Process-local retention covers observations seen by one workflow instance. A fresh instance without trustworthy ledger evidence cannot establish lost ownership or history. GitHub still shows #38, #39, #49, #51, and #52 open on 6 December. OD-06, canonical SDK mapping, real governance, and Week 4 live acceptance remain open. OD-12 continues to own durability, retention, and atomic claim decisions.
+
+## S2-01 Procurement Increment 1 · Round 4 review remediation
+
+**Review state.** R-05 is resolved locally, pending independent verification. The starting six-file unstaged diff matched SHA-256 `ba50f166a2d8f667945e613b55af9b2e9ae260d7728f56e4c6b28b5ebb561dd8` on `codex/s2-01-procurement-vertical-slice`, HEAD and verified GitHub `dev` `93dbdbc512a9d51a6f242e6d2a8cd0b55ac2d173`. This remains `STUB_CONTRACT_TEST` evidence. R-04 and previously closed findings retain their independent disposition. R-05 supplies follow-up evidence for F-02 and R-01.
+
+**R-05.** A bare `IDENTITY_CONFLICT` blocked one call and left the next empty lookup eligible to dispatch. The old reply could not distinguish a reused root from an occupied supplied key. The mock now returns the binding it actually read. It uses the existing key and request fields when the receipt survives and the optional app-local `bound_root_id` when only its root index survives. `_recover()` retains this authoritative binding separately from effect observations and verifies that it explains the conflict or proves the partial lookup. It rejects later replacement attempts before dispatch. A generic or unrelated conflict blocks the current attempt without establishing a binding. Neither a partial binding nor a conflicting reply can settle an effect.
+
+| Knowledge and observation | Verified transition |
+| --- | --- |
+| No known claim or binding, then trustworthy absence | A fresh request can qualify for one initial dispatch. Untyped replies and unrelated conflict evidence establish no prior claim. |
+| Verified prior identity, unresolved or unusable effect evidence | Retain the binding. Missing, malformed, or unavailable replies leave recovery pending. A trusted commit or abort can settle it through the original key. |
+| Committed or aborted settlement, then contradictory evidence | Retain the verified settlement and its evidence. The conflicting lookup makes no completion or definitive no-effect claim. |
+| Ledger says the requested root owns another key | Remember the actual root and original key even if its receipt later disappears. Repeated replacement keys are blocked. Original-key lookup remains read-only. |
+| Ledger says the requested key owns different request data or another root | Retain the actual owner and verified request data when present. Block reuse for a changed payload/revision or another root. A genuinely fresh root can use an unused key after a trusted empty lookup. |
+| Root index survives receipt loss | The owner can perform only read-only recovery. A borrower is blocked under the occupied key. Full request and effect identity remain unverified until the ledger can establish them. |
+
+**Validation.** Genuine ledger conflicts reproduced an extra create invocation with the original receipt retained and a second mock PO with the receipt lost. With only the root index retained, the old owner lookup reached PO creation and a different root could create under the occupied key. The corrected probes made zero retry PO calls or create invocations. The 17 new cases include 11 bounded two- or three-observation sequences. All 40 targeted cases, 124 Procurement cases, and 1,635 unit and contract tests passed, with 46 unchanged governance skips and 12 passing subtests. Ruff, mypy, five import contracts, both Week 2 fixtures and 113 schema cases with 2,788 baseline assertions passed. The rebuilt locked wheel matched the worktree bytes. The approved Windows host run supported existing MLOps hard links. The validation commands below apply with the Round 4 schema receipt `trustops-s2-01-round4-schema-regression.json` in the temporary directory.
+
+**Next action.** Focused independent verification of R-05 and the remaining F-02/R-01 evidence. R-03 remains an accepted, nonblocking OD-12 follow-up. The mock retains observed bindings for the workflow lifetime. A fresh instance depends on trusted ledger evidence and cannot infer lost request data, call/result references, or a settlement. Durable recovery, retention policy, and atomic claims remain open under OD-12. Increment 2 and Week 4 live acceptance remain open.
+
+## S2-01 Procurement Increment 1 · Round 3 review remediation
+
+**Review state.** R-04 is resolved locally, pending independent verification. The starting six-file unstaged diff matched the reviewed SHA-256 `e5e549f100aa9fb74d0a3e989c6f00fd303516f44bf9e112ac00426c1465505b` on `codex/s2-01-procurement-vertical-slice`, HEAD and verified GitHub `dev` `93dbdbc512a9d51a6f242e6d2a8cd0b55ac2d173`. This is `STUB_CONTRACT_TEST` evidence. Independent review had closed R-02 and F-01, F-03, F-04, F-05, and F-06. R-04 supplies follow-up evidence for F-02 and R-01.
+
+**R-04.** The workflow verified the request and key in an unusable recovery reply, then retained history only for a valid settlement or explicit `STILL_UNRESOLVED` status. An empty second lookup could dispatch again. The workflow now retains the verified claim binding through an unusable settlement, including an error after identity verification. It retains `PO_CREATION` and `RECOVERY_PENDING` without asserting a PO ID or definitive absence of an effect. An untyped reply, mismatched binding, or explicit identity conflict establishes no claim. A consistent trusted reply can still settle the original effect.
+
+| Prior knowledge and incoming observation | Verified transition |
+| --- | --- |
+| No claim and trustworthy empty lookup | Initial execution may proceed through normal authorization. A prior pre-dispatch suppression does not create a claim. |
+| No local claim and verified identity | A usable commit or abort settles the effect. An unusable settlement retains the original root, key, and bound request as unresolved. |
+| Known unresolved claim and empty, unavailable, or malformed lookup | Remain pending and retain the binding. Lookup stays read-only. |
+| Known unresolved claim and trusted committed or abort settlement | Resolve to the original confirmed PO or definitive no effect, respectively, without redispatch. |
+| Verified commit followed by a different PO or abort, or verified abort followed by a commit | Record the contradiction and keep the lookup pending. The earlier settlement and its evidence remain intact. |
+| Known claim with a replacement key or changed payload/revision | Block with `IDEMPOTENCY_CONFLICT` before any new PO call. An unrelated root with its own key can execute independently. |
+
+**Validation.** Before the fix, all four retained/lost-receipt and original/replacement-key probes reached the creating tool again. Both lost-receipt variants created `mock-po-2`. After the fix, there were zero retry invocations and zero additional effects in all four. The 12 new cases passed as part of 22 targeted cases. The rebuilt Procurement wheel matched the worktree bytes. The pinned PowerShell 7.7 offline run passed 107 Procurement tests and 1,618 unit and contract tests, with 46 unchanged governance skips and 12 passing subtests. Ruff, mypy, five import contracts, both Week 2 fixtures, and 113 schema cases with 2,788 baseline assertions passed. The full suite used the approved Windows host method for existing hard-link tests. GitHub reverified ruleset `28813263` and the historical PR #53 review result. The commands below apply to the Round 3 rerun, with schema receipt `trustops-s2-01-round3-schema-regression.json` in the temporary directory.
+
+**Next action.** Independent verification of R-04. R-03 remains an accepted, nonblocking OD-12 follow-up for per-instance retention in the bounded mock workload. A new workflow depends on what the trusted ledger can prove and leaves unknown historical references unset. Durable recovery, retention policy, and atomic claims remain OD-12 work. Increment 2, canonical mapping, live enforcement, and Week 4 acceptance remain open.
+
+## S2-01 Procurement Increment 1 · Round 2 review remediation
+
+**Review state.** R-01 and R-02 are resolved locally, pending independent verification. Round 2 began from the reviewed six-file unstaged diff of 832 insertions and 112 deletions on `codex/s2-01-procurement-vertical-slice`, with HEAD and GitHub `dev` at `93dbdbc512a9d51a6f242e6d2a8cd0b55ac2d173`. Evidence mode remains `STUB_CONTRACT_TEST`. The independent re-review had closed F-01, F-04, F-05, and F-06. R-01 and R-02 address the remaining F-02 and F-03 issues.
+
+**R-01.** The earlier lookup indexed dispatch evidence only by key. Giving an existing root a new key reached the creating tool a second time, and could produce another PO if the old receipt was missing. The workflow now retains the original key for each observed request root and rejects a different key or changed bound request before another lookup or PO call. In the retained and missing receipt probes, the total stayed at one call and one creating-tool invocation. The missing receipt still leaves the original outcome unresolved.
+
+**R-02.** An individually valid recovery reply could replace a previously confirmed PO or claim definitive no effect. The workflow retains the first verified settlement and its recovery reference, if applicable. A contradictory reply produces a separate local `INVALID_OBSERVATION` with its conflicting status. It uses the contract's existing `RECOVERY_PENDING` result for the current lookup. The original verified settlement and its links stay intact, and the retry emits no completion claim or definitive no-effect result. The contract defines the pending fallback for inconsistent evidence. Separate user-facing conflict wording remains unspecified.
+
+| Starting evidence | Allowed transition on the same request root |
+| --- | --- |
+| No prior claim and a trustworthy empty lookup | Start the initial workflow and require a valid authorization before the first write. |
+| Unresolved original dispatch | Perform only same-key read-only recovery. A confirmed matching PO or authoritative abort can establish a settlement. |
+| Confirmed committed effect | Matching trusted evidence can report the original PO. Conflicting evidence leaves the current lookup pending. |
+| Definitively aborted effect | Matching abort evidence preserves no-effect settlement. A conflicting committed observation leaves the current lookup pending. |
+| Missing, unavailable, or contradictory observation | Keep the lookup pending, preserve any prior verified result and emit no new effect claim. |
+| Unauthorized replacement key or changed bound request | Return `IDEMPOTENCY_CONFLICT` before dispatch. Independent roots with their own keys remain eligible. |
+
+**Validation.** The locked Procurement wheel was rebuilt with the approved PowerShell 7.7 offline environment and its installed module bytes matched the worktree. The nine targeted cases passed. The Procurement suite rose from 86 to 95 passed. The full unit and contract suite rose from 1,597 to 1,606 passed, with 46 unchanged governance skips and 12 passing subtests. The approved offline Windows host run supplied the hard links needed by existing MLOps tests. Ruff lint and format, mypy, all five import contracts, both Week 2 fixtures, and all 113 schema regression cases with 2,788 baseline assertions passed. GitHub reverified ruleset `28813263` and the empty PR #53 submitted-review history. The repository checks below remain the same, with the Round 2 schema receipt written to `trustops-s2-01-round2-schema-regression.json` in the temporary directory.
+
+**OD-12 follow-up for R-03.** Root bindings and settlement evidence remain in each workflow instance for its lifetime, without eviction. Nour accepted this limitation for the bounded mock workload. A new workflow uses the trusted ledger and only knows what it independently observes. It leaves unavailable historical call and result references null. Durable recovery, retention policy, and atomic claims remain OD-12 work for Nour, Mohab, and Mohamed. Independent re-review is next. Increment 2 and the other open owner decisions remain outside this change.
+
+## S2-01 Procurement Increment 1 review remediation · Nour El-Rouby
+
+**State.** F-01 through F-06 addressed locally, pending independent verification. The six-file working diff is on `codex/s2-01-procurement-vertical-slice` at the verified `dev` base `93dbdbc512a9d51a6f242e6d2a8cd0b55ac2d173`. Evidence remains `STUB_CONTRACT_TEST`. The approval-not-required regression is included in the unstaged diff.
+
+**Behavior and evidence.** F-01 validates the complete PO reply within the post-dispatch error boundary. Unusable replies record a correlated unknown result without a confirmed PO ID. F-02 keeps lookup errors and unusable observations pending and prevents a new write when a known dispatch cannot be found. F-03 assigns each lookup a recovery ID and links it back to known local call and result IDs and forward to the recovered response. Historical references remain null when that workflow instance lacks them. F-04 checks applicable bindings before attributing a BLOCK to the policy gate, including the independent missing-approval case. F-05 assigns distinct local authorization observation IDs and preserves adapter references separately. [Verified branch protection and PR #53 history](PROGRESS.md#github-branch-protection--verified-5-december-2026) records F-06.
+
+**Validation.** PowerShell 7.7 with the approved offline activation and the locked, rebuilt Procurement wheel. Verified the installed workflow and mock tool bytes against the worktree. The same Ruff, type, import, fixture, and schema commands below passed after remediation. Procurement rose from 62 to 86 passing cases. The full offline host command `uv run --offline --no-sync --no-cache pytest -q --tb=short tests/unit tests/contract` rose from 1,573 to 1,597 passed, with the same 46 pending-policy skips and 12 passing subtests. The published Week 2 fixtures again had zero findings, and the schema suite again matched 113/113 cases with 2,788 passing baseline assertions. The ordinary sandbox has a known Windows hard-link restriction in MLOps tests. The authorized host execution completed the full suite.
+
+**Next action.** Independent re-review of the six findings and the new tests. #38, #39, #49, #51, and #52 were still open. Review remediation leaves OD-02, OD-03, OD-04, OD-05, OD-06, OD-12, OD-14, and GD-38 pending. The Sprint plan P09 matches its recorded hash. The registered P01 proposal revision and original standalone stories remain unverified. Increment 2 and canonical, real-governance, and live Week 4 acceptance remain outside this remediation.
+
+## S2-01 Procurement Increment 1 · initial review baseline
+
+**Review state.** Implemented locally on `codex/s2-01-procurement-vertical-slice` for independent review. Base and HEAD are `93dbdbc512a9d51a6f242e6d2a8cd0b55ac2d173`, the verified GitHub `dev` revision after #53. The implementation and validation receipt are in the uncommitted worktree diff. Scope is `STUB_CONTRACT_TEST`.
+
+**App behavior.** `workflow.py` keeps `Workflow.run`, the injected `ProcurementTools` and `EventSink`, the binding and currentness comparisons, and read-only recovery. A missing, malformed, or unavailable authorization suppresses the PO without producing a policy verdict. A valid `BLOCK`, stale binding, or unresolved currentness also suppresses dispatch. Local events link the proposal and check to suppression or to the PO call, result, and confirmed response. `mock_tools.py` issues a distinct check reference per check in the mock instance. `test_procurement_boundaries.py` verifies one confirmed mock PO, no PO call/result or effect for suppressed attempts, and preservation of unknown effects and no replay. These events provide input for Mohab's future canonical adapter.
+
+**Validation.** The approved PowerShell 7.7 offline setup verified Python 3.12.10, uv 0.13.0, Node 24.21.0, and pnpm 11.28.2. It left tracked content and both lockfiles intact. After editing, rebuilt the Procurement wheel with `uv sync --locked --offline --all-packages --all-groups --no-editable --reinstall-package trustops-procurement-agent`. Run commands through the approved environment activation. Prefix the commands below with `uv run --offline --no-sync --no-cache`.
+
+| Command after the prefix | Observed result |
+| --- | --- |
+| `ruff check .` | Passed. |
+| `ruff format --check .` | Passed, 226 files. |
+| `mypy` | Passed, 61 source files. |
+| `lint-imports --no-cache` | Five contracts kept, zero broken. |
+| `pytest -q tests/unit/reference_applications/test_procurement_scaffold.py tests/unit/reference_applications/test_procurement_boundaries.py` | 62 passed. |
+| `pytest -q --tb=short tests/unit tests/contract` | 1,573 passed, 46 skipped and 12 subtests passed. Skips are the pending tool-stage and supplier policies. The initial sandboxed run hit existing MLOps hard-link restrictions. The authorized Windows rerun passed. |
+| `python tests/fixtures/traces/week2-v1/verify.py --schema-commit 882505573b3d28db362532e038100a91e9c0ea52` | Both authored fixtures passed, with 1,644 Procurement and 168 RAG assertions and zero findings. |
+| `python scripts/schema_validation/run_s1_01_regression_suite.py --spec docs/architecture/schemas/updated_schemas_v18.md --validator scripts/schema_validation/validate_s1_01_schema_v1_11.py --report-out <temp>/trustops-s2-01-schema-regression.json` | 113/113 cases matched expectations and 2,788 baseline assertions passed. |
+
+**Dependencies and decisions.** GitHub showed #38, #39, #49, #51, and #52 open. #49 still needs synchronization, approval, and merge. OD-02, OD-03 operative release, OD-04, OD-05, OD-06, OD-12, OD-14 and proposed GD-38 still require their owner dispositions or evidence. App-produced canonical trace validation, real enforcement, atomic claim/persistence and Week 4 live acceptance remain open. The available local P09 sprint-plan HTML matched the [source register](../handover/SOURCES.md) SHA-256 `6bbfc2eeeeedb473ad7052c0973feda04ea7cab1b5892456057320a5bf154bd1`. Its S2-01 stub wording and S2-04 real-engine test wording confirm the conflict for OD-06. A local same-name P01 proposal did not match the registered hash. The registered proposal revision and standalone stories remain unverified.
+
+**Next action.** Independent app-side review. Then Nour, Mohab, and Mohamed can pin the exact local-to-canonical mapping for the Procurement event chain and record OD-06 against the recovered P09 revision. A subsequent authorized increment can validate app-generated canonical traces against the agreed profile.
+
+## Previous handoff · Codex installation
+
+**Objective.** Apply the approved Codex environment in an isolated worktree for Nour's review.
+
+**Repository anchors.** GitHub dev and the installation base are `7514918e45714b4846e6195d2911221c4e4242a9`. Main is `3ef7da1f190cd5a22efdcd6798af59199924bac3`. The local installation branch is `codex/trustops-master-environment`. The [manifest](../../INSTALL_MANIFEST.txt) defines the overlay. The [baseline report](../consolidation/REPOSITORY_BASELINE.md) preserves December 4 evidence.
+
+**Desktop commissioning.** Nour confirmed automatic AGENTS.md loading, all seven TrustOps skills advertised, the correct branch and worktree, and the expected 32 staged additions. Same-instance diagnostics remain unverified. See the [validation report](../consolidation/VALIDATION_REPORT.md#installed-worktree-validation--5-december-2026).
+
+**Next authorized boundary.** The local installation commit is authorized. Verify hosted branch enforcement with a maintainer, recover the relevant missing [sources](../handover/SOURCES.md#recovery-and-storage), and validate the pinned Windows toolchain before Week 3 implementation. Push, merge and Week 3 implementation require separate authorization.
+
+**Project continuity.** Use the [context index](CONTEXT_INDEX.md), [progress](PROGRESS.md), [task registry](TASK_REGISTRY.md) and [open questions](../handover/OPEN_QUESTIONS.md). The six pending plan dispositions, Dataset v1 freeze, shared contract freeze, Week-4 live acceptance, provider compatibility and storage integration retain their recorded statuses. The historical RAG terminal-event gap remains a separate owner decision. [Bundle audit](../consolidation/BUNDLE_AUDIT.md)

@@ -1,0 +1,5 @@
+#:schema https://developers.openai.com/codex/config-schema.json
+
+# TrustOps inherits the managed permissions, approvals and network settings.
+# This project supplies no overrides. See SETUP_GUIDE.md for the optional
+# user-level public Docs MCP.
