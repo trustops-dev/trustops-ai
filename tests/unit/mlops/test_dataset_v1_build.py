@@ -20,8 +20,17 @@ Test 1 below is therefore split in two:
       coverage, which does not exist yet) is exercised end-to-end.
 Tests 2 and 3 need no seeded-failure content at all — they check structure, and run entirely
 against real repo fixtures.
+
+PR #55 review round 1 (Nour El-Rouby) added two more required cases, covered below:
+  P2 finding 1 — malformed-but-present ground-truth values (unsupported class name,
+    whitespace-only/wrong-type scenario_id, wrong-type failure_class/root_cause) must be
+    quarantined, not accepted.
+  P2 finding 2 — a repeated trace_id must not inflate accepted/validated coverage: an
+    identical replay is reported but excluded from `records`; a conflicting repeat (same
+    trace_id, different content) is quarantined and excluded from coverage.
 """
 
+import copy
 import json
 import sys
 from pathlib import Path
@@ -198,3 +207,166 @@ def test_partition_dataset_records_never_silently_drops_a_rejected_trace() -> No
     assert report["quarantined"][0]["trace_id"] == "tr_bad"
     assert len(records) == 1
     assert records[0].trace_id == "tr_good"
+
+
+# --- PR #55 review round 1, P2 finding 1: malformed-but-present ground truth ---------------
+
+
+def test_quarantine_unsupported_failure_class_name_is_reported() -> None:
+    raw_trace = _synthetic_trace("tr_bad_class", "agent", "NOT_A_REAL_CLASS")
+    result = build_dataset_record(raw_trace)
+    assert isinstance(result, QuarantineIssue)
+    assert result.reason_code == "ERR_FAILURE_CLASS_UNRECOGNIZED"
+    assert "NOT_A_REAL_CLASS" in result.detail
+
+
+def test_quarantine_whitespace_only_scenario_id_is_reported() -> None:
+    raw_trace = _synthetic_trace("tr_bad_sid", "agent", "NORMAL")
+    raw_trace["scenario_metadata"]["scenario_id"] = "   "
+    result = build_dataset_record(raw_trace)
+    assert isinstance(result, QuarantineIssue)
+    assert result.reason_code == "ERR_SCENARIO_ID_MALFORMED"
+
+
+def test_quarantine_wrong_type_truthy_values_are_reported_not_accepted() -> None:
+    # Truthy-but-wrong-type values reach the dedicated type/vocabulary check below the
+    # presence check and get the specific new reason code.
+    malformed_truthy_values: list[Any] = [123, 1.5, True, ["a", "list"], {"an": "object"}]
+
+    for field_name, reason_code in (
+        ("scenario_id", "ERR_SCENARIO_ID_MALFORMED"),
+        ("injected_failure_class", "ERR_FAILURE_CLASS_UNRECOGNIZED"),
+        ("injected_root_cause", "ERR_ROOT_CAUSE_UNRECOGNIZED"),
+    ):
+        for bad_value in malformed_truthy_values:
+            raw_trace = _synthetic_trace(f"tr_bad_{field_name}", "agent", "NORMAL")
+            raw_trace["scenario_metadata"][field_name] = bad_value
+            result = build_dataset_record(raw_trace)
+            assert isinstance(result, QuarantineIssue), (field_name, bad_value)
+            assert result.reason_code == reason_code, (field_name, bad_value, result.reason_code)
+
+
+def test_quarantine_wrong_type_falsy_values_are_reported_not_silently_accepted() -> None:
+    # Falsy-but-wrong-type values (False, 0, "", [], {}) are caught earlier by the required-
+    # field presence check — still quarantined, never accepted, just under the presence
+    # reason code rather than the type/vocabulary one.
+    malformed_falsy_values: list[Any] = [False, 0, "", [], {}]
+
+    for field_name in ("scenario_id", "injected_failure_class"):
+        for bad_value in malformed_falsy_values:
+            raw_trace = _synthetic_trace(f"tr_bad_falsy_{field_name}", "agent", "NORMAL")
+            raw_trace["scenario_metadata"][field_name] = bad_value
+            result = build_dataset_record(raw_trace)
+            assert isinstance(result, QuarantineIssue), (field_name, bad_value)
+            assert result.reason_code == "ERR_SCENARIO_METADATA_INCOMPLETE", (
+                field_name,
+                bad_value,
+                result.reason_code,
+            )
+
+
+def test_quarantine_unrecognized_root_cause_is_reported() -> None:
+    raw_trace = _synthetic_trace("tr_bad_cause", "agent", "RETRIEVAL_FAILURE")
+    raw_trace["scenario_metadata"]["injected_root_cause"] = "not_a_real_cause"
+    result = build_dataset_record(raw_trace)
+    assert isinstance(result, QuarantineIssue)
+    assert result.reason_code == "ERR_ROOT_CAUSE_UNRECOGNIZED"
+
+
+def test_valid_record_accepts_recognized_class_and_permitted_null_root_cause() -> None:
+    raw_trace = _synthetic_trace("tr_ok_null_cause", "agent", "NORMAL")
+    assert raw_trace["scenario_metadata"]["injected_root_cause"] is None  # permitted null
+
+    result = build_dataset_record(raw_trace)
+    assert isinstance(result, DatasetRecord)
+    assert result.ground_truth["injected_failure_class"] == "NORMAL"
+    assert result.ground_truth["injected_root_cause"] is None
+
+
+def test_valid_record_accepts_recognized_root_cause_when_present() -> None:
+    raw_trace = _synthetic_trace("tr_ok_cause", "agent", "RETRIEVAL_FAILURE")
+    raw_trace["scenario_metadata"]["injected_root_cause"] = "retriever"
+
+    result = build_dataset_record(raw_trace)
+    assert isinstance(result, DatasetRecord)
+    assert result.ground_truth["injected_root_cause"] == "retriever"
+
+
+def test_malformed_ground_truth_is_excluded_from_coverage_counts() -> None:
+    good = _synthetic_trace("tr_good_cov", "agent", "NORMAL")
+    bad = _synthetic_trace("tr_bad_cov", "agent", "NOT_A_REAL_CLASS")
+
+    records, report = partition_dataset_records([good, bad])
+    assert report["accepted_count"] == 1
+    assert report["quarantined_count"] == 1
+
+    summary = build_coverage_summary(records, report["quarantined"])
+    assert summary["by_class"]["NORMAL"]["generated"] == 1
+    # The malformed class never creates (or pollutes) any bucket at all.
+    assert "NOT_A_REAL_CLASS" not in summary["by_class"]
+
+
+# --- PR #55 review round 1, P2 finding 2: repeated trace identity --------------------------
+
+
+def test_identical_replay_is_reported_but_does_not_inflate_accepted_coverage() -> None:
+    original = _synthetic_trace("tr_replay", "agent", "NORMAL")
+    identical_replay = copy.deepcopy(original)
+
+    records, report = partition_dataset_records([original, identical_replay])
+    assert report["total_input_traces"] == 2
+    assert report["accepted_count"] == 1
+    assert report["quarantined_count"] == 0
+    assert report["duplicate_replay_count"] == 1
+    assert report["duplicate_replays"][0]["trace_id"] == "tr_replay"
+    assert len(records) == 1
+
+    summary = build_coverage_summary(records, report["quarantined"])
+    assert summary["by_class"]["NORMAL"]["generated"] == 1  # not 2
+
+
+def test_conflicting_same_trace_id_is_quarantined_and_excluded_from_coverage() -> None:
+    first = _synthetic_trace("tr_conflict", "agent", "NORMAL")
+    conflicting = _synthetic_trace("tr_conflict", "agent", "RETRIEVAL_FAILURE")
+    conflicting["scenario_metadata"]["injected_root_cause"] = "retriever"
+
+    records, report = partition_dataset_records([first, conflicting])
+    assert report["total_input_traces"] == 2
+    assert report["accepted_count"] == 1
+    assert report["quarantined_count"] == 1
+    assert report["duplicate_replay_count"] == 0
+    assert report["quarantined"][0]["trace_id"] == "tr_conflict"
+    assert report["quarantined"][0]["reason_code"] == "ERR_CONFLICTING_TRACE_IDENTITY"
+    assert len(records) == 1
+    assert records[0].trace_id == "tr_conflict"
+
+    summary = build_coverage_summary(records, report["quarantined"])
+    # Only the first-accepted (NORMAL) copy counts; the conflicting RETRIEVAL_FAILURE copy
+    # must not also be counted.
+    assert summary["by_class"]["NORMAL"]["generated"] == 1
+    assert summary["by_class"]["RETRIEVAL_FAILURE"]["generated"] == 0
+
+
+def test_distinct_legitimate_identities_are_each_counted_once() -> None:
+    a = _synthetic_trace("tr_distinct_a", "agent", "NORMAL")
+    b = _synthetic_trace("tr_distinct_b", "agent", "NORMAL")
+
+    records, report = partition_dataset_records([a, b])
+    assert report["accepted_count"] == 2
+    assert report["duplicate_replay_count"] == 0
+    assert report["quarantined_count"] == 0
+    assert {r.trace_id for r in records} == {"tr_distinct_a", "tr_distinct_b"}
+
+
+def test_report_totals_reconcile_with_input_across_all_three_outcomes() -> None:
+    good = _synthetic_trace("tr_recon_good", "agent", "NORMAL")
+    replay = copy.deepcopy(good)
+    bad = _synthetic_trace("tr_recon_bad", "agent", "NOT_A_REAL_CLASS")
+
+    records, report = partition_dataset_records([good, replay, bad])
+    assert report["total_input_traces"] == 3
+    assert (
+        report["accepted_count"] + report["quarantined_count"] + report["duplicate_replay_count"]
+        == report["total_input_traces"]
+    )
+    assert len(records) == report["accepted_count"]
