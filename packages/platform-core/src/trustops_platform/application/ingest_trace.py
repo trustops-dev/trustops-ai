@@ -54,6 +54,8 @@ ALLOWED_INGESTION_MODES: frozenset[str] = frozenset(
 
 ALLOWED_ENVIRONMENTS: frozenset[str] = frozenset({"dev", "test", "ci", "staging", "prod"})
 
+ALLOWED_APPLICATION_TYPES: frozenset[str] = frozenset({"agent", "rag"})
+
 ALLOWED_EVENT_TYPES: frozenset[str] = frozenset(
     {
         "retrieval",
@@ -70,6 +72,11 @@ ALLOWED_EVENT_TYPES: frozenset[str] = frozenset(
         "final_response",
     }
 )
+
+
+def _is_str_in(value: object, allowed: set[str] | frozenset[str]) -> bool:
+    """Return True only when value is a str belonging to allowed (prevents TypeError on unhashables)."""
+    return isinstance(value, str) and value in allowed
 
 
 def _parse_iso_datetime(value: Any) -> datetime.datetime | None:
@@ -118,7 +125,7 @@ def _validate_trace_structure(
         fail("ERR_UNKNOWN_FIELD_REJECTED", f"Unknown top-level keys: {extra_top}")
 
     schema_version = payload.get("schema_version")
-    if not isinstance(schema_version, str) or schema_version not in ALLOWED_DB_SCHEMA_VERSIONS:
+    if not _is_str_in(schema_version, ALLOWED_DB_SCHEMA_VERSIONS):
         fail("ERR_SCHEMA_VERSION_INVALID", f"Unsupported schema_version: {schema_version!r}")
 
     app_id = payload.get("application_id")
@@ -126,34 +133,34 @@ def _validate_trace_structure(
         fail("ERR_APPLICATION_ID_INVALID", "application_id must be a non-empty string.")
 
     app_type = payload.get("application_type")
-    if app_type not in {"agent", "rag"}:
+    if not _is_str_in(app_type, ALLOWED_APPLICATION_TYPES):
         fail("ERR_APP_TYPE", f"Invalid application_type: {app_type!r}")
 
     ingestion_mode = payload.get("ingestion_mode")
-    if ingestion_mode not in ALLOWED_INGESTION_MODES:
+    if not _is_str_in(ingestion_mode, ALLOWED_INGESTION_MODES):
         fail("ERR_INGESTION_MODE_INVALID", f"Invalid ingestion_mode: {ingestion_mode!r}")
 
     if not isinstance(payload.get("is_partial_walkthrough"), bool):
         fail("ERR_ENVELOPE_INVALID_TYPE", "is_partial_walkthrough must be a boolean.")
 
     env = payload.get("environment")
-    if env not in ALLOWED_ENVIRONMENTS:
+    if not _is_str_in(env, ALLOWED_ENVIRONMENTS):
         fail("ERR_ENVIRONMENT_INVALID", f"Invalid environment: {env!r}")
 
     exec_status = payload.get("execution_status")
-    if exec_status not in TRACE_EXECUTION_STATUSES:
+    if not _is_str_in(exec_status, TRACE_EXECUTION_STATUSES):
         fail("ERR_EXECUTION_STATUS", f"Invalid execution_status: {exec_status!r}")
 
     last_app_state = payload.get("last_app_state")
     last_rag_stage = payload.get("last_rag_stage")
     if app_type == "agent":
-        if last_app_state not in PROC_APP_STATES or last_rag_stage is not None:
+        if not _is_str_in(last_app_state, PROC_APP_STATES) or last_rag_stage is not None:
             fail(
                 "ERR_STATE_STAGE_SEPARATION",
                 "agent traces require valid last_app_state and null last_rag_stage.",
             )
     elif app_type == "rag":
-        if last_app_state is not None or last_rag_stage not in RAG_STAGES:
+        if last_app_state is not None or not _is_str_in(last_rag_stage, RAG_STAGES):
             fail(
                 "ERR_STATE_STAGE_SEPARATION",
                 "rag traces require null last_app_state and valid last_rag_stage.",
@@ -175,6 +182,13 @@ def _validate_trace_structure(
     for dict_key in ("versions", "metadata_availability", "request", "execution_budget_telemetry"):
         if dict_key in payload and not isinstance(payload[dict_key], dict):
             fail("ERR_ENVELOPE_INVALID_TYPE", f"{dict_key} must be a JSON object.")
+
+    if (
+        "scenario_metadata" in payload
+        and payload["scenario_metadata"] is not None
+        and not isinstance(payload["scenario_metadata"], dict)
+    ):
+        fail("ERR_ENVELOPE_INVALID_TYPE", "scenario_metadata must be a JSON object or null.")
 
     events = payload.get("events")
     if not isinstance(events, list) or len(events) == 0:
@@ -207,8 +221,16 @@ def _validate_trace_structure(
             fail("ERR_TIMESTAMP", f"Event {eid!r} has invalid timestamp.")
 
         et = ev.get("event_type")
-        if not isinstance(et, str) or et not in ALLOWED_EVENT_TYPES:
+        if not _is_str_in(et, ALLOWED_EVENT_TYPES):
             fail("ERR_EVENT_TYPE_INVALID", f"Event {eid!r} has invalid event_type {et!r}.")
+
+        for str_key in ("step_name", "actor", "status", "span_id", "parent_span_id"):
+            str_val = ev.get(str_key)
+            if str_val is not None and not isinstance(str_val, str):
+                fail(
+                    "ERR_ENVELOPE_INVALID_TYPE",
+                    f"Event {eid!r} field {str_key} must be a string or null.",
+                )
 
         lat = ev.get("latency_ms")
         if lat is not None and (not is_strict_int(lat) or lat < 0):
@@ -227,7 +249,12 @@ def _validate_trace_structure(
         if not isinstance(ev, dict):
             continue
         parent_id = ev.get("parent_event_id")
-        if parent_id is not None and parent_id not in seen_event_ids:
+        if parent_id is not None and (
+            not isinstance(parent_id, str)
+            or not parent_id.strip()
+            or parent_id not in seen_event_ids
+            or parent_id == ev.get("event_id")
+        ):
             fail(
                 "ERR_PARENT_EVENT_UNRESOLVED",
                 f"Event {ev.get('event_id')!r} references missing parent_event_id {parent_id!r}.",
@@ -271,7 +298,7 @@ class IngestTraceUseCase:
             details = "; ".join(failure_messages)[:2000]
             reject = QuarantinedTraceRecord(
                 quarantine_id=quarantine_id,
-                trace_id=raw_tid or "unknown",
+                trace_id=(raw_tid or "unknown")[:128],
                 failure_codes=tuple(failure_codes),
                 failure_details=details,
                 schema_version=raw_schema[:32],
