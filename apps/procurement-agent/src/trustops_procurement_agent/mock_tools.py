@@ -58,16 +58,31 @@ class MockTools:
     ) -> RecoveryResult | None:
         bound_key = self._root_keys.get(request.request_id)
         if bound_key is not None and bound_key != idempotency_key:
-            return RecoveryResult("IDENTITY_CONFLICT")
+            receipt = self._ledger.get(bound_key)
+            return RecoveryResult(
+                "IDENTITY_CONFLICT",
+                idempotency_key=bound_key,
+                bound_request=receipt[0] if receipt else None,
+                bound_root_id=request.request_id,
+            )
         existing = self._ledger.get(idempotency_key)
         if existing is None:
-            return None
+            root_id = next(
+                (root for root, key in self._root_keys.items() if key == idempotency_key), None
+            )
+            if root_id is None:
+                return None
+            return RecoveryResult(
+                "STILL_UNRESOLVED" if root_id == request.request_id else "IDENTITY_CONFLICT",
+                idempotency_key=idempotency_key,
+                bound_root_id=root_id,
+            )
         original_request, result = existing
         if original_request != request:
-            return RecoveryResult("IDENTITY_CONFLICT")
-        if result.status == "CREATED" or (
-            result.status == "ALREADY_EXISTS" and result.original_result_ref
-        ):
+            return RecoveryResult(
+                "IDENTITY_CONFLICT", idempotency_key=idempotency_key, bound_request=original_request
+            )
+        if result.confirms(original_request):
             return RecoveryResult(
                 "RESOLVED_COMMITTED",
                 result.po_id,
@@ -133,7 +148,7 @@ class MockTools:
         )
         return Authorization(
             "ALLOW" if self.allow and approved else "BLOCK",
-            "mock-check-01",
+            f"mock-check-{self.check_count:02d}",
             request.request_revision,
             self.gate_supplier_version
             if self.gate_supplier_version is not None
