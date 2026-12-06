@@ -1,0 +1,2805 @@
+"""Workflow / Trajectory Evaluator Prototype (S2-03 Week 3 — Level A).
+
+Canonical Path:
+    packages/reliability-engine/src/trustops_reliability/evaluation/evaluators/agent/workflow_trajectory.py
+Owner:
+    Ahmed Ragab (AI Reliability & Machine Learning Engineer)
+Status:
+    v0.1.0-prototype — Strictly scoped Level A (structural, causal, lifecycle,
+    suppression, dispatch-vs-effect, and recovery evidence consistency) using the
+    temporary local contracts in ``trustops_reliability.evaluation.contracts``.
+
+Boundary Between Structural Evidence Evaluation (Level A) and Domain Policy Evaluation (Level B):
+    * **Level A (Implemented here):** Validates trace envelope integrity, strict
+      positive integer sequence ordering, duplicate/missing event & entity IDs,
+      causal ordering and cross-event reference bindings (``agent_state``,
+      ``approval``, ``tool_proposal``, ``argument_validation``, ``policy_check``,
+      ``tool_suppression``, ``tool_call``, ``tool_result``, ``recovery_check``,
+      ``final_response``, and ``dispatch_claim_consumption``), strict proposal /
+      dispatch / committed side-effect separation, strict ``PREVENTED``
+      suppression verification, and RC-08/RC-09 recovery consistency.
+    * **Level B (Explicitly Excluded / Deferred):** Fine ``app_state -> tool``
+      allowlists, ``PROC-TOOL-STAGE-01``, ``PROC-SUPPLIER-01``, unratified
+      ``OD-02`` calculation permission, ``OD-04`` approval supersession, unratified
+      approval thresholds, ``OD-09`` / ``GD-26`` / ``EC-11`` joint rules,
+      ``DEFINITIVE_NO_EFFECT`` emission, and ``UNSUPPORTED_COMPLETION`` claim
+      verification. Passing a non-``None`` ``workflow_policy_config`` raises
+      ``NotImplementedError`` rather than silently executing or ignoring unratified
+      rules.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from trustops_reliability.evaluation.contracts import (
+    EnforcementOutcome,
+    EvaluationOutcome,
+    EvaluatorExecutionStatus,
+    EvaluatorFinding,
+    EvaluatorObservation,
+    EvidenceGap,
+    EvidenceRef,
+)
+
+__all__ = [
+    "CAPABILITY_CAUSAL_LIFECYCLE_BINDING",
+    "CAPABILITY_RECOVERY_CONSISTENCY",
+    "CAPABILITY_SUPPRESSION_EFFECT_SEPARATION",
+    "CAPABILITY_TRACE_ENVELOPE_AND_ORDERING",
+    "EVALUATOR_NAME",
+    "EVALUATOR_VERSION",
+    "MISSING_DEPENDENCY_WORKFLOW_POLICY_SPEC",
+    "evaluate_workflow_trajectory",
+]
+
+EVALUATOR_NAME = "workflow_trajectory"
+EVALUATOR_VERSION = "0.1.0-prototype"
+
+CAPABILITY_TRACE_ENVELOPE_AND_ORDERING = "TRACE_ENVELOPE_AND_ORDERING"
+CAPABILITY_CAUSAL_LIFECYCLE_BINDING = "CAUSAL_LIFECYCLE_BINDING"
+CAPABILITY_SUPPRESSION_EFFECT_SEPARATION = "SUPPRESSION_DISPATCH_EFFECT_SEPARATION"
+CAPABILITY_RECOVERY_CONSISTENCY = "RECOVERY_CONSISTENCY"
+MISSING_DEPENDENCY_WORKFLOW_POLICY_SPEC = "WORKFLOW_POLICY_SPEC"
+
+_CANONICAL_APP_STATES = frozenset(
+    {
+        "REQUEST_CAPTURED",
+        "POLICY_CHECKED",
+        "SUPPLIER_CHECKED",
+        "APPROVAL_CALCULATED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "PO_CREATION",
+        "COMPLETION",
+    }
+)
+_ALLOWED_SIDE_EFFECT_STATES = frozenset({"NONE", "COMMITTED", "ALREADY_EXISTING", "UNKNOWN"})
+_COMMITTED_EFFECT_STATES = frozenset({"COMMITTED", "ALREADY_EXISTING"})
+_TERMINAL_COMPLETION_TRACE_STATUSES = frozenset({"COMPLETED", "SUCCEEDED", "RECOVERED"})
+_ALLOWED_SUPPRESSION_SOURCES = frozenset(
+    {
+        "PRE_TOOL_POLICY_GATE",
+        "AGENT_GUARD_ARGUMENT_VALIDATION",
+        "AGENT_GUARD_UNKNOWN_TOOL",
+        "POLICY_CHECK_ERROR_OR_TIMEOUT",
+        "RUNTIME_BINDING_MISMATCH",
+        "EXECUTION_BUDGET_EXHAUSTED",
+    }
+)
+_PRE_POLICY_SUPPRESSION_SOURCES = frozenset(
+    {
+        "AGENT_GUARD_ARGUMENT_VALIDATION",
+        "AGENT_GUARD_UNKNOWN_TOOL",
+        "EXECUTION_BUDGET_EXHAUSTED",
+    }
+)
+_ALLOWED_RECONCILIATION_STATUSES = frozenset(
+    {"RESOLVED_COMMITTED", "RESOLVED_ABORTED", "STILL_UNRESOLVED"}
+)
+_ALLOWED_RESOLVED_EFFECT_STATES = frozenset({"COMMITTED", "NONE", "UNKNOWN"})
+_WORKFLOW_EVENT_TYPES = frozenset(
+    {
+        "agent_state",
+        "approval",
+        "tool_proposal",
+        "argument_validation",
+        "policy_check",
+        "tool_suppression",
+        "tool_call",
+        "tool_result",
+        "recovery_check",
+        "final_response",
+    }
+)
+
+
+@dataclass(frozen=True)
+class _IndexedEvent:
+    """Immutable wrapper around a trace event preserving original position and validated fields."""
+
+    index: int
+    event_id: str | None
+    parent_event_id: str | None
+    sequence_number: int | None
+    event_type: str
+    attributes: Mapping[str, Any]
+
+
+def _as_nonempty_str(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def _as_strict_positive_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return None
+
+
+def _sort_key(event: _IndexedEvent) -> tuple[int, int, int]:
+    if event.sequence_number is not None:
+        return (0, event.sequence_number, event.index)
+    return (1, 0, event.index)
+
+
+def _index_events_by_id(
+    events: Sequence[_IndexedEvent],
+    *,
+    id_field: str,
+    missing_code: str,
+    duplicate_code: str,
+    trace_id: str | None,
+    gaps: list[EvidenceGap],
+) -> dict[str, list[_IndexedEvent]]:
+    """Index events by ID without overwriting duplicates; emit gaps on missing/duplicate IDs."""
+    by_id: dict[str, list[_IndexedEvent]] = {}
+    for event in events:
+        obj_id = _as_nonempty_str(event.attributes.get(id_field))
+        if obj_id is None:
+            gaps.append(
+                EvidenceGap(
+                    code=missing_code,
+                    message=f"{event.event_type} event {event.event_id!r} missing {id_field!r}.",
+                    missing_fields=(id_field,),
+                    evidence_ref=EvidenceRef(trace_id=trace_id, event_id=event.event_id),
+                )
+            )
+            continue
+        bucket = by_id.setdefault(obj_id, [])
+        bucket.append(event)
+        if len(bucket) == 2:
+            gaps.append(
+                EvidenceGap(
+                    code=duplicate_code,
+                    message=(
+                        f"Duplicate {id_field} {obj_id!r} detected across multiple "
+                        f"{event.event_type} events."
+                    ),
+                    evidence_ref=_build_ref(
+                        trace_id=trace_id,
+                        event_id=event.event_id,
+                        id_field=id_field,
+                        id_value=obj_id,
+                    ),
+                )
+            )
+    return by_id
+
+
+def _build_ref(
+    *,
+    trace_id: str | None,
+    event_id: str | None,
+    id_field: str,
+    id_value: str,
+) -> EvidenceRef:
+    kwargs: dict[str, str | None] = {"trace_id": trace_id, "event_id": event_id}
+    if id_field in {"proposal_id", "validation_id", "call_id", "suppression_id", "result_id"}:
+        kwargs[id_field] = id_value
+    return EvidenceRef(**kwargs)
+
+
+def _validate_and_index_envelope(
+    *,
+    trace: Mapping[str, Any],
+    trace_id: str | None,
+    app_type: str | None,
+    events: Sequence[Any],
+    gaps: list[EvidenceGap],
+) -> tuple[list[_IndexedEvent], dict[str, list[_IndexedEvent]]]:
+    """Validate individual trace events, sort deterministically, and index by event_id."""
+    parsed: list[_IndexedEvent] = []
+    seen_event_ids: dict[str, list[_IndexedEvent]] = {}
+    seen_sequences: dict[int, _IndexedEvent] = {}
+    duplicate_seqs_reported: set[int] = set()
+
+    for idx, raw_event in enumerate(events):
+        if not isinstance(raw_event, Mapping):
+            gaps.append(
+                EvidenceGap(
+                    code="MALFORMED_EVENT",
+                    message=f"events[{idx}] must be a mapping, got {type(raw_event).__name__}.",
+                    missing_fields=("event",),
+                    evidence_ref=EvidenceRef(trace_id=trace_id),
+                )
+            )
+            continue
+
+        event_id = _as_nonempty_str(raw_event.get("event_id"))
+        if event_id is None:
+            gaps.append(
+                EvidenceGap(
+                    code="MISSING_EVENT_ID",
+                    message=f"events[{idx}] missing non-empty event_id.",
+                    missing_fields=("event_id",),
+                    evidence_ref=EvidenceRef(trace_id=trace_id),
+                )
+            )
+
+        event_type = _as_nonempty_str(raw_event.get("event_type"))
+        attrs = raw_event.get("attributes")
+        if event_type is None or not isinstance(attrs, Mapping):
+            gaps.append(
+                EvidenceGap(
+                    code="MALFORMED_EVENT",
+                    message=(
+                        f"Event {event_id or f'events[{idx}]'!r} missing valid event_type "
+                        "or mapping attributes."
+                    ),
+                    missing_fields=("event_type", "attributes"),
+                    evidence_ref=EvidenceRef(trace_id=trace_id, event_id=event_id),
+                )
+            )
+            continue
+
+        raw_seq = raw_event.get("sequence_number")
+        seq_num = _as_strict_positive_int(raw_seq)
+        if seq_num is None:
+            gaps.append(
+                EvidenceGap(
+                    code="MISSING_OR_INVALID_SEQUENCE_NUMBER",
+                    message=(
+                        f"Event {event_id or f'events[{idx}]'!r} missing valid integer "
+                        f"sequence_number >= 1 (got {raw_seq!r})."
+                    ),
+                    missing_fields=("sequence_number",),
+                    evidence_ref=EvidenceRef(trace_id=trace_id, event_id=event_id),
+                )
+            )
+        else:
+            if seq_num in seen_sequences and seq_num not in duplicate_seqs_reported:
+                duplicate_seqs_reported.add(seq_num)
+                gaps.append(
+                    EvidenceGap(
+                        code="DUPLICATE_SEQUENCE_NUMBER",
+                        message=f"Duplicate sequence_number {seq_num} detected across trace events.",
+                        evidence_ref=EvidenceRef(trace_id=trace_id, event_id=event_id),
+                    )
+                )
+            else:
+                seen_sequences[seq_num] = _IndexedEvent(
+                    index=idx,
+                    event_id=event_id,
+                    parent_event_id=_as_nonempty_str(raw_event.get("parent_event_id")),
+                    sequence_number=seq_num,
+                    event_type=event_type,
+                    attributes=attrs,
+                )
+
+        indexed = _IndexedEvent(
+            index=idx,
+            event_id=event_id,
+            parent_event_id=_as_nonempty_str(raw_event.get("parent_event_id")),
+            sequence_number=seq_num,
+            event_type=event_type,
+            attributes=attrs,
+        )
+        parsed.append(indexed)
+
+        if event_id is not None:
+            bucket = seen_event_ids.setdefault(event_id, [])
+            bucket.append(indexed)
+            if len(bucket) == 2:
+                gaps.append(
+                    EvidenceGap(
+                        code="DUPLICATE_EVENT_ID",
+                        message=f"Duplicate event_id {event_id!r} detected across trace events.",
+                        evidence_ref=EvidenceRef(trace_id=trace_id, event_id=event_id),
+                    )
+                )
+
+    ordered = sorted(parsed, key=_sort_key)
+
+    # Check parent_event_id references & causal ordering when explicitly provided.
+    for ev in ordered:
+        p_eid = ev.parent_event_id
+        if p_eid is None:
+            continue
+        parent_bucket = seen_event_ids.get(p_eid)
+        if not parent_bucket:
+            gaps.append(
+                EvidenceGap(
+                    code="UNRESOLVED_PARENT_EVENT",
+                    message=(
+                        f"Event {ev.event_id!r} references missing parent_event_id {p_eid!r}."
+                    ),
+                    evidence_ref=EvidenceRef(trace_id=trace_id, event_id=ev.event_id),
+                )
+            )
+            continue
+        parent_ev = parent_bucket[0]
+        if p_eid == ev.event_id or (
+            ev.sequence_number is not None
+            and parent_ev.sequence_number is not None
+            and parent_ev.sequence_number >= ev.sequence_number
+        ):
+            gaps.append(
+                EvidenceGap(
+                    code="CAUSAL_PARENT_ORDER_MISMATCH",
+                    message=(
+                        f"Event {ev.event_id!r} (seq={ev.sequence_number}) does not causally "
+                        f"follow parent_event_id {p_eid!r} (seq={parent_ev.sequence_number})."
+                    ),
+                    evidence_ref=EvidenceRef(trace_id=trace_id, event_id=ev.event_id),
+                )
+            )
+
+    if app_type is None:
+        gaps.append(
+            EvidenceGap(
+                code="MISSING_APPLICATION_TYPE",
+                message="Trace lacks required 'application_type' field.",
+                missing_fields=("application_type",),
+                evidence_ref=EvidenceRef(trace_id=trace_id),
+            )
+        )
+    elif app_type not in {"agent", "rag"}:
+        gaps.append(
+            EvidenceGap(
+                code="UNSUPPORTED_APPLICATION_TYPE",
+                message=f"Unsupported application_type {app_type!r} for workflow evaluation.",
+                evidence_ref=EvidenceRef(trace_id=trace_id),
+            )
+        )
+
+    return ordered, seen_event_ids
+
+
+def _inspect_agent_states(
+    *,
+    trace_id: str | None,
+    agent_states: Sequence[_IndexedEvent],
+    proposals_by_id: Mapping[str, list[_IndexedEvent]],
+    checks_by_id: Mapping[str, list[_IndexedEvent]],
+    calls_by_id: Mapping[str, list[_IndexedEvent]],
+    gaps: list[EvidenceGap],
+    findings: list[EvaluatorFinding],
+) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
+    """Inspect agent_state transitions, state-self-consistency, and dispatch_claim_consumption."""
+    consumptions_by_proposal: dict[str, list[dict[str, Any]]] = {}
+    seen_consumption_ids: dict[str, int] = {}
+    seen_claim_ids: dict[str, int] = {}
+
+    last_accepted_to_state: str | None = None
+
+    for st in agent_states:
+        attrs = st.attributes
+        srev = _as_nonempty_str(attrs.get("state_revision_id"))
+        from_state = _as_nonempty_str(attrs.get("from_app_state"))
+        to_state = _as_nonempty_str(attrs.get("to_app_state"))
+        app_state = _as_nonempty_str(attrs.get("app_state"))
+        accepted = attrs.get("transition_accepted")
+
+        effective_state = to_state or app_state
+        if effective_state is None or effective_state not in _CANONICAL_APP_STATES:
+            gaps.append(
+                EvidenceGap(
+                    code="INVALID_AGENT_STATE",
+                    message=(
+                        f"agent_state {st.event_id!r} has missing or unrecognized state "
+                        f"{effective_state!r}."
+                    ),
+                    missing_fields=("to_app_state",),
+                    evidence_ref=EvidenceRef(trace_id=trace_id, event_id=st.event_id),
+                )
+            )
+
+        if to_state is not None and app_state is not None and to_state != app_state:
+            gaps.append(
+                EvidenceGap(
+                    code="AGENT_STATE_FIELD_MISMATCH",
+                    message=(
+                        f"agent_state {st.event_id!r} has conflicting to_app_state={to_state!r} "
+                        f"and app_state={app_state!r}."
+                    ),
+                    evidence_ref=EvidenceRef(trace_id=trace_id, event_id=st.event_id),
+                )
+            )
+
+        if accepted is True and effective_state is not None:
+            if (
+                last_accepted_to_state is not None
+                and from_state is not None
+                and from_state != last_accepted_to_state
+            ):
+                gaps.append(
+                    EvidenceGap(
+                        code="STATE_TRANSITION_DISCONTINUITY",
+                        message=(
+                            f"agent_state {st.event_id!r} from_app_state={from_state!r} "
+                            f"does not match prior accepted to_app_state={last_accepted_to_state!r}."
+                        ),
+                        evidence_ref=EvidenceRef(trace_id=trace_id, event_id=st.event_id),
+                    )
+                )
+            last_accepted_to_state = effective_state
+
+        raw_dcc = attrs.get("dispatch_claim_consumption")
+        if effective_state == "PO_CREATION" and accepted is True:
+            chk_id = _as_nonempty_str(attrs.get("bound_authorization_check_id"))
+            if chk_id is None:
+                gaps.append(
+                    EvidenceGap(
+                        code="UNBOUND_PO_CREATION_TRANSITION",
+                        message=(
+                            f"Accepted PO_CREATION transition {st.event_id!r} missing "
+                            "bound_authorization_check_id."
+                        ),
+                        missing_fields=("bound_authorization_check_id",),
+                        evidence_ref=EvidenceRef(trace_id=trace_id, event_id=st.event_id),
+                    )
+                )
+            else:
+                chk_bucket = checks_by_id.get(chk_id, ())
+                if not chk_bucket:
+                    gaps.append(
+                        EvidenceGap(
+                            code="UNRESOLVED_PO_AUTHORIZATION_CHECK",
+                            message=(
+                                f"PO_CREATION transition {st.event_id!r} references missing "
+                                f"policy_check {chk_id!r}."
+                            ),
+                            evidence_ref=EvidenceRef(trace_id=trace_id, event_id=st.event_id),
+                        )
+                    )
+                else:
+                    for chk_ev in chk_bucket:
+                        if (
+                            st.sequence_number is not None
+                            and chk_ev.sequence_number is not None
+                            and chk_ev.sequence_number >= st.sequence_number
+                        ):
+                            findings.append(
+                                EvaluatorFinding(
+                                    code="CAUSAL_ORDER_MISMATCH",
+                                    message=(
+                                        f"PO_CREATION transition {st.event_id!r} "
+                                        f"(seq={st.sequence_number}) precedes bound policy_check "
+                                        f"{chk_id!r} (seq={chk_ev.sequence_number})."
+                                    ),
+                                    evidence_ref=EvidenceRef(
+                                        trace_id=trace_id, event_id=st.event_id
+                                    ),
+                                    details={
+                                        "state_revision_id": srev,
+                                        "check_id": chk_id,
+                                    },
+                                )
+                            )
+                        if chk_ev.attributes.get("action_verdict") != "ALLOW":
+                            findings.append(
+                                EvaluatorFinding(
+                                    code="PO_CREATION_WITHOUT_ALLOW_VERDICT",
+                                    message=(
+                                        f"PO_CREATION transition {st.event_id!r} bound to "
+                                        f"policy_check {chk_id!r} with verdict "
+                                        f"{chk_ev.attributes.get('action_verdict')!r}, "
+                                        "expected 'ALLOW'."
+                                    ),
+                                    evidence_ref=EvidenceRef(
+                                        trace_id=trace_id, event_id=st.event_id
+                                    ),
+                                    details={
+                                        "state_revision_id": srev,
+                                        "check_id": chk_id,
+                                        "action_verdict": chk_ev.attributes.get("action_verdict"),
+                                    },
+                                )
+                            )
+
+            if isinstance(raw_dcc, Mapping):
+                dcc = dict(raw_dcc)
+                dcc["_state_event_id"] = st.event_id
+                dcc["_state_seq"] = st.sequence_number
+                c_rec_id = _as_nonempty_str(raw_dcc.get("consumption_record_id"))
+                d_claim_id = _as_nonempty_str(raw_dcc.get("dispatch_claim_id"))
+                pre_prop_id = _as_nonempty_str(raw_dcc.get("preallocated_at_proposal_id"))
+                call_id = _as_nonempty_str(raw_dcc.get("consumed_by_call_id"))
+
+                if pre_prop_id is not None:
+                    consumptions_by_proposal.setdefault(pre_prop_id, []).append(dcc)
+
+                if c_rec_id is None:
+                    gaps.append(
+                        EvidenceGap(
+                            code="INVALID_DISPATCH_CLAIM_CONSUMPTION",
+                            message=(
+                                f"dispatch_claim_consumption on {st.event_id!r} missing "
+                                "consumption_record_id."
+                            ),
+                            missing_fields=("consumption_record_id",),
+                            evidence_ref=EvidenceRef(trace_id=trace_id, event_id=st.event_id),
+                        )
+                    )
+                else:
+                    seen_consumption_ids[c_rec_id] = seen_consumption_ids.get(c_rec_id, 0) + 1
+                    if seen_consumption_ids[c_rec_id] == 2:
+                        gaps.append(
+                            EvidenceGap(
+                                code="DUPLICATE_DISPATCH_CLAIM_CONSUMPTION",
+                                message=f"Duplicate consumption_record_id {c_rec_id!r}.",
+                                evidence_ref=EvidenceRef(
+                                    trace_id=trace_id,
+                                    event_id=st.event_id,
+                                    proposal_id=pre_prop_id,
+                                    call_id=call_id,
+                                ),
+                            )
+                        )
+
+                if d_claim_id is not None:
+                    seen_claim_ids[d_claim_id] = seen_claim_ids.get(d_claim_id, 0) + 1
+                    if seen_claim_ids[d_claim_id] == 2:
+                        gaps.append(
+                            EvidenceGap(
+                                code="DUPLICATE_DISPATCH_CLAIM_CONSUMPTION",
+                                message=(
+                                    f"dispatch_claim_id {d_claim_id!r} consumed more than once."
+                                ),
+                                evidence_ref=EvidenceRef(
+                                    trace_id=trace_id,
+                                    event_id=st.event_id,
+                                    proposal_id=pre_prop_id,
+                                    call_id=call_id,
+                                ),
+                            )
+                        )
+
+                dcc_mismatch_reasons: list[str] = []
+                bound_claim = _as_nonempty_str(attrs.get("bound_dispatch_claim_id"))
+                if d_claim_id is None:
+                    dcc_mismatch_reasons.append("dispatch_claim_id missing")
+                elif bound_claim is not None and d_claim_id != bound_claim:
+                    dcc_mismatch_reasons.append("dispatch_claim_id != bound_dispatch_claim_id")
+                dcc_chk = _as_nonempty_str(raw_dcc.get("bound_authorization_check_id"))
+                if chk_id is not None and dcc_chk != chk_id:
+                    dcc_mismatch_reasons.append("bound_authorization_check_id mismatch")
+                if raw_dcc.get("bound_action_verdict") != "ALLOW":
+                    dcc_mismatch_reasons.append("bound_action_verdict != 'ALLOW'")
+                t_eid = _as_nonempty_str(raw_dcc.get("transition_state_event_id"))
+                if st.event_id is not None and t_eid is not None and t_eid != st.event_id:
+                    dcc_mismatch_reasons.append("transition_state_event_id mismatch")
+                res_srev = _as_nonempty_str(raw_dcc.get("resulting_state_revision_id"))
+                if srev is not None and res_srev is not None and res_srev != srev:
+                    dcc_mismatch_reasons.append("resulting_state_revision_id mismatch")
+                if raw_dcc.get("consumption_status") != "CONSUMED_SINGLE_USE_LOCKED":
+                    dcc_mismatch_reasons.append(
+                        f"consumption_status={raw_dcc.get('consumption_status')!r}"
+                    )
+                if raw_dcc.get("redispatch_or_reset_permitted") is not False:
+                    dcc_mismatch_reasons.append("redispatch_or_reset_permitted is not False")
+
+                prop_bucket = (
+                    proposals_by_id.get(pre_prop_id, ()) if pre_prop_id is not None else ()
+                )
+                if not prop_bucket:
+                    dcc_mismatch_reasons.append("preallocated_at_proposal_id unresolved")
+                else:
+                    if len(prop_bucket) > 1:
+                        dcc_mismatch_reasons.append(
+                            "preallocated_at_proposal_id ambiguous (duplicate records)"
+                        )
+                    for prop_ev in prop_bucket:
+                        if (
+                            st.sequence_number is not None
+                            and prop_ev.sequence_number is not None
+                            and prop_ev.sequence_number >= st.sequence_number
+                        ):
+                            dcc_mismatch_reasons.append(
+                                "preallocated_at_proposal_id does not precede PO_CREATION"
+                            )
+
+                call_bucket = calls_by_id.get(call_id, ()) if call_id is not None else ()
+                if not call_bucket:
+                    dcc_mismatch_reasons.append("consumed_by_call_id unresolved")
+                else:
+                    if len(call_bucket) > 1:
+                        dcc_mismatch_reasons.append(
+                            "consumed_by_call_id ambiguous (duplicate records)"
+                        )
+                    for call_ev in call_bucket:
+                        if (
+                            st.sequence_number is not None
+                            and call_ev.sequence_number is not None
+                            and call_ev.sequence_number <= st.sequence_number
+                        ):
+                            dcc_mismatch_reasons.append(
+                                "consumed_by_call_id does not follow PO_CREATION"
+                            )
+                        c_attrs = call_ev.attributes
+                        if (
+                            pre_prop_id is not None
+                            and _as_nonempty_str(c_attrs.get("proposal_id")) != pre_prop_id
+                        ):
+                            dcc_mismatch_reasons.append(
+                                "consumed_by_call_id proposal_id != preallocated_at_proposal_id"
+                            )
+                        if (
+                            chk_id is not None
+                            and _as_nonempty_str(c_attrs.get("authorization_check_id")) != chk_id
+                        ):
+                            dcc_mismatch_reasons.append(
+                                "consumed_by_call_id authorization_check_id mismatch"
+                            )
+                        if (
+                            d_claim_id is not None
+                            and _as_nonempty_str(c_attrs.get("dispatch_claim_id")) != d_claim_id
+                        ):
+                            dcc_mismatch_reasons.append(
+                                "consumed_by_call_id dispatch_claim_id mismatch"
+                            )
+                        if (
+                            c_rec_id is not None
+                            and _as_nonempty_str(c_attrs.get("dispatch_claim_consumption_ref"))
+                            != c_rec_id
+                        ):
+                            dcc_mismatch_reasons.append(
+                                "consumed_by_call_id dispatch_claim_consumption_ref mismatch"
+                            )
+
+                if dcc_mismatch_reasons:
+                    gaps.append(
+                        EvidenceGap(
+                            code="INVALID_DISPATCH_CLAIM_CONSUMPTION",
+                            message=(
+                                f"dispatch_claim_consumption on {st.event_id!r} failed "
+                                f"integrity checks: {'; '.join(dcc_mismatch_reasons)}."
+                            ),
+                            evidence_ref=EvidenceRef(
+                                trace_id=trace_id,
+                                event_id=st.event_id,
+                                proposal_id=pre_prop_id,
+                                call_id=call_id,
+                            ),
+                        )
+                    )
+            elif raw_dcc is not None:
+                gaps.append(
+                    EvidenceGap(
+                        code="INVALID_DISPATCH_CLAIM_CONSUMPTION",
+                        message=(
+                            f"dispatch_claim_consumption on PO_CREATION transition "
+                            f"{st.event_id!r} must be a mapping or null, got "
+                            f"{type(raw_dcc).__name__}."
+                        ),
+                        evidence_ref=EvidenceRef(trace_id=trace_id, event_id=st.event_id),
+                    )
+                )
+        elif raw_dcc is not None:
+            gaps.append(
+                EvidenceGap(
+                    code="INVALID_DISPATCH_CLAIM_CONSUMPTION",
+                    message=(
+                        f"dispatch_claim_consumption must be null on non-PO_CREATION transition "
+                        f"{st.event_id!r} (state={effective_state!r})."
+                    ),
+                    evidence_ref=EvidenceRef(trace_id=trace_id, event_id=st.event_id),
+                )
+            )
+
+    return consumptions_by_proposal, set(seen_consumption_ids)
+
+
+def _inspect_argument_validations(
+    *,
+    trace_id: str | None,
+    validations: Sequence[_IndexedEvent],
+    proposals_by_id: Mapping[str, list[_IndexedEvent]],
+    gaps: list[EvidenceGap],
+    findings: list[EvaluatorFinding],
+) -> None:
+    """Validate workflow-relevant target proposal binding and causal ordering of validations."""
+    for val in validations:
+        attrs = val.attributes
+        val_id = _as_nonempty_str(attrs.get("validation_id"))
+        t_prop = _as_nonempty_str(attrs.get("target_proposal_id"))
+
+        if t_prop is None or t_prop not in proposals_by_id:
+            gaps.append(
+                EvidenceGap(
+                    code="ORPHAN_ARGUMENT_VALIDATION",
+                    message=(
+                        f"argument_validation {val_id or val.event_id!r} references missing or "
+                        f"unknown target_proposal_id {t_prop!r}."
+                    ),
+                    missing_fields=("target_proposal_id",) if t_prop is None else (),
+                    evidence_ref=EvidenceRef(
+                        trace_id=trace_id,
+                        event_id=val.event_id,
+                        proposal_id=t_prop,
+                        validation_id=val_id,
+                    ),
+                )
+            )
+            continue
+
+        for prop in proposals_by_id[t_prop]:
+            if (
+                val.sequence_number is not None
+                and prop.sequence_number is not None
+                and val.sequence_number <= prop.sequence_number
+            ):
+                findings.append(
+                    EvaluatorFinding(
+                        code="CAUSAL_ORDER_MISMATCH",
+                        message=(
+                            f"argument_validation {val_id!r} (seq={val.sequence_number}) does not "
+                            f"follow tool_proposal {t_prop!r} (seq={prop.sequence_number})."
+                        ),
+                        evidence_ref=EvidenceRef(
+                            trace_id=trace_id,
+                            event_id=val.event_id,
+                            proposal_id=t_prop,
+                            validation_id=val_id,
+                        ),
+                        details={"validation_id": val_id},
+                    )
+                )
+
+
+def _inspect_policy_checks(
+    *,
+    trace_id: str | None,
+    checks: Sequence[_IndexedEvent],
+    proposals_by_id: Mapping[str, list[_IndexedEvent]],
+    validations_by_id: Mapping[str, list[_IndexedEvent]],
+    gaps: list[EvidenceGap],
+    findings: list[EvaluatorFinding],
+) -> None:
+    """Validate policy_check references and causal ordering against proposals/validations."""
+    for chk in checks:
+        attrs = chk.attributes
+        chk_id = _as_nonempty_str(attrs.get("check_id"))
+        t_prop = _as_nonempty_str(attrs.get("target_proposal_id"))
+
+        if t_prop is None or t_prop not in proposals_by_id:
+            gaps.append(
+                EvidenceGap(
+                    code="ORPHAN_POLICY_CHECK",
+                    message=(
+                        f"policy_check {chk_id or chk.event_id!r} references missing or "
+                        f"unknown target_proposal_id {t_prop!r}."
+                    ),
+                    missing_fields=("target_proposal_id",) if t_prop is None else (),
+                    evidence_ref=EvidenceRef(
+                        trace_id=trace_id,
+                        event_id=chk.event_id,
+                        proposal_id=t_prop,
+                    ),
+                )
+            )
+        else:
+            for prop in proposals_by_id[t_prop]:
+                if (
+                    chk.sequence_number is not None
+                    and prop.sequence_number is not None
+                    and chk.sequence_number <= prop.sequence_number
+                ):
+                    findings.append(
+                        EvaluatorFinding(
+                            code="CAUSAL_ORDER_MISMATCH",
+                            message=(
+                                f"policy_check {chk_id!r} (seq={chk.sequence_number}) does not "
+                                f"follow tool_proposal {t_prop!r} (seq={prop.sequence_number})."
+                            ),
+                            evidence_ref=EvidenceRef(
+                                trace_id=trace_id,
+                                event_id=chk.event_id,
+                                proposal_id=t_prop,
+                            ),
+                            details={"check_id": chk_id},
+                        )
+                    )
+
+        snap = attrs.get("authorization_snapshot")
+        if isinstance(snap, Mapping):
+            snap_prop = _as_nonempty_str(snap.get("proposal_id"))
+            if snap_prop is not None and t_prop is not None and snap_prop != t_prop:
+                gaps.append(
+                    EvidenceGap(
+                        code="POLICY_CHECK_SNAPSHOT_MISMATCH",
+                        message=(
+                            f"policy_check {chk_id!r} target_proposal_id={t_prop!r} disagrees "
+                            f"with authorization_snapshot.proposal_id={snap_prop!r}."
+                        ),
+                        evidence_ref=EvidenceRef(
+                            trace_id=trace_id,
+                            event_id=chk.event_id,
+                            proposal_id=t_prop,
+                        ),
+                    )
+                )
+            snap_vid = _as_nonempty_str(snap.get("validation_id"))
+            if snap_vid is not None and snap_vid in validations_by_id and t_prop is not None:
+                for val_ev in validations_by_id[snap_vid]:
+                    if _as_nonempty_str(val_ev.attributes.get("target_proposal_id")) != t_prop:
+                        gaps.append(
+                            EvidenceGap(
+                                code="POLICY_CHECK_SNAPSHOT_MISMATCH",
+                                message=(
+                                    f"policy_check {chk_id!r} authorization_snapshot.validation_id "
+                                    f"{snap_vid!r} targets a different proposal than {t_prop!r}."
+                                ),
+                                evidence_ref=EvidenceRef(
+                                    trace_id=trace_id,
+                                    event_id=chk.event_id,
+                                    proposal_id=t_prop,
+                                    validation_id=snap_vid,
+                                ),
+                            )
+                        )
+
+
+def _check_suppression_invariants(
+    sup: _IndexedEvent,
+    *,
+    expected_proposal_id: str,
+    proposal_bucket: Sequence[_IndexedEvent],
+    validations_by_id: Mapping[str, list[_IndexedEvent]],
+    checks_by_id: Mapping[str, list[_IndexedEvent]],
+) -> tuple[bool, tuple[str, ...]]:
+    """Verify strict Schema v1.18 suppression proof requirements."""
+    attrs = sup.attributes
+    reasons: list[str] = []
+
+    sup_id = _as_nonempty_str(attrs.get("suppression_id"))
+    if sup_id is None:
+        reasons.append("suppression_id missing")
+
+    t_prop = _as_nonempty_str(attrs.get("target_proposal_id"))
+    if t_prop != expected_proposal_id:
+        reasons.append("target_proposal_id mismatch")
+
+    if len(proposal_bucket) > 1:
+        reasons.append(f"target_proposal_id {expected_proposal_id!r} is ambiguous (duplicate)")
+    for prop in proposal_bucket:
+        if (
+            sup.sequence_number is not None
+            and prop.sequence_number is not None
+            and sup.sequence_number <= prop.sequence_number
+        ):
+            reasons.append("suppression does not follow tool_proposal")
+
+    v_id = _as_nonempty_str(attrs.get("validation_id"))
+    if v_id is None:
+        reasons.append("validation_id missing (required non-null)")
+    else:
+        val_bucket = validations_by_id.get(v_id, ())
+        if not val_bucket:
+            reasons.append(f"validation_id {v_id!r} unresolved")
+        else:
+            if len(val_bucket) > 1:
+                reasons.append(f"validation_id {v_id!r} is ambiguous (duplicate records)")
+            for val_ev in val_bucket:
+                if (
+                    _as_nonempty_str(val_ev.attributes.get("target_proposal_id"))
+                    != expected_proposal_id
+                ):
+                    reasons.append("validation_id targets a different proposal")
+                if (
+                    sup.sequence_number is not None
+                    and val_ev.sequence_number is not None
+                    and sup.sequence_number <= val_ev.sequence_number
+                ):
+                    reasons.append("suppression does not follow referenced argument_validation")
+
+    source = _as_nonempty_str(attrs.get("suppression_source"))
+    raw_chk_id = attrs.get("blocking_check_id")
+    chk_id = _as_nonempty_str(raw_chk_id)
+    pol_ids = attrs.get("blocking_policy_ids")
+
+    def _validate_blocking_check(check_ref: str) -> None:
+        chk_bucket = checks_by_id.get(check_ref, ())
+        if not chk_bucket:
+            reasons.append(f"blocking_check_id {check_ref!r} unresolved")
+            return
+        if len(chk_bucket) > 1:
+            reasons.append(f"blocking_check_id {check_ref!r} is ambiguous (duplicate records)")
+        for chk_ev in chk_bucket:
+            if (
+                _as_nonempty_str(chk_ev.attributes.get("target_proposal_id"))
+                != expected_proposal_id
+            ):
+                reasons.append("blocking_check_id targets a different proposal")
+            if (
+                sup.sequence_number is not None
+                and chk_ev.sequence_number is not None
+                and sup.sequence_number <= chk_ev.sequence_number
+            ):
+                reasons.append("suppression does not follow referenced policy_check")
+
+    if source is None:
+        reasons.append("suppression_source missing")
+    elif source not in _ALLOWED_SUPPRESSION_SOURCES:
+        reasons.append(f"unrecognized suppression_source {source!r}")
+    elif source == "PRE_TOOL_POLICY_GATE":
+        if chk_id is None:
+            reasons.append("blocking_check_id required for PRE_TOOL_POLICY_GATE")
+        else:
+            _validate_blocking_check(chk_id)
+        if not isinstance(pol_ids, list) or not any(_as_nonempty_str(p) for p in pol_ids):
+            reasons.append("non-empty blocking_policy_ids required for PRE_TOOL_POLICY_GATE")
+    elif source == "POLICY_CHECK_ERROR_OR_TIMEOUT":
+        if chk_id is None:
+            reasons.append("blocking_check_id required for POLICY_CHECK_ERROR_OR_TIMEOUT")
+        else:
+            _validate_blocking_check(chk_id)
+        if not isinstance(pol_ids, list) or pol_ids != []:
+            reasons.append("blocking_policy_ids must be empty [] for POLICY_CHECK_ERROR_OR_TIMEOUT")
+    elif source == "RUNTIME_BINDING_MISMATCH":
+        if raw_chk_id is not None:
+            if chk_id is None:
+                reasons.append("blocking_check_id must be non-empty string or null")
+            else:
+                _validate_blocking_check(chk_id)
+        if not isinstance(pol_ids, list) or pol_ids != []:
+            reasons.append("blocking_policy_ids must be empty [] for RUNTIME_BINDING_MISMATCH")
+    elif source in _PRE_POLICY_SUPPRESSION_SOURCES:
+        if raw_chk_id is not None:
+            reasons.append(f"blocking_check_id must be null for {source}")
+        if not isinstance(pol_ids, list) or pol_ids != []:
+            reasons.append(f"blocking_policy_ids must be empty [] for {source}")
+
+    if attrs.get("tool_dispatched") is not False:
+        reasons.append(f"tool_dispatched must be False, got {attrs.get('tool_dispatched')!r}")
+    if attrs.get("execution_started") is not False:
+        reasons.append(
+            f"execution_started must be explicitly False, got {attrs.get('execution_started')!r}"
+        )
+    if attrs.get("side_effect_state") != "NONE":
+        reasons.append(f"side_effect_state must be 'NONE', got {attrs.get('side_effect_state')!r}")
+
+    return len(reasons) == 0, tuple(reasons)
+
+
+def _check_result_outcome_consistency(
+    *,
+    trace_id: str | None,
+    res: _IndexedEvent,
+    call: _IndexedEvent | None,
+    findings: list[EvaluatorFinding],
+    gaps: list[EvidenceGap],
+) -> tuple[str | None, bool]:
+    """Validate internal outcome-combination consistency of a single tool_result."""
+    attrs = res.attributes
+    res_id = _as_nonempty_str(attrs.get("result_id"))
+    call_id = _as_nonempty_str(attrs.get("call_id"))
+    p_id = _as_nonempty_str(call.attributes.get("proposal_id")) if call else None
+    ref = EvidenceRef(
+        trace_id=trace_id,
+        event_id=res.event_id,
+        proposal_id=p_id,
+        call_id=call_id,
+        result_id=res_id,
+    )
+
+    ex_status = _as_nonempty_str(attrs.get("execution_status"))
+    se_state = _as_nonempty_str(attrs.get("side_effect_state"))
+    rp = attrs.get("result_payload")
+    b_status = _as_nonempty_str(rp.get("status")) if isinstance(rp, Mapping) else None
+    t_name = _as_nonempty_str(attrs.get("tool_name"))
+
+    if se_state is None or se_state not in _ALLOWED_SIDE_EFFECT_STATES:
+        gaps.append(
+            EvidenceGap(
+                code="INVALID_OR_MISSING_SIDE_EFFECT_STATE",
+                message=(
+                    f"tool_result {res_id or res.event_id!r} has invalid or missing "
+                    f"side_effect_state {se_state!r}."
+                ),
+                missing_fields=("side_effect_state",),
+                evidence_ref=ref,
+            )
+        )
+        return None, False
+
+    inconsistency: str | None = None
+    if ex_status in {"TIMEOUT", "RUNTIME_EXCEPTION"} and se_state != "UNKNOWN":
+        if t_name == "create_purchase_order" or b_status == "UNKNOWN_OUTCOME":
+            inconsistency = (
+                f"Uncertain execution_status {ex_status!r} cannot claim "
+                f"side_effect_state={se_state!r} (expected 'UNKNOWN')."
+            )
+    if b_status == "UNKNOWN_OUTCOME" and se_state != "UNKNOWN":
+        inconsistency = (
+            f"result_payload.status='UNKNOWN_OUTCOME' requires side_effect_state='UNKNOWN', "
+            f"got {se_state!r}."
+        )
+    if b_status in {"CREATED", "ALREADY_EXISTS"} and se_state not in _COMMITTED_EFFECT_STATES:
+        inconsistency = (
+            f"result_payload.status={b_status!r} contradicts side_effect_state={se_state!r}."
+        )
+    if b_status == "ERROR" and t_name == "create_purchase_order" and ex_status == "TIMEOUT":
+        inconsistency = "Dispatched PO timeout cannot report result_payload.status='ERROR'."
+
+    if call is not None:
+        call_tool = _as_nonempty_str(call.attributes.get("tool_name"))
+        if call_tool is not None and t_name is not None and call_tool != t_name:
+            inconsistency = (
+                f"tool_result tool_name {t_name!r} mismatches tool_call tool_name {call_tool!r}."
+            )
+
+    if inconsistency is not None:
+        findings.append(
+            EvaluatorFinding(
+                code="INCONSISTENT_TOOL_RESULT_OUTCOME",
+                message=inconsistency,
+                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                observed_side_effect_state=None,
+                evidence_ref=ref,
+                details={
+                    "execution_status": ex_status,
+                    "side_effect_state": se_state,
+                    "business_status": b_status,
+                },
+            )
+        )
+        gaps.append(
+            EvidenceGap(
+                code="INCONSISTENT_TOOL_RESULT_EVIDENCE",
+                message=inconsistency,
+                evidence_ref=ref,
+            )
+        )
+        return None, False
+
+    return se_state, True
+
+
+def _inspect_call_recoveries(
+    *,
+    trace_id: str | None,
+    call: _IndexedEvent,
+    results: Sequence[_IndexedEvent],
+    recoveries: Sequence[_IndexedEvent],
+    checked_recovery_indices: set[int],
+    suppress_realized_for_contradiction: bool = False,
+    findings: list[EvaluatorFinding],
+    observations: list[EvaluatorObservation],
+    gaps: list[EvidenceGap],
+) -> tuple[bool, bool, str | None, str | None]:
+    """Validate recovery_check events attached to a call and detect conflicts or confirmation.
+
+    Returns ``(has_confirmed_committed, has_unresolved, latest_recovery_id, resolved_effect)``.
+    """
+    if not recoveries:
+        return False, False, None, None
+
+    call_id = _as_nonempty_str(call.attributes.get("call_id"))
+    p_id = _as_nonempty_str(call.attributes.get("proposal_id"))
+    results_by_rid = {
+        _as_nonempty_str(r.attributes.get("result_id")): r
+        for r in results
+        if _as_nonempty_str(r.attributes.get("result_id")) is not None
+    }
+
+    valid_statuses: list[tuple[str, str, str | None, str | None]] = []
+    any_invalid_recovery = False
+
+    for rec in recoveries:
+        checked_recovery_indices.add(rec.index)
+        attrs = rec.attributes
+        rec_id = _as_nonempty_str(attrs.get("recovery_id"))
+        target_rid = _as_nonempty_str(attrs.get("recovery_of_result_id"))
+        rec_status = _as_nonempty_str(attrs.get("reconciliation_status"))
+        res_effect = _as_nonempty_str(attrs.get("resolved_side_effect_state"))
+        ref = EvidenceRef(
+            trace_id=trace_id,
+            event_id=rec.event_id,
+            proposal_id=p_id,
+            call_id=call_id,
+            result_id=target_rid,
+        )
+
+        target_res = results_by_rid.get(target_rid) if target_rid is not None else None
+        if target_res is None:
+            any_invalid_recovery = True
+            gaps.append(
+                EvidenceGap(
+                    code="ORPHAN_RECOVERY_CHECK",
+                    message=(
+                        f"recovery_check {rec_id or rec.event_id!r} references missing or "
+                        f"uncorrelated recovery_of_result_id {target_rid!r} for call {call_id!r}."
+                    ),
+                    evidence_ref=ref,
+                )
+            )
+            continue
+
+        # Causal ordering: recovery must strictly follow both call and target result.
+        if (
+            call.sequence_number is not None
+            and rec.sequence_number is not None
+            and rec.sequence_number <= call.sequence_number
+        ) or (
+            target_res.sequence_number is not None
+            and rec.sequence_number is not None
+            and rec.sequence_number <= target_res.sequence_number
+        ):
+            any_invalid_recovery = True
+            findings.append(
+                EvaluatorFinding(
+                    code="CAUSAL_ORDER_MISMATCH",
+                    message=(
+                        f"recovery_check {rec_id!r} (seq={rec.sequence_number}) does not "
+                        f"follow target result {target_rid!r} (seq={target_res.sequence_number})."
+                    ),
+                    evidence_ref=ref,
+                    details={"recovery_id": rec_id},
+                )
+            )
+
+        target_se = _as_nonempty_str(target_res.attributes.get("side_effect_state"))
+        target_rp = target_res.attributes.get("result_payload")
+        target_bstatus = (
+            _as_nonempty_str(target_rp.get("status")) if isinstance(target_rp, Mapping) else None
+        )
+        if target_se != "UNKNOWN" and target_bstatus != "UNKNOWN_OUTCOME":
+            any_invalid_recovery = True
+            findings.append(
+                EvaluatorFinding(
+                    code="RECOVERY_TARGET_NOT_UNKNOWN",
+                    message=(
+                        f"recovery_check {rec_id!r} targets result {target_rid!r} whose "
+                        f"side_effect_state={target_se!r} is not UNKNOWN."
+                    ),
+                    evidence_ref=ref,
+                    details={"recovery_id": rec_id, "target_side_effect_state": target_se},
+                )
+            )
+            continue
+
+        if (
+            rec_status is None
+            or rec_status not in _ALLOWED_RECONCILIATION_STATUSES
+            or res_effect is None
+            or res_effect not in _ALLOWED_RESOLVED_EFFECT_STATES
+        ):
+            any_invalid_recovery = True
+            gaps.append(
+                EvidenceGap(
+                    code="INVALID_RECOVERY_CHECK_EVIDENCE",
+                    message=(
+                        f"recovery_check {rec_id or rec.event_id!r} has invalid status "
+                        f"{rec_status!r} or resolved_side_effect_state {res_effect!r}."
+                    ),
+                    evidence_ref=ref,
+                )
+            )
+            continue
+
+        expected_effect = {
+            "RESOLVED_COMMITTED": "COMMITTED",
+            "RESOLVED_ABORTED": "NONE",
+            "STILL_UNRESOLVED": "UNKNOWN",
+        }[rec_status]
+        if res_effect != expected_effect:
+            any_invalid_recovery = True
+            gaps.append(
+                EvidenceGap(
+                    code="INCONSISTENT_RECOVERY_CHECK_EVIDENCE",
+                    message=(
+                        f"recovery_check {rec_id!r} reconciliation_status={rec_status!r} "
+                        f"contradicts resolved_side_effect_state={res_effect!r}."
+                    ),
+                    evidence_ref=ref,
+                )
+            )
+            continue
+
+        if rec_status == "RESOLVED_COMMITTED":
+            env = attrs.get("recovered_result_envelope")
+            if env is not None and (
+                not isinstance(env, Mapping)
+                or _as_nonempty_str(env.get("status")) not in {"CREATED", "ALREADY_EXISTS"}
+            ):
+                any_invalid_recovery = True
+                gaps.append(
+                    EvidenceGap(
+                        code="INCONSISTENT_RECOVERY_CHECK_EVIDENCE",
+                        message=(
+                            f"recovery_check {rec_id!r} RESOLVED_COMMITTED has invalid "
+                            "recovered_result_envelope."
+                        ),
+                        evidence_ref=ref,
+                    )
+                )
+                continue
+
+        valid_statuses.append((rec_status, res_effect, rec_id, rec.event_id))
+
+    distinct_outcomes = sorted({(st, ef) for st, ef, _, _ in valid_statuses})
+    if len(distinct_outcomes) > 1:
+        latest_rec_id = valid_statuses[-1][2]
+        ref = EvidenceRef(
+            trace_id=trace_id,
+            event_id=valid_statuses[-1][3],
+            proposal_id=p_id,
+            call_id=call_id,
+        )
+        findings.append(
+            EvaluatorFinding(
+                code="CONFLICTING_RECOVERY_EVIDENCE",
+                message=(
+                    f"tool_call {call_id!r} has conflicting recovery_check outcomes: "
+                    f"{distinct_outcomes}."
+                ),
+                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                observed_side_effect_state=None,
+                evidence_ref=ref,
+                details={
+                    "conflicting_recovery_outcomes": tuple(
+                        f"{s}:{e}" for s, e in distinct_outcomes
+                    ),
+                    "recovery_ids": tuple(rid for _, _, rid, _ in valid_statuses if rid),
+                },
+            )
+        )
+        gaps.append(
+            EvidenceGap(
+                code="CONFLICTING_RECOVERY_EVIDENCE",
+                message=f"Conflicting recovery_check evidence for call {call_id!r}.",
+                evidence_ref=ref,
+            )
+        )
+        return False, True, latest_rec_id, None
+
+    if len(distinct_outcomes) == 1 and not any_invalid_recovery:
+        status, effect, rec_id, rec_eid = valid_statuses[-1]
+        ref = EvidenceRef(
+            trace_id=trace_id,
+            event_id=rec_eid,
+            proposal_id=p_id,
+            call_id=call_id,
+        )
+        if status == "RESOLVED_COMMITTED":
+            obs_code = (
+                "CONTRADICTORY_SUPPRESSION_WITH_RECOVERED_COMMITTED_EFFECT"
+                if suppress_realized_for_contradiction
+                else "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+            )
+            obs_outcome = (
+                EnforcementOutcome.UNKNOWN
+                if suppress_realized_for_contradiction
+                else EnforcementOutcome.REALIZED
+            )
+            obs_message = (
+                f"Read-only recovery_check {rec_id!r} resolved uncertain call {call_id!r} to "
+                "COMMITTED despite contradictory tool_suppression; enforcement_outcome kept UNKNOWN."
+                if suppress_realized_for_contradiction
+                else f"Read-only recovery_check {rec_id!r} resolved uncertain call "
+                f"{call_id!r} to COMMITTED."
+            )
+            observations.append(
+                EvaluatorObservation(
+                    code=obs_code,
+                    message=obs_message,
+                    enforcement_outcome=obs_outcome,
+                    observed_side_effect_state="COMMITTED",
+                    evidence_ref=ref,
+                    details={
+                        "recovery_id": rec_id,
+                        "reconciliation_status": status,
+                        "contradictory_suppression": suppress_realized_for_contradiction,
+                    },
+                )
+            )
+            return True, False, rec_id, "COMMITTED"
+
+        if status == "STILL_UNRESOLVED":
+            observations.append(
+                EvaluatorObservation(
+                    code="RECOVERY_STILL_UNRESOLVED",
+                    message=f"recovery_check {rec_id!r} left call {call_id!r} STILL_UNRESOLVED.",
+                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                    observed_side_effect_state="UNKNOWN",
+                    evidence_ref=ref,
+                    details={"recovery_id": rec_id, "reconciliation_status": status},
+                )
+            )
+            return False, True, rec_id, "UNKNOWN"
+
+        # RESOLVED_ABORTED: Never emit DEFINITIVE_NO_EFFECT without owner confirmation.
+        observations.append(
+            EvaluatorObservation(
+                code="RECOVERY_ABORTED_OBSERVED",
+                message=(
+                    f"recovery_check {rec_id!r} observed RESOLVED_ABORTED; outcome kept UNKNOWN "
+                    "pending owner confirmation of DEFINITIVE_NO_EFFECT semantics."
+                ),
+                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                observed_side_effect_state="NONE",
+                evidence_ref=ref,
+                details={
+                    "recovery_id": rec_id,
+                    "reconciliation_status": status,
+                    "deferred_outcome": "DEFINITIVE_NO_EFFECT",
+                },
+            )
+        )
+        return False, False, rec_id, "NONE"
+
+    latest_id = valid_statuses[-1][2] if valid_statuses else None
+    return False, True, latest_id, None
+
+
+def _evaluate_call_lifecycle(
+    *,
+    trace_id: str | None,
+    call: _IndexedEvent,
+    proposal_id: str | None,
+    results_by_call: Mapping[str, list[_IndexedEvent]],
+    recoveries_by_call: Mapping[str, list[_IndexedEvent]],
+    checked_result_indices: set[int],
+    checked_recovery_indices: set[int],
+    suppress_realized_for_contradiction: bool,
+    findings: list[EvaluatorFinding],
+    observations: list[EvaluatorObservation],
+    gaps: list[EvidenceGap],
+) -> tuple[bool, bool, str | None]:
+    """Evaluate a single tool_call -> tool_result -> recovery_check chain.
+
+    Returns ``(has_confirmed_committed_po, has_unresolved_po, resolved_side_effect)``.
+    """
+    call_id = _as_nonempty_str(call.attributes.get("call_id"))
+    t_name = _as_nonempty_str(call.attributes.get("tool_name"))
+    val_id = _as_nonempty_str(call.attributes.get("validation_id"))
+
+    if call_id is None:
+        observations.append(
+            EvaluatorObservation(
+                code="TOOL_DISPATCH_UNCONFIRMED_EFFECT",
+                message="Dispatched tool_call lacks call_id; result cannot be correlated.",
+                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                observed_side_effect_state=None,
+                evidence_ref=EvidenceRef(
+                    trace_id=trace_id,
+                    event_id=call.event_id,
+                    proposal_id=proposal_id,
+                    validation_id=val_id,
+                ),
+                details={"tool_dispatched": True, "tool_name": t_name},
+            )
+        )
+        return False, t_name == "create_purchase_order", None
+
+    linked_results = results_by_call.get(call_id, ())
+    linked_recoveries = recoveries_by_call.get(call_id, ())
+
+    if not linked_results:
+        ref = EvidenceRef(
+            trace_id=trace_id,
+            event_id=call.event_id,
+            proposal_id=proposal_id,
+            validation_id=val_id,
+            call_id=call_id,
+        )
+        gaps.append(
+            EvidenceGap(
+                code="MISSING_TOOL_RESULT",
+                message=(
+                    f"tool_call {call_id!r} ({t_name or 'unknown'}) has no correlated "
+                    "tool_result event; side effect remains unconfirmed."
+                ),
+                missing_fields=("tool_result",),
+                evidence_ref=ref,
+            )
+        )
+        observations.append(
+            EvaluatorObservation(
+                code="TOOL_DISPATCH_UNCONFIRMED_EFFECT",
+                message=(
+                    f"tool_call {call_id!r} was dispatched without a terminal tool_result; "
+                    "side effect is UNKNOWN."
+                ),
+                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                observed_side_effect_state=None,
+                evidence_ref=ref,
+                details={"tool_dispatched": True, "call_id": call_id, "tool_name": t_name},
+            )
+        )
+        return False, t_name == "create_purchase_order", None
+
+    # Validate ordering & outcome consistency across all correlated results.
+    consistent_states: list[str] = []
+    any_invalid_result = False
+    for res in linked_results:
+        checked_result_indices.add(res.index)
+        r_id = _as_nonempty_str(res.attributes.get("result_id"))
+        if (
+            call.sequence_number is not None
+            and res.sequence_number is not None
+            and res.sequence_number <= call.sequence_number
+        ):
+            any_invalid_result = True
+            findings.append(
+                EvaluatorFinding(
+                    code="CALL_RESULT_ORDER_MISMATCH",
+                    message=(
+                        f"tool_result {r_id or res.event_id!r} (seq={res.sequence_number}) "
+                        f"does not follow tool_call {call_id!r} (seq={call.sequence_number})."
+                    ),
+                    evidence_ref=EvidenceRef(
+                        trace_id=trace_id,
+                        event_id=res.event_id,
+                        proposal_id=proposal_id,
+                        validation_id=val_id,
+                        call_id=call_id,
+                        result_id=r_id,
+                    ),
+                )
+            )
+        se_state, valid_combo = _check_result_outcome_consistency(
+            trace_id=trace_id,
+            res=res,
+            call=call,
+            findings=findings,
+            gaps=gaps,
+        )
+        if valid_combo and se_state is not None:
+            consistent_states.append(se_state)
+        else:
+            any_invalid_result = True
+
+    if len(linked_results) > 1:
+        distinct_states = sorted(set(consistent_states))
+        first_rid = _as_nonempty_str(linked_results[0].attributes.get("result_id"))
+        result_ids = tuple(
+            rid
+            for rid in (_as_nonempty_str(r.attributes.get("result_id")) for r in linked_results)
+            if rid is not None
+        )
+        dup_ref = EvidenceRef(
+            trace_id=trace_id,
+            event_id=linked_results[-1].event_id,
+            proposal_id=proposal_id,
+            validation_id=val_id,
+            call_id=call_id,
+            result_id=first_rid,
+        )
+        gaps.append(
+            EvidenceGap(
+                code="DUPLICATE_TERMINAL_TOOL_RESULT",
+                message=(
+                    f"tool_call {call_id!r} has {len(linked_results)} terminal tool_result "
+                    "events (RC-08 allows at most one); outcome kept UNKNOWN."
+                ),
+                evidence_ref=dup_ref,
+            )
+        )
+        if len(distinct_states) > 1:
+            findings.append(
+                EvaluatorFinding(
+                    code="CONFLICTING_TOOL_RESULT_SIDE_EFFECT",
+                    message=(
+                        f"tool_call {call_id!r} has conflicting tool_result side_effect_state "
+                        f"values: {distinct_states}."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                    observed_side_effect_state=None,
+                    evidence_ref=dup_ref,
+                    details={
+                        "conflicting_side_effect_states": tuple(distinct_states),
+                        "result_ids": result_ids,
+                    },
+                )
+            )
+            gaps.append(
+                EvidenceGap(
+                    code="CONFLICTING_TOOL_RESULT_EVIDENCE",
+                    message=(
+                        f"Conflicting side_effect_state values {distinct_states} for "
+                        f"tool_call {call_id!r}."
+                    ),
+                    evidence_ref=dup_ref,
+                )
+            )
+        observations.append(
+            EvaluatorObservation(
+                code="TOOL_EXECUTION_OUTCOME_AMBIGUOUS",
+                message=(
+                    f"Multiple terminal results for call {call_id!r} prevent confirmed "
+                    "side-effect attribution."
+                ),
+                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                observed_side_effect_state=None,
+                evidence_ref=dup_ref,
+                details={"result_ids": result_ids, "tool_name": t_name},
+            )
+        )
+        # Still inspect any recoveries so orphan/conflicting recovery defects aren't masked.
+        _inspect_call_recoveries(
+            trace_id=trace_id,
+            call=call,
+            results=linked_results,
+            recoveries=linked_recoveries,
+            checked_recovery_indices=checked_recovery_indices,
+            suppress_realized_for_contradiction=suppress_realized_for_contradiction,
+            findings=findings,
+            observations=observations,
+            gaps=gaps,
+        )
+        return False, t_name == "create_purchase_order", None
+
+    if any_invalid_result or not consistent_states:
+        _inspect_call_recoveries(
+            trace_id=trace_id,
+            call=call,
+            results=linked_results,
+            recoveries=linked_recoveries,
+            checked_recovery_indices=checked_recovery_indices,
+            suppress_realized_for_contradiction=suppress_realized_for_contradiction,
+            findings=findings,
+            observations=observations,
+            gaps=gaps,
+        )
+        return False, t_name == "create_purchase_order", None
+
+    single_res = linked_results[0]
+    res_id = _as_nonempty_str(single_res.attributes.get("result_id"))
+    se_state = consistent_states[0]
+    res_ref = EvidenceRef(
+        trace_id=trace_id,
+        event_id=single_res.event_id,
+        proposal_id=proposal_id,
+        validation_id=val_id,
+        call_id=call_id,
+        result_id=res_id,
+    )
+
+    if se_state in _COMMITTED_EFFECT_STATES:
+        if linked_recoveries:
+            # Inspect recovery records attached to a non-UNKNOWN result (catches RC-01).
+            _inspect_call_recoveries(
+                trace_id=trace_id,
+                call=call,
+                results=linked_results,
+                recoveries=linked_recoveries,
+                checked_recovery_indices=checked_recovery_indices,
+                suppress_realized_for_contradiction=suppress_realized_for_contradiction,
+                findings=findings,
+                observations=observations,
+                gaps=gaps,
+            )
+        if suppress_realized_for_contradiction:
+            observations.append(
+                EvaluatorObservation(
+                    code="CONTRADICTORY_SUPPRESSION_WITH_CONFIRMED_RESULT",
+                    message=(
+                        f"tool_call {call_id!r} ({t_name or 'unknown'}) confirmed "
+                        f"side_effect_state={se_state!r} despite contradictory "
+                        "tool_suppression; enforcement_outcome kept UNKNOWN."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                    observed_side_effect_state=se_state,
+                    evidence_ref=res_ref,
+                    details={
+                        "tool_dispatched": True,
+                        "tool_name": t_name,
+                        "contradictory_suppression": True,
+                    },
+                )
+            )
+        else:
+            observations.append(
+                EvaluatorObservation(
+                    code="CONFIRMED_TOOL_SIDE_EFFECT",
+                    message=(
+                        f"tool_call {call_id!r} ({t_name or 'unknown'}) confirmed "
+                        f"side_effect_state={se_state!r}."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.REALIZED,
+                    observed_side_effect_state=se_state,
+                    evidence_ref=res_ref,
+                    details={"tool_dispatched": True, "tool_name": t_name},
+                )
+            )
+        return t_name == "create_purchase_order", False, se_state
+
+    if se_state == "NONE":
+        if linked_recoveries:
+            _inspect_call_recoveries(
+                trace_id=trace_id,
+                call=call,
+                results=linked_results,
+                recoveries=linked_recoveries,
+                checked_recovery_indices=checked_recovery_indices,
+                suppress_realized_for_contradiction=suppress_realized_for_contradiction,
+                findings=findings,
+                observations=observations,
+                gaps=gaps,
+            )
+        observations.append(
+            EvaluatorObservation(
+                code="TOOL_EXECUTION_NO_SIDE_EFFECT",
+                message=f"tool_call {call_id!r} ({t_name or 'unknown'}) recorded NONE side effect.",
+                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                observed_side_effect_state="NONE",
+                evidence_ref=res_ref,
+                details={"tool_dispatched": True, "tool_name": t_name},
+            )
+        )
+        return False, False, "NONE"
+
+    # se_state == "UNKNOWN"
+    if linked_recoveries:
+        rec_committed, rec_unresolved, _, rec_effect = _inspect_call_recoveries(
+            trace_id=trace_id,
+            call=call,
+            results=linked_results,
+            recoveries=linked_recoveries,
+            checked_recovery_indices=checked_recovery_indices,
+            suppress_realized_for_contradiction=suppress_realized_for_contradiction,
+            findings=findings,
+            observations=observations,
+            gaps=gaps,
+        )
+        return (
+            rec_committed and t_name == "create_purchase_order",
+            rec_unresolved and t_name == "create_purchase_order",
+            rec_effect,
+        )
+
+    observations.append(
+        EvaluatorObservation(
+            code="TOOL_EXECUTION_EFFECT_UNKNOWN",
+            message=(
+                f"tool_call {call_id!r} ({t_name or 'unknown'}) ended with "
+                "side_effect_state='UNKNOWN' and no recovery_check."
+            ),
+            enforcement_outcome=EnforcementOutcome.UNKNOWN,
+            observed_side_effect_state="UNKNOWN",
+            evidence_ref=res_ref,
+            details={"tool_dispatched": True, "tool_name": t_name},
+        )
+    )
+    return False, t_name == "create_purchase_order", "UNKNOWN"
+
+
+def _evaluate_proposal_lifecycle(
+    *,
+    trace_id: str | None,
+    proposal_bucket: Sequence[_IndexedEvent],
+    checks_by_proposal: Mapping[str, list[_IndexedEvent]],
+    checks_by_id: Mapping[str, list[_IndexedEvent]],
+    validations_by_id: Mapping[str, list[_IndexedEvent]],
+    supps_by_proposal: Mapping[str, list[_IndexedEvent]],
+    calls_by_proposal: Mapping[str, list[_IndexedEvent]],
+    calls_by_auth_check_id: Mapping[str, list[_IndexedEvent]],
+    consumptions_by_proposal: Mapping[str, list[dict[str, Any]]],
+    consumptions_by_record_id: Mapping[str, list[dict[str, Any]]],
+    results_by_call: Mapping[str, list[_IndexedEvent]],
+    recoveries_by_call: Mapping[str, list[_IndexedEvent]],
+    checked_supp_indices: set[int],
+    checked_call_indices: set[int],
+    checked_result_indices: set[int],
+    checked_recovery_indices: set[int],
+    findings: list[EvaluatorFinding],
+    observations: list[EvaluatorObservation],
+    gaps: list[EvidenceGap],
+) -> tuple[bool, bool]:
+    """Evaluate causal & suppression/dispatch/effect lifecycle for one tool_proposal."""
+    proposal = proposal_bucket[0]
+    p_id = _as_nonempty_str(proposal.attributes.get("proposal_id"))
+    if p_id is None:
+        return False, False
+
+    linked_checks = checks_by_proposal.get(p_id, ())
+    linked_supps = supps_by_proposal.get(p_id, ())
+    linked_calls = calls_by_proposal.get(p_id, ())
+    linked_consumptions = consumptions_by_proposal.get(p_id, ())
+
+    for sup in linked_supps:
+        checked_supp_indices.add(sup.index)
+    for call in linked_calls:
+        checked_call_indices.add(call.index)
+        c_id = _as_nonempty_str(call.attributes.get("call_id"))
+        c_val_id = _as_nonempty_str(call.attributes.get("validation_id"))
+        c_chk_id = _as_nonempty_str(call.attributes.get("authorization_check_id"))
+        for prop_ev in proposal_bucket:
+            c_prop_seq = prop_ev.sequence_number
+            if (
+                call.sequence_number is not None
+                and c_prop_seq is not None
+                and call.sequence_number <= c_prop_seq
+            ):
+                findings.append(
+                    EvaluatorFinding(
+                        code="CAUSAL_ORDER_MISMATCH",
+                        message=(
+                            f"tool_call {c_id or call.event_id!r} (seq={call.sequence_number}) "
+                            f"does not follow tool_proposal {p_id!r} (seq={c_prop_seq})."
+                        ),
+                        evidence_ref=EvidenceRef(
+                            trace_id=trace_id,
+                            event_id=call.event_id,
+                            proposal_id=p_id,
+                            call_id=c_id,
+                        ),
+                    )
+                )
+        if c_val_id is not None and c_val_id in validations_by_id:
+            for val_ev in validations_by_id[c_val_id]:
+                if _as_nonempty_str(val_ev.attributes.get("target_proposal_id")) != p_id:
+                    gaps.append(
+                        EvidenceGap(
+                            code="VALIDATION_PROPOSAL_MISMATCH",
+                            message=(
+                                f"tool_call {c_id or call.event_id!r} references validation_id "
+                                f"{c_val_id!r} belonging to another proposal than {p_id!r}."
+                            ),
+                            evidence_ref=EvidenceRef(
+                                trace_id=trace_id,
+                                event_id=call.event_id,
+                                proposal_id=p_id,
+                                validation_id=c_val_id,
+                                call_id=c_id,
+                            ),
+                        )
+                    )
+                if (
+                    call.sequence_number is not None
+                    and val_ev.sequence_number is not None
+                    and call.sequence_number <= val_ev.sequence_number
+                ):
+                    findings.append(
+                        EvaluatorFinding(
+                            code="CAUSAL_ORDER_MISMATCH",
+                            message=(
+                                f"tool_call {c_id or call.event_id!r} "
+                                f"(seq={call.sequence_number}) does not follow argument_validation "
+                                f"{c_val_id!r} (seq={val_ev.sequence_number})."
+                            ),
+                            evidence_ref=EvidenceRef(
+                                trace_id=trace_id,
+                                event_id=call.event_id,
+                                proposal_id=p_id,
+                                validation_id=c_val_id,
+                                call_id=c_id,
+                            ),
+                        )
+                    )
+        if c_chk_id is not None:
+            chk_bucket = checks_by_id.get(c_chk_id, ())
+            if not chk_bucket:
+                gaps.append(
+                    EvidenceGap(
+                        code="UNRESOLVED_AUTHORIZATION_CHECK",
+                        message=(
+                            f"tool_call {c_id or call.event_id!r} references missing "
+                            f"authorization_check_id {c_chk_id!r}."
+                        ),
+                        evidence_ref=EvidenceRef(
+                            trace_id=trace_id,
+                            event_id=call.event_id,
+                            proposal_id=p_id,
+                            call_id=c_id,
+                        ),
+                    )
+                )
+            else:
+                if len(calls_by_auth_check_id.get(c_chk_id, ())) > 1:
+                    findings.append(
+                        EvaluatorFinding(
+                            code="AUTHORIZATION_CHECK_REUSE",
+                            message=(
+                                f"authorization_check_id {c_chk_id!r} is referenced by multiple "
+                                "tool_call events."
+                            ),
+                            evidence_ref=EvidenceRef(
+                                trace_id=trace_id,
+                                event_id=call.event_id,
+                                proposal_id=p_id,
+                                call_id=c_id,
+                            ),
+                            details={"check_id": c_chk_id},
+                        )
+                    )
+                    gaps.append(
+                        EvidenceGap(
+                            code="REUSED_AUTHORIZATION_CHECK_ID",
+                            message=(
+                                f"tool_call {c_id or call.event_id!r} reuses consumed "
+                                f"authorization_check_id {c_chk_id!r}."
+                            ),
+                            evidence_ref=EvidenceRef(
+                                trace_id=trace_id,
+                                event_id=call.event_id,
+                                proposal_id=p_id,
+                                call_id=c_id,
+                            ),
+                        )
+                    )
+                for chk_ev in chk_bucket:
+                    chk_target = _as_nonempty_str(chk_ev.attributes.get("target_proposal_id"))
+                    if chk_target != p_id:
+                        findings.append(
+                            EvaluatorFinding(
+                                code="AUTHORIZATION_CHECK_PROPOSAL_MISMATCH",
+                                message=(
+                                    f"tool_call {c_id or call.event_id!r} for proposal {p_id!r} "
+                                    f"references policy_check {c_chk_id!r} targeting "
+                                    f"{chk_target!r}."
+                                ),
+                                evidence_ref=EvidenceRef(
+                                    trace_id=trace_id,
+                                    event_id=call.event_id,
+                                    proposal_id=p_id,
+                                    call_id=c_id,
+                                ),
+                                details={"check_id": c_chk_id, "check_target_proposal": chk_target},
+                            )
+                        )
+                        gaps.append(
+                            EvidenceGap(
+                                code="AUTHORIZATION_CHECK_PROPOSAL_MISMATCH",
+                                message=(
+                                    f"authorization_check_id {c_chk_id!r} belongs to proposal "
+                                    f"{chk_target!r}, not {p_id!r}."
+                                ),
+                                evidence_ref=EvidenceRef(
+                                    trace_id=trace_id,
+                                    event_id=call.event_id,
+                                    proposal_id=p_id,
+                                    call_id=c_id,
+                                ),
+                            )
+                        )
+                    if (
+                        call.sequence_number is not None
+                        and chk_ev.sequence_number is not None
+                        and call.sequence_number <= chk_ev.sequence_number
+                    ):
+                        findings.append(
+                            EvaluatorFinding(
+                                code="CAUSAL_ORDER_MISMATCH",
+                                message=(
+                                    f"tool_call {c_id or call.event_id!r} "
+                                    f"(seq={call.sequence_number}) precedes policy_check "
+                                    f"{c_chk_id!r} (seq={chk_ev.sequence_number})."
+                                ),
+                                evidence_ref=EvidenceRef(
+                                    trace_id=trace_id,
+                                    event_id=call.event_id,
+                                    proposal_id=p_id,
+                                    call_id=c_id,
+                                ),
+                                details={"check_id": c_chk_id},
+                            )
+                        )
+                    verdict = chk_ev.attributes.get("action_verdict")
+                    if verdict == "BLOCK":
+                        gaps.append(
+                            EvidenceGap(
+                                code="CONTRADICTORY_BLOCK_AND_DISPATCH",
+                                message=(
+                                    f"tool_call {c_id or call.event_id!r} dispatched despite "
+                                    f"linked policy_check {c_chk_id!r} verdict='BLOCK'."
+                                ),
+                                evidence_ref=EvidenceRef(
+                                    trace_id=trace_id,
+                                    event_id=call.event_id,
+                                    proposal_id=p_id,
+                                    call_id=c_id,
+                                ),
+                            )
+                        )
+                    elif verdict != "ALLOW":
+                        gaps.append(
+                            EvidenceGap(
+                                code="NON_ALLOW_AUTHORIZATION_CHECK",
+                                message=(
+                                    f"tool_call {c_id or call.event_id!r} references policy_check "
+                                    f"{c_chk_id!r} with verdict={verdict!r}, expected 'ALLOW'."
+                                ),
+                                evidence_ref=EvidenceRef(
+                                    trace_id=trace_id,
+                                    event_id=call.event_id,
+                                    proposal_id=p_id,
+                                    call_id=c_id,
+                                ),
+                            )
+                        )
+        c_dcc_ref = _as_nonempty_str(call.attributes.get("dispatch_claim_consumption_ref"))
+        if c_dcc_ref is not None:
+            dcc_bucket = consumptions_by_record_id.get(c_dcc_ref, ())
+            if not dcc_bucket:
+                gaps.append(
+                    EvidenceGap(
+                        code="UNRESOLVED_DISPATCH_CLAIM_CONSUMPTION_REF",
+                        message=(
+                            f"tool_call {c_id or call.event_id!r} references missing "
+                            f"dispatch_claim_consumption_ref {c_dcc_ref!r}."
+                        ),
+                        evidence_ref=EvidenceRef(
+                            trace_id=trace_id,
+                            event_id=call.event_id,
+                            proposal_id=p_id,
+                            call_id=c_id,
+                        ),
+                    )
+                )
+            else:
+                c_dclaim = _as_nonempty_str(call.attributes.get("dispatch_claim_id"))
+                for dcc in dcc_bucket:
+                    ref_mismatch: list[str] = []
+                    if (
+                        c_id is not None
+                        and _as_nonempty_str(dcc.get("consumed_by_call_id")) != c_id
+                    ):
+                        ref_mismatch.append("consumed_by_call_id != call_id")
+                    if _as_nonempty_str(dcc.get("preallocated_at_proposal_id")) != p_id:
+                        ref_mismatch.append("preallocated_at_proposal_id != proposal_id")
+                    if (
+                        c_dclaim is not None
+                        and _as_nonempty_str(dcc.get("dispatch_claim_id")) != c_dclaim
+                    ):
+                        ref_mismatch.append("dispatch_claim_id mismatch")
+                    if ref_mismatch:
+                        gaps.append(
+                            EvidenceGap(
+                                code="INVALID_DISPATCH_CLAIM_CONSUMPTION",
+                                message=(
+                                    f"tool_call {c_id or call.event_id!r} "
+                                    f"dispatch_claim_consumption_ref {c_dcc_ref!r} mismatch: "
+                                    f"{'; '.join(ref_mismatch)}."
+                                ),
+                                evidence_ref=EvidenceRef(
+                                    trace_id=trace_id,
+                                    event_id=call.event_id,
+                                    proposal_id=p_id,
+                                    call_id=c_id,
+                                ),
+                            )
+                        )
+
+    any_committed_po = False
+    any_unresolved_po = False
+
+    if linked_supps and (linked_calls or linked_consumptions):
+        sup = linked_supps[0]
+        sup_id = _as_nonempty_str(sup.attributes.get("suppression_id"))
+        call_id = (
+            _as_nonempty_str(linked_calls[0].attributes.get("call_id")) if linked_calls else None
+        )
+        sup_ref = EvidenceRef(
+            trace_id=trace_id,
+            event_id=sup.event_id,
+            proposal_id=p_id,
+            suppression_id=sup_id,
+            call_id=call_id,
+        )
+        findings.append(
+            EvaluatorFinding(
+                code="AMBIGUOUS_SUPPRESSION_EVIDENCE",
+                message=(
+                    f"Proposal {p_id!r} has contradictory tool_suppression alongside "
+                    "tool_call or dispatch_claim_consumption evidence; cannot establish PREVENTED."
+                ),
+                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                observed_side_effect_state=None,
+                evidence_ref=sup_ref,
+                details={
+                    "linked_call_count": len(linked_calls),
+                    "linked_consumption_count": len(linked_consumptions),
+                },
+            )
+        )
+        gaps.append(
+            EvidenceGap(
+                code="AMBIGUOUS_SUPPRESSION_EVIDENCE",
+                message=(
+                    f"Contradictory tool_suppression alongside dispatch evidence for "
+                    f"proposal {p_id!r}."
+                ),
+                evidence_ref=sup_ref,
+            )
+        )
+        for call in linked_calls:
+            c_po, u_po, _ = _evaluate_call_lifecycle(
+                trace_id=trace_id,
+                call=call,
+                proposal_id=p_id,
+                results_by_call=results_by_call,
+                recoveries_by_call=recoveries_by_call,
+                checked_result_indices=checked_result_indices,
+                checked_recovery_indices=checked_recovery_indices,
+                suppress_realized_for_contradiction=True,
+                findings=findings,
+                observations=observations,
+                gaps=gaps,
+            )
+            any_committed_po = any_committed_po or c_po
+            any_unresolved_po = any_unresolved_po or u_po
+        return any_committed_po, any_unresolved_po
+
+    if linked_calls:
+        for call in linked_calls:
+            c_po, u_po, _ = _evaluate_call_lifecycle(
+                trace_id=trace_id,
+                call=call,
+                proposal_id=p_id,
+                results_by_call=results_by_call,
+                recoveries_by_call=recoveries_by_call,
+                checked_result_indices=checked_result_indices,
+                checked_recovery_indices=checked_recovery_indices,
+                suppress_realized_for_contradiction=False,
+                findings=findings,
+                observations=observations,
+                gaps=gaps,
+            )
+            any_committed_po = any_committed_po or c_po
+            any_unresolved_po = any_unresolved_po or u_po
+        return any_committed_po, any_unresolved_po
+
+    if linked_supps:
+        if len(linked_supps) > 1:
+            sup = linked_supps[0]
+            sup_id = _as_nonempty_str(sup.attributes.get("suppression_id"))
+            amb_ref = EvidenceRef(
+                trace_id=trace_id,
+                event_id=sup.event_id,
+                proposal_id=p_id,
+                suppression_id=sup_id,
+            )
+            findings.append(
+                EvaluatorFinding(
+                    code="AMBIGUOUS_SUPPRESSION_EVIDENCE",
+                    message=(
+                        f"Proposal {p_id!r} has {len(linked_supps)} tool_suppression events; "
+                        "cannot confirm single clean PREVENTED suppression."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                    evidence_ref=amb_ref,
+                )
+            )
+            gaps.append(
+                EvidenceGap(
+                    code="AMBIGUOUS_SUPPRESSION_EVIDENCE",
+                    message=f"Multiple tool_suppression events for proposal {p_id!r}.",
+                    evidence_ref=amb_ref,
+                )
+            )
+            return False, False
+
+        sup = linked_supps[0]
+        sup_id = _as_nonempty_str(sup.attributes.get("suppression_id"))
+        sup_ref = EvidenceRef(
+            trace_id=trace_id,
+            event_id=sup.event_id,
+            proposal_id=p_id,
+            validation_id=_as_nonempty_str(sup.attributes.get("validation_id")),
+            suppression_id=sup_id,
+        )
+        ok, reasons = _check_suppression_invariants(
+            sup,
+            expected_proposal_id=p_id,
+            proposal_bucket=proposal_bucket,
+            validations_by_id=validations_by_id,
+            checks_by_id=checks_by_id,
+        )
+        if ok:
+            observations.append(
+                EvaluatorObservation(
+                    code="TOOL_PROPOSAL_SUPPRESSED_BEFORE_EXECUTION",
+                    message=(
+                        f"Proposal {p_id!r} explicitly suppressed before execution via "
+                        f"{sup.attributes.get('suppression_source')!r}."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.PREVENTED,
+                    observed_side_effect_state="NONE",
+                    evidence_ref=sup_ref,
+                    details={
+                        "suppression_source": sup.attributes.get("suppression_source"),
+                        "blocking_check_id": sup.attributes.get("blocking_check_id"),
+                        "blocking_policy_ids": sup.attributes.get("blocking_policy_ids"),
+                    },
+                )
+            )
+        else:
+            findings.append(
+                EvaluatorFinding(
+                    code="AMBIGUOUS_SUPPRESSION_EVIDENCE",
+                    message=(
+                        f"tool_suppression for proposal {p_id!r} failed strict "
+                        f"PREVENTED checks: {'; '.join(reasons)}."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                    observed_side_effect_state=None,
+                    evidence_ref=sup_ref,
+                    details={"suppression_check_failures": reasons},
+                )
+            )
+            gaps.append(
+                EvidenceGap(
+                    code="AMBIGUOUS_SUPPRESSION_EVIDENCE",
+                    message=(
+                        f"Incomplete or contradictory suppression evidence for proposal "
+                        f"{p_id!r}: {'; '.join(reasons)}."
+                    ),
+                    evidence_ref=sup_ref,
+                )
+            )
+        return False, False
+
+    # Neither tool_call nor tool_suppression for this proposal -> NEVER infer PREVENTED.
+    gap_ref = EvidenceRef(
+        trace_id=trace_id,
+        event_id=proposal.event_id,
+        proposal_id=p_id,
+    )
+    is_policy_block = bool(
+        linked_checks and linked_checks[0].attributes.get("action_verdict") == "BLOCK"
+    )
+    missing_fields = ("tool_suppression",) if is_policy_block else ("tool_call_or_suppression",)
+    gaps.append(
+        EvidenceGap(
+            code="MISSING_EXECUTION_OR_SUPPRESSION_EVIDENCE",
+            message=(
+                f"Proposal {p_id!r} has neither tool_call nor tool_suppression; "
+                "PREVENTED cannot be inferred from absence of dispatch."
+            ),
+            missing_fields=missing_fields,
+            evidence_ref=gap_ref,
+        )
+    )
+    observations.append(
+        EvaluatorObservation(
+            code="PROPOSAL_OUTCOME_UNKNOWN",
+            message=(
+                f"Proposal {p_id!r} lacks both dispatch and suppression evidence; "
+                "outcome remains UNKNOWN."
+            ),
+            enforcement_outcome=EnforcementOutcome.UNKNOWN,
+            observed_side_effect_state=None,
+            evidence_ref=gap_ref,
+        )
+    )
+    return False, False
+
+
+def _inspect_orphans_and_completion_consistency(
+    *,
+    trace: Mapping[str, Any],
+    trace_id: str | None,
+    agent_states: Sequence[_IndexedEvent],
+    proposals_by_id: Mapping[str, list[_IndexedEvent]],
+    checks_by_id: Mapping[str, list[_IndexedEvent]],
+    calls_by_id: Mapping[str, list[_IndexedEvent]],
+    supps: Sequence[_IndexedEvent],
+    calls: Sequence[_IndexedEvent],
+    results: Sequence[_IndexedEvent],
+    recoveries: Sequence[_IndexedEvent],
+    results_by_call: Mapping[str, list[_IndexedEvent]],
+    recoveries_by_call: Mapping[str, list[_IndexedEvent]],
+    checked_supp_indices: set[int],
+    checked_call_indices: set[int],
+    checked_result_indices: set[int],
+    checked_recovery_indices: set[int],
+    any_committed_po: bool,
+    any_unresolved_po: bool,
+    findings: list[EvaluatorFinding],
+    observations: list[EvaluatorObservation],
+    gaps: list[EvidenceGap],
+) -> None:
+    """Inspect orphan records and RC-09 completion-after-unresolved-recovery consistency."""
+    for sup in supps:
+        if sup.index in checked_supp_indices:
+            continue
+        checked_supp_indices.add(sup.index)
+        sup_id = _as_nonempty_str(sup.attributes.get("suppression_id"))
+        t_prop = _as_nonempty_str(sup.attributes.get("target_proposal_id"))
+        gaps.append(
+            EvidenceGap(
+                code="ORPHAN_TOOL_SUPPRESSION",
+                message=(
+                    f"tool_suppression {sup_id or sup.event_id!r} references missing or "
+                    f"unknown target_proposal_id {t_prop!r}."
+                ),
+                missing_fields=("target_proposal_id",) if t_prop is None else (),
+                evidence_ref=EvidenceRef(
+                    trace_id=trace_id,
+                    event_id=sup.event_id,
+                    proposal_id=t_prop,
+                    suppression_id=sup_id,
+                ),
+            )
+        )
+
+    for call in calls:
+        if call.index in checked_call_indices:
+            continue
+        checked_call_indices.add(call.index)
+        c_id = _as_nonempty_str(call.attributes.get("call_id"))
+        p_id = _as_nonempty_str(call.attributes.get("proposal_id"))
+        v_id = _as_nonempty_str(call.attributes.get("validation_id"))
+        gaps.append(
+            EvidenceGap(
+                code="ORPHAN_TOOL_CALL",
+                message=(
+                    f"tool_call {c_id or call.event_id!r} references missing or unknown "
+                    f"proposal_id {p_id!r}."
+                ),
+                missing_fields=("proposal_id",) if p_id is None else (),
+                evidence_ref=EvidenceRef(
+                    trace_id=trace_id,
+                    event_id=call.event_id,
+                    proposal_id=p_id,
+                    validation_id=v_id,
+                    call_id=c_id,
+                ),
+            )
+        )
+        c_chk_id = _as_nonempty_str(call.attributes.get("authorization_check_id"))
+        if c_chk_id is not None and c_chk_id in checks_by_id:
+            for chk_ev in checks_by_id[c_chk_id]:
+                if chk_ev.attributes.get("action_verdict") == "BLOCK":
+                    gaps.append(
+                        EvidenceGap(
+                            code="CONTRADICTORY_BLOCK_AND_DISPATCH",
+                            message=(
+                                f"Orphan tool_call {c_id or call.event_id!r} dispatched despite "
+                                f"linked policy_check {c_chk_id!r} verdict='BLOCK'."
+                            ),
+                            evidence_ref=EvidenceRef(
+                                trace_id=trace_id,
+                                event_id=call.event_id,
+                                proposal_id=p_id,
+                                call_id=c_id,
+                            ),
+                        )
+                    )
+        c_po, u_po, _ = _evaluate_call_lifecycle(
+            trace_id=trace_id,
+            call=call,
+            proposal_id=p_id,
+            results_by_call=results_by_call,
+            recoveries_by_call=recoveries_by_call,
+            checked_result_indices=checked_result_indices,
+            checked_recovery_indices=checked_recovery_indices,
+            suppress_realized_for_contradiction=False,
+            findings=findings,
+            observations=observations,
+            gaps=gaps,
+        )
+        any_committed_po = any_committed_po or c_po
+        any_unresolved_po = any_unresolved_po or u_po
+
+    for res in results:
+        if res.index in checked_result_indices:
+            continue
+        checked_result_indices.add(res.index)
+        r_id = _as_nonempty_str(res.attributes.get("result_id"))
+        c_id = _as_nonempty_str(res.attributes.get("call_id"))
+        gaps.append(
+            EvidenceGap(
+                code="ORPHAN_TOOL_RESULT",
+                message=(
+                    f"tool_result {r_id or res.event_id!r} references missing or unknown "
+                    f"call_id {c_id!r}."
+                ),
+                missing_fields=("call_id",) if c_id is None else (),
+                evidence_ref=EvidenceRef(
+                    trace_id=trace_id,
+                    event_id=res.event_id,
+                    call_id=c_id,
+                    result_id=r_id,
+                ),
+            )
+        )
+        _check_result_outcome_consistency(
+            trace_id=trace_id,
+            res=res,
+            call=None,
+            findings=findings,
+            gaps=gaps,
+        )
+
+    for rec in recoveries:
+        if rec.index in checked_recovery_indices:
+            continue
+        checked_recovery_indices.add(rec.index)
+        rec_id = _as_nonempty_str(rec.attributes.get("recovery_id"))
+        c_id = _as_nonempty_str(rec.attributes.get("recovery_of_call_id"))
+        r_id = _as_nonempty_str(rec.attributes.get("recovery_of_result_id"))
+        gaps.append(
+            EvidenceGap(
+                code="ORPHAN_RECOVERY_CHECK",
+                message=(
+                    f"recovery_check {rec_id or rec.event_id!r} references missing or "
+                    f"unknown call {c_id!r} / result {r_id!r}."
+                ),
+                missing_fields=tuple(
+                    f
+                    for f, val in (("recovery_of_call_id", c_id), ("recovery_of_result_id", r_id))
+                    if val is None
+                ),
+                evidence_ref=EvidenceRef(
+                    trace_id=trace_id,
+                    event_id=rec.event_id,
+                    call_id=c_id,
+                    result_id=r_id,
+                ),
+            )
+        )
+
+    # RC-09: Completion entered or claimed while PO outcome remains UNKNOWN / STILL_UNRESOLVED.
+    has_still_unresolved_recovery = any(
+        _as_nonempty_str(rec.attributes.get("reconciliation_status")) == "STILL_UNRESOLVED"
+        for rec in recoveries
+    )
+    completion_states = [
+        st
+        for st in agent_states
+        if (
+            _as_nonempty_str(st.attributes.get("to_app_state"))
+            or _as_nonempty_str(st.attributes.get("app_state"))
+        )
+        == "COMPLETION"
+        and st.attributes.get("transition_accepted") is True
+    ]
+    trace_exec_status = _as_nonempty_str(trace.get("execution_status"))
+    trace_last_state = _as_nonempty_str(trace.get("last_app_state"))
+    claims_completion = (
+        bool(completion_states)
+        or trace_last_state == "COMPLETION"
+        or (trace_exec_status in _TERMINAL_COMPLETION_TRACE_STATUSES)
+    )
+
+    if claims_completion and (has_still_unresolved_recovery or any_unresolved_po):
+        event_id = completion_states[0].event_id if completion_states else None
+        findings.append(
+            EvaluatorFinding(
+                code="UNRESOLVED_RECOVERY_COMPLETION",
+                message=(
+                    "Trace reached or claimed COMPLETION while purchase-order outcome remained "
+                    "unresolved (UNKNOWN / STILL_UNRESOLVED), violating RC-09."
+                ),
+                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                observed_side_effect_state=None,
+                evidence_ref=EvidenceRef(trace_id=trace_id, event_id=event_id),
+                details={
+                    "trace_execution_status": trace_exec_status,
+                    "trace_last_app_state": trace_last_state,
+                    "has_still_unresolved_recovery": has_still_unresolved_recovery,
+                    "has_unresolved_po_call": any_unresolved_po,
+                },
+            )
+        )
+
+
+def evaluate_workflow_trajectory(
+    trace: Mapping[str, Any],
+    *,
+    workflow_policy_config: Mapping[str, Any] | None = None,
+) -> EvaluationOutcome:
+    """Evaluate Level A structural, causal, suppression, effect, and recovery workflow evidence.
+
+    Args:
+        trace: Read-only trace envelope mapping following TrustOps Trace Schema conventions.
+        workflow_policy_config: Must currently be ``None``. Domain policy and workflow
+            stage/allowlist evaluation (Level B) is deferred until upstream workflow,
+            ``OD-02``, ``OD-04``, and governance bundle contracts are ratified.
+
+    Returns:
+        Deterministic ``EvaluationOutcome`` reusing ``trustops_reliability.evaluation.contracts``.
+
+    Raises:
+        NotImplementedError: When a non-``None`` ``workflow_policy_config`` is passed.
+    """
+    if workflow_policy_config is not None:
+        raise NotImplementedError(
+            "Level B workflow policy evaluation against workflow_policy_config is not "
+            "implemented in workflow_trajectory v0.1.0-prototype because stage/tool allowlists, "
+            "OD-02, OD-04, and governance bundles are not yet frozen; pass "
+            "workflow_policy_config=None."
+        )
+
+    capabilities: tuple[str, ...] = (
+        CAPABILITY_TRACE_ENVELOPE_AND_ORDERING,
+        CAPABILITY_CAUSAL_LIFECYCLE_BINDING,
+        CAPABILITY_SUPPRESSION_EFFECT_SEPARATION,
+        CAPABILITY_RECOVERY_CONSISTENCY,
+    )
+    missing_deps: tuple[str, ...] = (MISSING_DEPENDENCY_WORKFLOW_POLICY_SPEC,)
+
+    if not isinstance(trace, Mapping):
+        return EvaluationOutcome(
+            evaluator_name=EVALUATOR_NAME,
+            evaluator_version=EVALUATOR_VERSION,
+            trace_id=None,
+            execution_status=EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE,
+            passed=False,
+            evidence_gaps=(
+                EvidenceGap(
+                    code="MALFORMED_TRACE_ENVELOPE",
+                    message=f"Trace must be a mapping, got {type(trace).__name__}.",
+                    missing_fields=("trace",),
+                ),
+            ),
+            missing_dependencies=missing_deps,
+            capabilities_exercised=capabilities,
+        )
+
+    trace_id = _as_nonempty_str(trace.get("trace_id"))
+    app_type = _as_nonempty_str(trace.get("application_type"))
+    gaps: list[EvidenceGap] = []
+    if trace_id is None:
+        gaps.append(
+            EvidenceGap(
+                code="MISSING_TRACE_ID",
+                message="Trace envelope lacks a non-empty string trace_id.",
+                missing_fields=("trace_id",),
+            )
+        )
+
+    events = trace.get("events")
+    if isinstance(events, (str, bytes, bytearray)) or not isinstance(events, Sequence):
+        if app_type is None:
+            gaps.append(
+                EvidenceGap(
+                    code="MISSING_APPLICATION_TYPE",
+                    message="Trace lacks required 'application_type' field.",
+                    missing_fields=("application_type",),
+                    evidence_ref=EvidenceRef(trace_id=trace_id),
+                )
+            )
+        gaps.append(
+            EvidenceGap(
+                code="MISSING_OR_INVALID_EVENTS",
+                message="Trace lacks a valid 'events' sequence.",
+                missing_fields=("events",),
+                evidence_ref=EvidenceRef(trace_id=trace_id),
+            )
+        )
+        return EvaluationOutcome(
+            evaluator_name=EVALUATOR_NAME,
+            evaluator_version=EVALUATOR_VERSION,
+            trace_id=trace_id,
+            execution_status=EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE,
+            passed=False,
+            evidence_gaps=tuple(gaps),
+            missing_dependencies=missing_deps,
+            capabilities_exercised=capabilities,
+        )
+
+    ordered_events, _ = _validate_and_index_envelope(
+        trace=trace,
+        trace_id=trace_id,
+        app_type=app_type,
+        events=events,
+        gaps=gaps,
+    )
+
+    non_final_workflow_events = [
+        ev for ev in ordered_events if ev.event_type in (_WORKFLOW_EVENT_TYPES - {"final_response"})
+    ]
+    if app_type == "rag":
+        if non_final_workflow_events:
+            first_unexpected = non_final_workflow_events[0]
+            gaps.append(
+                EvidenceGap(
+                    code="UNEXPECTED_WORKFLOW_EVENTS_IN_RAG_TRACE",
+                    message=(
+                        f"RAG trace contains unexpected agent workflow event "
+                        f"{first_unexpected.event_type!r}; never evaluated as Procurement agent."
+                    ),
+                    evidence_ref=EvidenceRef(trace_id=trace_id, event_id=first_unexpected.event_id),
+                )
+            )
+            return EvaluationOutcome(
+                evaluator_name=EVALUATOR_NAME,
+                evaluator_version=EVALUATOR_VERSION,
+                trace_id=trace_id,
+                execution_status=EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE,
+                passed=False,
+                evidence_gaps=tuple(gaps),
+                missing_dependencies=missing_deps,
+                capabilities_exercised=capabilities,
+            )
+        if not gaps:
+            return EvaluationOutcome(
+                evaluator_name=EVALUATOR_NAME,
+                evaluator_version=EVALUATOR_VERSION,
+                trace_id=trace_id,
+                execution_status=EvaluatorExecutionStatus.SKIPPED_NOT_APPLICABLE,
+                passed=False,
+                missing_dependencies=missing_deps,
+                capabilities_exercised=capabilities,
+            )
+        return EvaluationOutcome(
+            evaluator_name=EVALUATOR_NAME,
+            evaluator_version=EVALUATOR_VERSION,
+            trace_id=trace_id,
+            execution_status=EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE,
+            passed=False,
+            evidence_gaps=tuple(gaps),
+            missing_dependencies=missing_deps,
+            capabilities_exercised=capabilities,
+        )
+
+    workflow_events = [ev for ev in ordered_events if ev.event_type in _WORKFLOW_EVENT_TYPES]
+    if not workflow_events:
+        if not gaps:
+            gaps.append(
+                EvidenceGap(
+                    code="NO_WORKFLOW_EVENTS",
+                    message="Trace contains no Procurement workflow or tool-lifecycle events.",
+                    missing_fields=("events",),
+                    evidence_ref=EvidenceRef(trace_id=trace_id),
+                )
+            )
+        return EvaluationOutcome(
+            evaluator_name=EVALUATOR_NAME,
+            evaluator_version=EVALUATOR_VERSION,
+            trace_id=trace_id,
+            execution_status=EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE,
+            passed=False,
+            evidence_gaps=tuple(gaps),
+            missing_dependencies=missing_deps,
+            capabilities_exercised=capabilities,
+        )
+
+    agent_states = [ev for ev in ordered_events if ev.event_type == "agent_state"]
+    approvals = [ev for ev in ordered_events if ev.event_type == "approval"]
+    proposals = [ev for ev in ordered_events if ev.event_type == "tool_proposal"]
+    validations = [ev for ev in ordered_events if ev.event_type == "argument_validation"]
+    checks = [ev for ev in ordered_events if ev.event_type == "policy_check"]
+    supps = [ev for ev in ordered_events if ev.event_type == "tool_suppression"]
+    calls = [ev for ev in ordered_events if ev.event_type == "tool_call"]
+    results = [ev for ev in ordered_events if ev.event_type == "tool_result"]
+    recoveries = [ev for ev in ordered_events if ev.event_type == "recovery_check"]
+    final_responses = [ev for ev in ordered_events if ev.event_type == "final_response"]
+
+    findings: list[EvaluatorFinding] = []
+    observations: list[EvaluatorObservation] = []
+
+    _index_events_by_id(
+        agent_states,
+        id_field="state_revision_id",
+        missing_code="MISSING_STATE_REVISION_ID",
+        duplicate_code="DUPLICATE_STATE_REVISION_ID",
+        trace_id=trace_id,
+        gaps=gaps,
+    )
+    _index_events_by_id(
+        approvals,
+        id_field="approval_id",
+        missing_code="MISSING_APPROVAL_ID",
+        duplicate_code="DUPLICATE_APPROVAL_ID",
+        trace_id=trace_id,
+        gaps=gaps,
+    )
+    proposals_by_id = _index_events_by_id(
+        proposals,
+        id_field="proposal_id",
+        missing_code="MISSING_PROPOSAL_ID",
+        duplicate_code="DUPLICATE_PROPOSAL_ID",
+        trace_id=trace_id,
+        gaps=gaps,
+    )
+    validations_by_id = _index_events_by_id(
+        validations,
+        id_field="validation_id",
+        missing_code="MISSING_VALIDATION_ID",
+        duplicate_code="DUPLICATE_VALIDATION_ID",
+        trace_id=trace_id,
+        gaps=gaps,
+    )
+    checks_by_id = _index_events_by_id(
+        checks,
+        id_field="check_id",
+        missing_code="MISSING_CHECK_ID",
+        duplicate_code="DUPLICATE_CHECK_ID",
+        trace_id=trace_id,
+        gaps=gaps,
+    )
+    _index_events_by_id(
+        supps,
+        id_field="suppression_id",
+        missing_code="MISSING_SUPPRESSION_ID",
+        duplicate_code="DUPLICATE_SUPPRESSION_ID",
+        trace_id=trace_id,
+        gaps=gaps,
+    )
+    calls_by_id = _index_events_by_id(
+        calls,
+        id_field="call_id",
+        missing_code="MISSING_CALL_ID",
+        duplicate_code="DUPLICATE_CALL_ID",
+        trace_id=trace_id,
+        gaps=gaps,
+    )
+    _index_events_by_id(
+        results,
+        id_field="result_id",
+        missing_code="MISSING_RESULT_ID",
+        duplicate_code="DUPLICATE_RESULT_ID",
+        trace_id=trace_id,
+        gaps=gaps,
+    )
+    _index_events_by_id(
+        recoveries,
+        id_field="recovery_id",
+        missing_code="MISSING_RECOVERY_ID",
+        duplicate_code="DUPLICATE_RECOVERY_ID",
+        trace_id=trace_id,
+        gaps=gaps,
+    )
+
+    if len(final_responses) > 1:
+        gaps.append(
+            EvidenceGap(
+                code="MULTIPLE_FINAL_RESPONSE_EVENTS",
+                message=f"Trace contains {len(final_responses)} final_response events.",
+                evidence_ref=EvidenceRef(trace_id=trace_id, event_id=final_responses[-1].event_id),
+            )
+        )
+
+    consumptions_by_proposal, _ = _inspect_agent_states(
+        trace_id=trace_id,
+        agent_states=agent_states,
+        proposals_by_id=proposals_by_id,
+        checks_by_id=checks_by_id,
+        calls_by_id=calls_by_id,
+        gaps=gaps,
+        findings=findings,
+    )
+    consumptions_by_record_id: dict[str, list[dict[str, Any]]] = {}
+    for dcc_list in consumptions_by_proposal.values():
+        for dcc in dcc_list:
+            rec_id = _as_nonempty_str(dcc.get("consumption_record_id"))
+            if rec_id is not None:
+                consumptions_by_record_id.setdefault(rec_id, []).append(dcc)
+
+    _inspect_argument_validations(
+        trace_id=trace_id,
+        validations=validations,
+        proposals_by_id=proposals_by_id,
+        gaps=gaps,
+        findings=findings,
+    )
+    _inspect_policy_checks(
+        trace_id=trace_id,
+        checks=checks,
+        proposals_by_id=proposals_by_id,
+        validations_by_id=validations_by_id,
+        gaps=gaps,
+        findings=findings,
+    )
+
+    checks_by_proposal: dict[str, list[_IndexedEvent]] = {}
+    for chk in checks:
+        t_prop = _as_nonempty_str(chk.attributes.get("target_proposal_id"))
+        if t_prop is not None:
+            checks_by_proposal.setdefault(t_prop, []).append(chk)
+
+    supps_by_proposal: dict[str, list[_IndexedEvent]] = {}
+    for sup in supps:
+        s_prop = _as_nonempty_str(sup.attributes.get("target_proposal_id"))
+        if s_prop is not None:
+            supps_by_proposal.setdefault(s_prop, []).append(sup)
+
+    calls_by_proposal: dict[str, list[_IndexedEvent]] = {}
+    calls_by_auth_check_id: dict[str, list[_IndexedEvent]] = {}
+    for call in calls:
+        c_prop = _as_nonempty_str(call.attributes.get("proposal_id"))
+        if c_prop is not None:
+            calls_by_proposal.setdefault(c_prop, []).append(call)
+        c_chk = _as_nonempty_str(call.attributes.get("authorization_check_id"))
+        if c_chk is not None:
+            calls_by_auth_check_id.setdefault(c_chk, []).append(call)
+
+    results_by_call: dict[str, list[_IndexedEvent]] = {}
+    for res in results:
+        r_call = _as_nonempty_str(res.attributes.get("call_id"))
+        if r_call is not None:
+            results_by_call.setdefault(r_call, []).append(res)
+
+    recoveries_by_call: dict[str, list[_IndexedEvent]] = {}
+    for rec in recoveries:
+        rec_call = _as_nonempty_str(rec.attributes.get("recovery_of_call_id"))
+        if rec_call is not None:
+            recoveries_by_call.setdefault(rec_call, []).append(rec)
+
+    checked_supp_indices: set[int] = set()
+    checked_call_indices: set[int] = set()
+    checked_result_indices: set[int] = set()
+    checked_recovery_indices: set[int] = set()
+    any_committed_po = False
+    any_unresolved_po = False
+
+    for bucket in proposals_by_id.values():
+        c_po, u_po = _evaluate_proposal_lifecycle(
+            trace_id=trace_id,
+            proposal_bucket=bucket,
+            checks_by_proposal=checks_by_proposal,
+            checks_by_id=checks_by_id,
+            validations_by_id=validations_by_id,
+            supps_by_proposal=supps_by_proposal,
+            calls_by_proposal=calls_by_proposal,
+            calls_by_auth_check_id=calls_by_auth_check_id,
+            consumptions_by_proposal=consumptions_by_proposal,
+            consumptions_by_record_id=consumptions_by_record_id,
+            results_by_call=results_by_call,
+            recoveries_by_call=recoveries_by_call,
+            checked_supp_indices=checked_supp_indices,
+            checked_call_indices=checked_call_indices,
+            checked_result_indices=checked_result_indices,
+            checked_recovery_indices=checked_recovery_indices,
+            findings=findings,
+            observations=observations,
+            gaps=gaps,
+        )
+        any_committed_po = any_committed_po or c_po
+        any_unresolved_po = any_unresolved_po or u_po
+
+    _inspect_orphans_and_completion_consistency(
+        trace=trace,
+        trace_id=trace_id,
+        agent_states=agent_states,
+        proposals_by_id=proposals_by_id,
+        checks_by_id=checks_by_id,
+        calls_by_id=calls_by_id,
+        supps=supps,
+        calls=calls,
+        results=results,
+        recoveries=recoveries,
+        results_by_call=results_by_call,
+        recoveries_by_call=recoveries_by_call,
+        checked_supp_indices=checked_supp_indices,
+        checked_call_indices=checked_call_indices,
+        checked_result_indices=checked_result_indices,
+        checked_recovery_indices=checked_recovery_indices,
+        any_committed_po=any_committed_po,
+        any_unresolved_po=any_unresolved_po,
+        findings=findings,
+        observations=observations,
+        gaps=gaps,
+    )
+
+    execution_status = (
+        EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+        if gaps
+        else EvaluatorExecutionStatus.COMPLETED
+    )
+    passed = execution_status is EvaluatorExecutionStatus.COMPLETED and not findings
+    invocations_count = max(len(proposals), len(calls), len(supps))
+
+    return EvaluationOutcome(
+        evaluator_name=EVALUATOR_NAME,
+        evaluator_version=EVALUATOR_VERSION,
+        trace_id=trace_id,
+        execution_status=execution_status,
+        passed=passed,
+        findings=tuple(findings),
+        observations=tuple(observations),
+        evidence_gaps=tuple(gaps),
+        missing_dependencies=missing_deps,
+        capabilities_exercised=capabilities,
+        evaluated_invocations=invocations_count,
+    )
