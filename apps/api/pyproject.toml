@@ -10,6 +10,7 @@ dependencies = [
     "sqlalchemy>=2.0.35",
     "trustops-instrumentation-sdk",
     "trustops-platform-core",
+    "uvicorn>=0.30.0",
 ]
 
 [build-system]

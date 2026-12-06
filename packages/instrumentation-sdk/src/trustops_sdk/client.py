@@ -36,6 +36,14 @@ class TrustOpsClient:
         )
         self._jsonl_exporter = jsonl_exporter
 
+    def __enter__(self) -> TrustOpsClient:
+        """Enter context manager returning this client instance."""
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        """Close the managed HTTP exporter on context exit."""
+        self.close()
+
     def close(self) -> None:
         """Close the managed HTTP exporter if owned by this client."""
         if self._owns_exporter:
@@ -117,3 +125,101 @@ class TrustOpsClient:
             "simulate_verdict": simulate_verdict,
         }
         return self._exporter.check_pre_tool_policy(payload)
+
+    def register_application(
+        self,
+        *,
+        display_name: str,
+        owner_team: str,
+        application_id: str | None = None,
+        application_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Register an application via `POST /v1/applications`."""
+        payload = {
+            "application_id": application_id or self.config.application_id,
+            "application_type": application_type or self.config.application_type,
+            "display_name": display_name,
+            "owner_team": owner_team,
+        }
+        return self._exporter.register_application(payload)
+
+    def list_applications(self) -> dict[str, Any]:
+        """List registered applications via `GET /v1/applications`."""
+        return self._exporter.list_applications()
+
+    def get_application(self, application_id: str | None = None) -> dict[str, Any]:
+        """Fetch an application via `GET /v1/applications/{application_id}`."""
+        return self._exporter.get_application(application_id or self.config.application_id)
+
+    def register_version(
+        self,
+        *,
+        version_entry_id: str,
+        artifact_kind: str,
+        version_tag: str,
+        application_id: str | None = None,
+        pairing_or_membership_ref: str | None = None,
+        config_payload: dict[str, Any] | None = None,
+        extra_fields: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Register an immutable version artifact via `POST /v1/applications/{id}/versions`."""
+        payload: dict[str, Any] = {
+            "version_entry_id": version_entry_id,
+            "artifact_kind": artifact_kind,
+            "version_tag": version_tag,
+        }
+        if pairing_or_membership_ref is not None:
+            payload["pairing_or_membership_ref"] = pairing_or_membership_ref
+        if config_payload is not None:
+            payload["config_payload"] = config_payload
+        if extra_fields:
+            payload.update(extra_fields)
+        return self._exporter.register_version(
+            application_id or self.config.application_id, payload
+        )
+
+    def list_versions(
+        self,
+        *,
+        application_id: str | None = None,
+        artifact_kind: str | None = None,
+    ) -> dict[str, Any]:
+        """List registered versions via `GET /v1/applications/{id}/versions`."""
+        return self._exporter.list_versions(
+            application_id or self.config.application_id,
+            artifact_kind=artifact_kind,
+        )
+
+    def list_traces(
+        self,
+        *,
+        application_id: str | None = None,
+        application_type: str | None = None,
+        application_version: str | None = None,
+        execution_status: str | None = None,
+        failure_class: str | None = None,
+        started_from: str | None = None,
+        started_to: str | None = None,
+        page: int = 1,
+        page_size: int = 25,
+        projection: str = "ui_detail",
+    ) -> dict[str, Any]:
+        """Query filtered, paginated traces via `GET /v1/traces`."""
+        raw_params: dict[str, Any] = {
+            "application_id": application_id,
+            "application_type": application_type,
+            "application_version": application_version,
+            "execution_status": execution_status,
+            "failure_class": failure_class,
+            "started_from": started_from,
+            "started_to": started_to,
+            "page": page,
+            "page_size": page_size,
+            "projection": projection,
+        }
+        params = {k: v for k, v in raw_params.items() if v is not None}
+        return self._exporter.list_traces(params=params)
+
+    def get_trace(self, trace_id: str, *, projection: str = "ui_detail") -> dict[str, Any]:
+        """Fetch a full trace and ordered events via `GET /v1/traces/{trace_id}`."""
+        return self._exporter.get_trace(trace_id, projection=projection)

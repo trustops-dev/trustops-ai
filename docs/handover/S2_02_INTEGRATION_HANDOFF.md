@@ -23,16 +23,19 @@ Package: `trustops-instrumentation-sdk` (`packages/instrumentation-sdk/src/trust
 
 ### Core Public Interfaces
 - `SdkConfig` (`config.py`): immutable dataclass configuring `api_base_url`, `application_id`, `application_type` (`"agent" | "rag"`), `environment` (`"dev" | "test" | "ci" | "staging" | "prod"`), `ingestion_mode` (`"LIVE_RUNTIME" | "SEEDED_FAILURE_FIXTURE" | "REPLAY_VERIFICATION"`), `schema_version` (default `"1.18.0-draft"`), `versions`, `timeout_seconds` (`10.0`), and `sensitive_keys`.
-- `TrustOpsClient` (`client.py`):
+- `TrustOpsClient` (`client.py`, supports `with TrustOpsClient(cfg) as client:` context manager; `HttpExportError` re-exported at top-level `trustops_sdk`):
   - `start_trace(*, request, versions=None, metadata_availability=None, execution_budget_telemetry=None, scenario_metadata=None, is_partial_walkthrough=False, trace_id=None, auto_submit=False, execution_status="COMPLETED") -> Iterator[TraceContext]`
   - `redact_envelope(trace_envelope) -> dict[str, Any]`
   - `submit_trace(trace_or_ctx, *, execution_status=None) -> dict[str, Any]`
   - `check_pre_tool_policy(*, check_id, authorization_snapshot, simulate_verdict="ALLOW") -> dict[str, Any]` (**`STUB_CONTRACT_TEST` only**)
+  - `register_application(*, display_name, owner_team, application_id=None, application_type=None) -> dict[str, Any]`, `list_applications() -> dict[str, Any]`, `get_application(application_id=None) -> dict[str, Any]`
+  - `register_version(*, version_entry_id, artifact_kind, version_tag, application_id=None, pairing_or_membership_ref=None, config_payload=None, extra_fields=None) -> dict[str, Any]`, `list_versions(*, application_id=None, artifact_kind=None) -> dict[str, Any]`
+  - `list_traces(*, application_id=None, application_type=None, application_version=None, execution_status=None, failure_class=None, started_from=None, started_to=None, page=1, page_size=25, projection="ui_detail") -> dict[str, Any]`, `get_trace(trace_id, *, projection="ui_detail") -> dict[str, Any]`
 - `TraceContext` (`context.py`): deterministic 1-indexed `sequence_number`, automatic `parent_event_id` chaining (default `link_to_previous=True`), ISO-8601 UTC timestamps, `SpanEnvelope` attachment, and 12 typed `emit_*` methods (`emit_agent_state`, `emit_model_call`, `emit_tool_proposal`, `emit_argument_validation`, `emit_policy_check`, `emit_tool_suppression`, `emit_approval`, `emit_tool_call`, `emit_tool_result`, `emit_recovery_check`, `emit_retrieval`, `emit_final_response`), plus `finish(...)` / `to_envelope(...)`.
 - `ProcurementRuntimeEmitter` (`integrations/agent_runtime.py`): high-level Procurement helpers (`record_state_transition`, `record_model_call`, `record_tool_proposal`, `record_argument_validation`, `record_approval`, `record_policy_check`, `record_tool_suppression`, `record_tool_call`, `record_tool_result`, `record_tool_call_and_result`, `record_recovery_check`, `record_final_response`).
 - `RagRuntimeEmitter` (`integrations/rag_runtime.py`): high-level RAG helpers (`record_retrieval`, `record_model_call`, `record_final_response`).
 - Exporters (`exporters/`):
-  - `HttpTraceExporter`: synchronous `httpx.Client` posting to `/v1/traces` and `/v1/policy/check` with `timeout_seconds=10.0` default. **No automatic POST retry** is performed so failed/ambiguous writes are never silently replayed; non-`200`/`201` responses raise `HttpExportError(status_code, body)`.
+  - `HttpTraceExporter`: synchronous `httpx.Client` covering `/v1/traces`, `/v1/applications`, and `/v1/policy/check` with `timeout_seconds=10.0` default. **No automatic POST retry** is performed so failed/ambiguous writes are never silently replayed; non-expected HTTP status codes raise `HttpExportError(status_code, body)` (importable from `trustops_sdk`).
   - `JsonlTraceExporter`: appends compact UTF-8 JSON lines for offline replay/debugging.
   - `OTelSpanMapper` / `OTelGenAIMapper`: maps canonical trace events to pinned OTel GenAI span attributes.
 - Redaction & Canonical Digests (`redaction.py`, `identifiers.py`):
@@ -107,8 +110,8 @@ Inspected `apps/procurement-agent/src/trustops_procurement_agent/trace.py` (`App
 
 ## 6. FastAPI Contract & OpenAPI Specification
 
-- **OpenAPI Spec:** [docs/api/openapi.json](file:///d:/TRUSTOPS/docs/api/openapi.json)
-- **Dashboard Wire Alignment Doc:** [docs/api/trace-explorer-contract.md](file:///d:/TRUSTOPS/docs/api/trace-explorer-contract.md)
+- **OpenAPI Spec:** [docs/api/openapi.json](../api/openapi.json)
+- **Dashboard Wire Alignment Doc:** [docs/api/trace-explorer-contract.md](../api/trace-explorer-contract.md)
 - **Route Prefix Reconciliation:** All endpoints use `/v1/*` (reconciled with Malak's dashboard, replacing earlier `/api/v1/*` draft references).
 - **Authentication:** **Authentication: None enforced in current revision; all endpoints are open.**
 
@@ -130,7 +133,7 @@ Inspected `apps/procurement-agent/src/trustops_procurement_agent/trace.py` (`App
 
 ## 7. Database Migration & Local Startup Instructions
 
-1. **Configure environment variables** (see [config/integration.env.example](file:///d:/TRUSTOPS/config/integration.env.example)):
+1. **Configure environment variables** (see [config/integration.env.example](../../config/integration.env.example)):
    - Export `DATABASE_URL=postgresql://trustops:<LOCAL_PASSWORD>@127.0.0.1:5432/trustops_dev`
    - Export `TRUSTOPS_ENV=test` (never `"prod"` when testing `/v1/policy/check`)
 2. **Install locked workspace:**
@@ -143,7 +146,9 @@ Inspected `apps/procurement-agent/src/trustops_procurement_agent/trace.py` (`App
    uv run --no-sync python scripts/apply_migrations.py --check
    ```
 4. **Serve the FastAPI app** (`trustops_api:create_app`):
-   - Note: `uvicorn` is not currently pinned in `apps/api/pyproject.toml` (only `fastapi`, `pydantic`, `sqlalchemy`, `psycopg[binary]`, `trustops-instrumentation-sdk`, `trustops-platform-core` are in `apps/api/pyproject.toml`). Run with an ASGI server (e.g., `uv run --with uvicorn uvicorn trustops_api:create_app --factory --host 127.0.0.1 --port 8000`) or via FastAPI `TestClient` / ASGI bridge in tests.
+   ```sh
+   uv run --no-sync uvicorn trustops_api:create_app --factory --host 127.0.0.1 --port 8000
+   ```
 5. **Verify liveness/readiness and seed applications:**
    - `GET http://127.0.0.1:8000/health` → `200 {"status": "ok"}`
    - `GET http://127.0.0.1:8000/ready` → `200 {"status": "ready", "database": "ok"}`
@@ -157,8 +162,8 @@ Inspected `apps/procurement-agent/src/trustops_procurement_agent/trace.py` (`App
 
 ## 8. Environment Template & Working SDK Examples
 
-- **Environment Template:** [config/integration.env.example](file:///d:/TRUSTOPS/config/integration.env.example) (zero secrets).
-- **Procurement SDK Example:** [docs/examples/procurement_sdk_example.py](file:///d:/TRUSTOPS/docs/examples/procurement_sdk_example.py)
+- **Environment Template:** [config/integration.env.example](../../config/integration.env.example) (zero secrets).
+- **Procurement SDK Example:** [docs/examples/procurement_sdk_example.py](../examples/procurement_sdk_example.py)
   ```python
   from trustops_sdk import ProcurementRuntimeEmitter, SdkConfig, TrustOpsClient
 
@@ -182,7 +187,7 @@ Inspected `apps/procurement-agent/src/trustops_procurement_agent/trace.py` (`App
           )
           env = ctx.finish(execution_status="COMPLETED", last_app_state="COMPLETION")
   ```
-- **RAG SDK Example:** [docs/examples/rag_sdk_example.py](file:///d:/TRUSTOPS/docs/examples/rag_sdk_example.py)
+- **RAG SDK Example:** [docs/examples/rag_sdk_example.py](../examples/rag_sdk_example.py)
   ```python
   from trustops_sdk import RagRuntimeEmitter, SdkConfig, TrustOpsClient
 
@@ -220,7 +225,7 @@ Inspected `apps/procurement-agent/src/trustops_procurement_agent/trace.py` (`App
 | `uv run --no-sync ruff check .` & `ruff format --check .` | Lint & formatting across all Python packages, apps, examples, and tests | Passed (290 files formatted) |
 | `uv run --no-sync mypy` | Strict static type checking | Passed (119 source files, 0 issues) |
 | `uv run --no-sync lint-imports --no-cache` | Architecture boundary enforcement (packages cannot import apps; contracts lowest layer) | 5 contracts kept, 0 broken |
-| `uv run --no-sync pytest tests/unit tests/contract` | SDK 14-category Procurement + `EventSink` adapter + RAG grounded/zero-hit/fault + runnable examples + malformed-type quarantine + platform-core & workspace contracts | 1,759 passed, 46 skipped (pending policies in `test_policy_matrices.py`), 12 subtests passed |
+| `uv run --no-sync pytest tests/unit tests/contract` | SDK 14-category Procurement + `EventSink` adapter + RAG grounded/zero-hit/fault + runnable examples + unified `TrustOpsClient` `/v1/*` + malformed-type quarantine + platform-core & workspace contracts | 1,760 passed, 46 skipped (pending policies in `test_policy_matrices.py`), 12 subtests passed |
 | `uv run --no-sync pytest tests/tests_g01_diagnostic/test_g01_isolated_diagnostic.py tests/test_sdk_clean_install_smoke.py` | Offline G01 diagnostic & clean SDK install smoke | 34 passed |
 | `scripts/apply_migrations.py` + `--check` on PostgreSQL 17 | Clean schema creation (`001_core`, `002_approval_not_required_and_status_alignment`), checksum & drift detection | Passed |
 | `uv run --no-sync pytest tests/integration/...` on PostgreSQL 17 | Claim consumption (`001`→`002`), ORM parity, idempotent replay (`200`), conflicting replay (`409`), malformed-type `422` quarantine with zero partial writes, secret redaction in DB, `inference_safe` vs `ui_detail`, `/v1/*` filters/pagination/versions, `/v1/policy/check` stub (`test` vs `prod` `403`), Procurement & RAG SDK roundtrip, and real `apps/dashboard/src/lib/api/` TS client roundtrip | 23 passed |
@@ -234,7 +239,6 @@ Inspected `apps/procurement-agent/src/trustops_procurement_agent/trace.py` (`App
 2. **`POST /v1/policy/check` is `STUB_CONTRACT_TEST` only:** Owned by `trustops_sdk.PreToolPolicyStubClient`; strictly forbidden in `environment == "prod"` (`403 ERR_POLICY_CHECK_MODE_INVALID`). Real `ONLINE_PRE_TOOL` policy evaluation and decision persistence remain under Mohamed Elnaggar's `packages/governance-engine/` integration milestone (OD-06 / S3-03).
 3. **Durable Recovery & Cross-Process Claim Consumption:** PostgreSQL `dispatch_claim_ledger` + `fn_consume_dispatch_claim_atomic` (`migrations/001_core.sql` + `002_approval_not_required_and_status_alignment.sql`) and `PostgresTraceRepository.consume_dispatch_claim_atomic` are implemented and PG17-tested, while HTTP/runtime wiring into `apps/procurement-agent/`'s live recovery loop remains open under **OD-04 / OD-06 / OD-12**.
 4. **Open Decisions (`docs/handover/OPEN_QUESTIONS.md`):** OD-04 (approval validity/expiry), OD-05 (E01–E27 reconciliation), OD-06 (Week-4 stub vs Week-6 real governance), OD-12 (durable budgets & cross-process recovery proof).
-5. **Local Serving Note:** `uvicorn` is not currently pinned in `apps/api/pyproject.toml`; local HTTP serving requires passing `--with uvicorn` (or adding `uvicorn` in a later PR when deployment packaging is finalized).
 
 ---
 

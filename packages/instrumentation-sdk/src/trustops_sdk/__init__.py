@@ -4,7 +4,7 @@ from . import validate_s1_01_schema_v1_11 as schema_validator
 from .client import TrustOpsClient
 from .config import SdkConfig
 from .context import EventEmitter, TraceContext
-from .exporters import HttpTraceExporter, JsonlTraceExporter, OTelSpanMapper
+from .exporters import HttpExportError, HttpTraceExporter, JsonlTraceExporter, OTelSpanMapper
 from .identifiers import (
     compute_canonical_digest,
     compute_content_hash,
@@ -33,6 +33,7 @@ from .trustops_sdk import (
 
 __all__ = [
     "EventEmitter",
+    "HttpExportError",
     "HttpTraceExporter",
     "InMemoryIngestionGate",
     "JsonlTraceExporter",

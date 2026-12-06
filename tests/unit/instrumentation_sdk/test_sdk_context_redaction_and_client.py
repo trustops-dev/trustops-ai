@@ -11,6 +11,7 @@ import pytest
 
 from trustops_sdk import (
     REDACTED_PLACEHOLDER,
+    HttpExportError,
     JsonlTraceExporter,
     OTelSpanMapper,
     ProcurementRuntimeEmitter,
@@ -505,3 +506,131 @@ def test_docs_sdk_examples_are_runnable_and_schema_valid(tmp_path: Path) -> None
     for env in (rag_ok_env, rag_zero_env):
         codes, msgs = _validate_trace_structure(env)
         assert codes == [], msgs
+
+
+def test_trustops_client_context_manager_and_unified_v1_methods() -> None:
+    cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="procurement-agent",
+        application_type="agent",
+        environment="test",
+    )
+    calls: list[tuple[str, str, dict[str, str]]] = []
+    closed_flag = {"closed": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path, dict(request.url.params)))
+        if request.method == "POST" and request.url.path == "/v1/applications":
+            body = json.loads(request.content.decode("utf-8"))
+            if body["application_id"] == "dup-app":
+                return httpx.Response(409, json={"code": "ERR_APPLICATION_ALREADY_EXISTS"})
+            return httpx.Response(201, json={**body, "versions": []})
+        if request.method == "GET" and request.url.path == "/v1/applications":
+            return httpx.Response(200, json={"items": [{"application_id": "procurement-agent"}]})
+        if request.method == "GET" and request.url.path == "/v1/applications/procurement-agent":
+            return httpx.Response(200, json={"application_id": "procurement-agent", "versions": []})
+        if request.method == "GET" and request.url.path == "/v1/applications/missing-app":
+            return httpx.Response(404, json={"code": "ERR_APPLICATION_NOT_FOUND"})
+        if (
+            request.method == "POST"
+            and request.url.path == "/v1/applications/procurement-agent/versions"
+        ):
+            body = json.loads(request.content.decode("utf-8"))
+            if body["artifact_kind"] == "bad_kind":
+                return httpx.Response(422, json={"code": "ERR_INVALID_REQUEST"})
+            return httpx.Response(201, json={**body, "application_id": "procurement-agent"})
+        if (
+            request.method == "GET"
+            and request.url.path == "/v1/applications/procurement-agent/versions"
+        ):
+            return httpx.Response(200, json={"items": [{"version_tag": "proc_v1.0.0"}]})
+        if request.method == "GET" and request.url.path == "/v1/traces":
+            return httpx.Response(200, json={"items": [], "page": 1, "page_size": 25, "total": 0})
+        if request.method == "GET" and request.url.path == "/v1/traces/tr_123":
+            return httpx.Response(200, json={"trace_id": "tr_123", "events": []})
+        if request.method == "GET" and request.url.path == "/v1/traces/tr_missing":
+            return httpx.Response(404, json={"code": "ERR_TRACE_NOT_FOUND"})
+        return httpx.Response(404, json={"code": "ERR_NOT_FOUND"})
+
+    with TrustOpsClient(cfg, transport=httpx.MockTransport(handler)) as client:
+        orig_close = client._exporter.close
+
+        def _spy_close() -> None:
+            closed_flag["closed"] = True
+            orig_close()
+
+        client._exporter.close = _spy_close  # type: ignore[method-assign]
+
+        reg = client.register_application(display_name="Procurement Agent", owner_team="apps")
+        assert reg["application_id"] == "procurement-agent"
+        assert client.list_applications()["items"][0]["application_id"] == "procurement-agent"
+        assert client.get_application()["application_id"] == "procurement-agent"
+        ver = client.register_version(
+            version_entry_id="ver_1",
+            artifact_kind="agent_version",
+            version_tag="proc_v1.0.0",
+            config_payload={"model": "gemini-3.8-flash"},
+        )
+        assert ver["version_tag"] == "proc_v1.0.0"
+        assert (
+            client.list_versions(artifact_kind="agent_version")["items"][0]["version_tag"]
+            == "proc_v1.0.0"
+        )
+        traces_page = client.list_traces(
+            application_id="procurement-agent",
+            application_version="proc_v1.0.0",
+            started_from="2026-11-20",
+            started_to="2026-11-21",
+            page=2,
+            page_size=10,
+        )
+        assert traces_page["total"] == 0
+        assert client.get_trace("tr_123")["trace_id"] == "tr_123"
+
+        with pytest.raises(HttpExportError) as exc_409:
+            client.register_application(
+                application_id="dup-app", display_name="Dup", owner_team="apps"
+            )
+        assert exc_409.value.status_code == 409
+
+        with pytest.raises(HttpExportError) as exc_422:
+            client.register_version(
+                version_entry_id="ver_bad",
+                artifact_kind="bad_kind",
+                version_tag="v0",
+            )
+        assert exc_422.value.status_code == 422
+
+        with pytest.raises(HttpExportError) as exc_404_app:
+            client.get_application("missing-app")
+        assert exc_404_app.value.status_code == 404
+
+        with pytest.raises(HttpExportError) as exc_404_trace:
+            client.get_trace("tr_missing")
+        assert exc_404_trace.value.status_code == 404
+
+    assert closed_flag["closed"] is True
+    list_call = next(c for c in calls if c[0] == "GET" and c[1] == "/v1/traces")
+    assert list_call[2] == {
+        "application_id": "procurement-agent",
+        "application_version": "proc_v1.0.0",
+        "started_from": "2026-11-20",
+        "started_to": "2026-11-21",
+        "page": "2",
+        "page_size": "10",
+        "projection": "ui_detail",
+    }
+
+    # Verify __exit__ closes exporter even when an exception propagates
+    closed_on_exc = {"closed": False}
+    with pytest.raises(RuntimeError, match="boom"):
+        with TrustOpsClient(cfg, transport=httpx.MockTransport(handler)) as exc_client:
+            orig_close_2 = exc_client._exporter.close
+
+            def _spy_close_2() -> None:
+                closed_on_exc["closed"] = True
+                orig_close_2()
+
+            exc_client._exporter.close = _spy_close_2  # type: ignore[method-assign]
+            raise RuntimeError("boom")
+    assert closed_on_exc["closed"] is True

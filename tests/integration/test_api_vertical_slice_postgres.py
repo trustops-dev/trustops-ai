@@ -538,6 +538,64 @@ def test_api_vertical_slice_sdk_to_postgres_and_queries(api_container: AppContai
         assert rag_get.json()["last_rag_stage"] == "ABSTENTION"
         assert rag_get.json()["application_version"] == "rag_v2.0.0"
 
+        # 12. Full unified TrustOpsClient roundtrip (app -> version -> list -> submit -> list_traces -> get_trace)
+        with TrustOpsClient(
+            SdkConfig(
+                api_base_url="http://testserver",
+                application_id="sdk-unified-agent",
+                application_type="agent",
+                environment="test",
+                versions={"application_version": "unified_v1.0.0"},
+            ),
+            transport=httpx.MockTransport(_testclient_handler),
+        ) as unified_client:
+            created_app = unified_client.register_application(
+                display_name="Unified SDK Agent",
+                owner_team="platform",
+            )
+            assert created_app["application_id"] == "sdk-unified-agent"
+            created_ver = unified_client.register_version(
+                version_entry_id="ver_unified_1",
+                artifact_kind="agent_version",
+                version_tag="unified_v1.0.0",
+                config_payload={"model": "gemini-3.8-flash"},
+            )
+            assert created_ver["version_tag"] == "unified_v1.0.0"
+            listed_apps = unified_client.list_applications()["items"]
+            assert any(
+                a["application_id"] == "sdk-unified-agent" and "unified_v1.0.0" in a["versions"]
+                for a in listed_apps
+            )
+
+            with unified_client.start_trace(
+                trace_id="tr_unified_roundtrip_01",
+                request={
+                    "request_id": "req_uni_1",
+                    "request_revision": "rev_1",
+                    "user_query": "Check unified client",
+                },
+            ) as u_ctx:
+                ProcurementRuntimeEmitter(u_ctx).record_state_transition(
+                    state_revision_id="srev_u1",
+                    from_state=None,
+                    to_state="REQUEST_CAPTURED",
+                    policy_stage="PRE_APPROVAL",
+                    transition_reason="captured",
+                )
+                u_env = u_ctx.finish(execution_status="COMPLETED", last_app_state="COMPLETION")
+            assert unified_client.submit_trace(u_env)["status"] == "CREATED"
+
+            listed_traces = unified_client.list_traces(
+                application_id="sdk-unified-agent",
+                application_version="unified_v1.0.0",
+            )
+            assert listed_traces["total"] == 1
+            assert listed_traces["items"][0]["trace_id"] == "tr_unified_roundtrip_01"
+
+            fetched_trace = unified_client.get_trace("tr_unified_roundtrip_01")
+            assert fetched_trace["trace_id"] == "tr_unified_roundtrip_01"
+            assert fetched_trace["application_version"] == "unified_v1.0.0"
+
 
 def test_dashboard_api_client_against_live_fastapi_postgres(
     api_container: AppContainer,
