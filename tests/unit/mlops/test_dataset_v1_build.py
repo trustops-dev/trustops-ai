@@ -94,7 +94,7 @@ def _synthetic_trace(trace_id: str, application_type: str, failure_class: str) -
 # --- Test 1a: real-fixture run (honest — only NORMAL exists today) -----------------------
 
 
-def test_coverage_summary_against_real_fixtures_shows_only_normal_today():
+def test_coverage_summary_against_real_fixtures_shows_only_normal_today() -> None:
     raw_traces = _load_all_real_fixtures()
     assert raw_traces, "expected at least one real trace fixture in the repo"
 
@@ -112,7 +112,9 @@ def test_coverage_summary_against_real_fixtures_shows_only_normal_today():
 # --- Test 1b: synthetic run (exercises the four-class coverage logic end-to-end) ----------
 
 
-def test_coverage_summary_logic_represents_all_four_committed_classes_with_synthetic_traces():
+def test_coverage_summary_logic_represents_all_four_committed_classes_with_synthetic_traces() -> (
+    None
+):
     normal = _synthetic_trace("tr_normal_1", "agent", "NORMAL")
     four = [
         _synthetic_trace(f"tr_{cls.lower()}_1", "agent", cls) for cls in COMMITTED_S3_01_CLASSES
@@ -132,7 +134,7 @@ def test_coverage_summary_logic_represents_all_four_committed_classes_with_synth
 # --- Test 2: field isolation ---------------------------------------------------------------
 
 
-def test_field_isolation_ground_truth_never_in_features():
+def test_field_isolation_ground_truth_never_in_features() -> None:
     for raw_trace in _load_all_real_fixtures():
         result = build_dataset_record(raw_trace)
         if isinstance(result, QuarantineIssue):
@@ -144,7 +146,9 @@ def test_field_isolation_ground_truth_never_in_features():
         assert "injected_root_cause" not in result.features
 
 
-def test_field_isolation_rejects_a_record_where_evaluator_output_is_injected_into_ground_truth():
+def test_field_isolation_rejects_a_record_where_evaluator_output_is_injected_into_ground_truth() -> (
+    None
+):
     record = DatasetRecord(
         trace_id="tr_tampered",
         features={"trace_id": "tr_tampered", "application_type": "agent"},
@@ -156,7 +160,7 @@ def test_field_isolation_rejects_a_record_where_evaluator_output_is_injected_int
 # --- Test 3: quarantine --------------------------------------------------------------------
 
 
-def test_quarantine_missing_scenario_metadata_is_reported_not_dropped():
+def test_quarantine_missing_scenario_metadata_is_reported_not_dropped() -> None:
     raw_trace = _synthetic_trace("tr_bad_1", "agent", "NORMAL")
     del raw_trace["scenario_metadata"]
 
@@ -166,7 +170,7 @@ def test_quarantine_missing_scenario_metadata_is_reported_not_dropped():
     assert result.trace_id == "tr_bad_1"
 
 
-def test_quarantine_incomplete_scenario_metadata_is_reported_with_detail():
+def test_quarantine_incomplete_scenario_metadata_is_reported_with_detail() -> None:
     raw_trace = _synthetic_trace("tr_bad_2", "agent", "NORMAL")
     raw_trace["scenario_metadata"]["scenario_id"] = None
 
@@ -176,13 +180,13 @@ def test_quarantine_incomplete_scenario_metadata_is_reported_with_detail():
     assert "scenario_id" in result.detail
 
 
-def test_quarantine_non_mapping_trace_is_reported():
+def test_quarantine_non_mapping_trace_is_reported() -> None:
     result = build_dataset_record(["not", "a", "trace"])
     assert isinstance(result, QuarantineIssue)
     assert result.reason_code == "ERR_RECORD_NOT_A_MAPPING"
 
 
-def test_partition_dataset_records_never_silently_drops_a_rejected_trace():
+def test_partition_dataset_records_never_silently_drops_a_rejected_trace() -> None:
     good = _synthetic_trace("tr_good", "agent", "NORMAL")
     bad = _synthetic_trace("tr_bad", "agent", "NORMAL")
     del bad["scenario_metadata"]

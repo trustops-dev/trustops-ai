@@ -79,7 +79,12 @@ def build_coverage_summary(
     by_application: dict[str, dict[str, int]] = {}
 
     for record in accepted_records:
-        cls = record.ground_truth.get("injected_failure_class")
+        # `.get(...)` on a `dict[str, Any]` ground_truth payload types as `Any | None` under
+        # strict mypy; injected_failure_class is always set by build_dataset_record, but a
+        # literal `None` here is itself the data-quality signal the comment below describes,
+        # not something to let crash a dict-key lookup — `str(...)` keeps it a valid, visible
+        # bucket key ("None") rather than raising.
+        cls = str(record.ground_truth.get("injected_failure_class"))
         if cls not in by_class:
             # A class outside the approved nine is itself a data-quality signal, not
             # something to silently fold into an existing bucket.
@@ -109,8 +114,6 @@ def build_coverage_summary(
         "by_application": by_application,
         "quarantined_total": len(quarantined),
         "committed_classes_represented": sorted(
-            cls
-            for cls in COMMITTED_S3_01_CLASSES
-            if by_class.get(cls, {}).get("generated", 0) > 0
+            cls for cls in COMMITTED_S3_01_CLASSES if by_class.get(cls, {}).get("generated", 0) > 0
         ),
     }
