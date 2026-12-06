@@ -22,13 +22,10 @@ Tests 2 and 3 need no seeded-failure content at all — they check structure, an
 against real repo fixtures.
 """
 
-import copy
 import json
 import sys
 from pathlib import Path
 from typing import Any
-
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MLOPS_SRC = REPO_ROOT / "packages" / "mlops" / "src"
@@ -41,8 +38,8 @@ from trustops_mlops.datasets.coverage import (  # noqa: E402
     build_coverage_summary,
 )
 from trustops_mlops.datasets.validation import (  # noqa: E402
-    DatasetRecord,
     FORBIDDEN_GROUND_TRUTH_LEAK_KEYS,
+    DatasetRecord,
     QuarantineIssue,
     build_dataset_record,
     isolation_holds,
