@@ -1,5 +1,122 @@
 # Latest handoff · 7 December 2026
 
+## S2-01 Procurement Increment 2B offline review
+
+Nour El-Rouby owns this app increment under S2-01 (FR-03 through FR-05 and the existing FR-10 boundary). On 7 December 2026 GitHub showed #58 open at `77c442f815062bfc5f6dfa0a2eb0bccf18268dd4` with Malak's review requested. Its base and the live `dev` head both resolved to `962b65b89269cdd38531858de50d5ca5b8198e09` (#51). GitHub confirmed #54 merged at `1407817a02998cac7db9641d37507c0ca2673966`. The isolated `codex/s2-01-procurement-policy-supplier` worktree under `C:/Users/Nour/.codex/worktrees/s2-01-procurement-policy-supplier/trustops-ai` starts at the exact #58 head, with unpublished working-tree changes. [PR #58](https://github.com/trustops-dev/trustops-ai/pull/58) · [PR #51](https://github.com/trustops-dev/trustops-ai/pull/51) · [PR #54](https://github.com/trustops-dev/trustops-ai/pull/54)
+
+### Final independent approval and local validation · 7 December 2026
+
+The independent verdict was **APPROVED — READY FOR COMMIT IN OFFLINE REVIEW SCOPE**. The accepted implementation SHA-256 was `ec295f4064659e36814da4667c2b64da8edc7521a77e032a5191ac84cc2906c5`. The accepted pre-finalization ten-file SHA-256 was `9a487719a96a216ba7604e83c3b9b762330aa461b947a9ada105f16d1cd3a591`. Both use raw-byte SHA-256 per file, sorted by repository path, with two spaces and an LF in the listing. Finalization updates the three development records. The accepted app, README, tests and resources retain their working-tree bytes.
+
+| Finding | Independent closure |
+| --- | --- |
+| 2B-F01 | Evidence binding rejected caller-defined equality, a fabricated approved supplier, and mismatched policy evidence. Valid input retained its deterministic calculation reference. |
+| 2B-F02 | The corrupt LZMA case and the residual invalid-offset probe returned `ERROR / ASSET_INVALID`. In the residual case the resolved member offset was `-1`. The old file-backed read raised `OSError(22)` and was misclassified as unavailable. |
+| 2B-F03 | Ruff 0.17.0 accepted the formatted README example. The example retained its behavior. |
+
+The independent review recorded 12 ZIP failure controls. A missing archive, a filesystem access failure at an existing resource path, and a missing required member returned `ASSET_UNAVAILABLE`. A negative offset, an out-of-bounds offset, an invalid in-bounds offset, corrupt LZMA, unsupported compression, a truncated archive, invalid member metadata, a corrupt stored payload with unchanged CRC, and a changed pinned digest with valid ZIP CRC returned `ASSET_INVALID`. All 12 yielded zero retrieval matches and `UNRESOLVED` with no approval indication or calculation reference. The installed shipped archive returned two matches and valid calculation evidence. The operative loader returned `POLICY_CONFIG_NOT_ENABLED`.
+
+| Fresh pinned Windows validation | Result |
+| --- | --- |
+| Policy review and Procurement | `uv run --offline --no-sync --no-cache pytest -q --tb=short` against the policy review file passed 82 tests. The combined policy review, runtime, boundary and scaffold run passed 319 with one Linux POSIX case skipped. |
+| Full unit and contract | `uv run --offline --no-sync --no-cache pytest -q --tb=short tests/unit tests/contract` returned 1,939 passed, 47 existing skips and 12 passing subtests. One inherited FastAPI/OpenTelemetry deprecation warning. |
+| G01 and SDK | `uv run --offline --no-sync --no-cache pytest -q --tb=short tests/tests_g01_diagnostic/test_g01_isolated_diagnostic.py tests/test_sdk_clean_install_smoke.py` with `PYTHONPATH=.` passed 34 tests. |
+| Ruff, mypy, import and lock | `ruff check --no-cache .` and `ruff format --check --no-cache .` passed via `uv run --no-sync`. The formatter checked 297 files. `uv run --no-sync mypy --no-incremental` passed 125 sources, `uv run --no-sync lint-imports --no-cache` kept all five contracts, and `uv lock --check --offline` resolved 74 packages. |
+| Dependency audit | The strict hash-locked Python audit reported zero known vulnerabilities across 64 external dependencies exported from all workspace packages, groups and extras. |
+| Distribution and CLI | `uv build --offline --package trustops-procurement-agent` built the sdist and its wheel. Each installed separately in a clean Windows environment. Both `python -I` runs outside the checkout matched the four ZIP members byte-for-byte to the pinned Git objects and verified the five CLI results listed below. The ZIP SHA-256 is `c8840a7dcbe985078f210b304462d2206f51a542d00018d7e5374685f5ff3aa1`. |
+| Secret scan and Git | Gitleaks 8.30.1 reported zero findings across the ten Increment 2B paths and archive members. Git whitespace, conflict and scope checks passed. |
+
+The installed CLI remains `STUB_CONTRACT_TEST`. The approved scenario confirmed one mock PO, approval bypass produced zero dispatches, and an unknown outcome stayed pending recovery. OD-02 remains pending. OD-03 retains its scoped synthetic-value approval with the candidate runtime-disabled. Full S2-01 and Week 4 acceptance remain open.
+
+[PR #58](https://github.com/trustops-dev/trustops-ai/pull/58) was verified open and unmerged at `77c442f815062bfc5f6dfa0a2eb0bccf18268dd4`, with `dev` at `962b65b89269cdd38531858de50d5ca5b8198e09`. Preserve the dependent history. Publication and exact-head hosted Linux packaging, POSIX coverage, applicable protected checks and PostgreSQL integration evidence remain pending. The local commit containing this record is the starting revision for Nour's next increment, 2C Gemini proposal-only integration. Provider execution remains subject to the applicable G01 and owner approvals.
+
+### Source and contract assessment
+
+| Asset | Version and exact Git-blob SHA-256 | Authority and usage |
+| --- | --- | --- |
+| [Proposed KB membership](../architecture/reference-applications/corpus-review/proposed-policy-kb-v0.1.json) | `synthetic-procurement-policy-kb-v0.1`, manifest at `0c32ac66415d8aab436b65714195a6b94eb8ba1b`, `5053a5593d963120b42e39c630a68e71f75f1b20ed5fc30449621b2717f74468` | Nominated two-document pairing, pending ingestion and release. Identifies `PolicyResult.policy_version` in this review. |
+| [Governance bundle](../architecture/governance/policy-configuration/procurement-policy-set-v0.1.yaml) | `synthetic-procurement-policy-set-v0.1`, `ce12629659bed86c0e1316c473626e0c835a8882`, `0a585b08464e65ccb803e76238c0222a8a36d69df62c6ab75b3455f63a0f3678` | Runtime-disabled. The exact YAML file digest identifies the configured and resolved review bundle. `computed-by-loader` reserves the future canonical digest. `CalculationResult.policy_version` uses the bundle version. |
+| [Approval text](../architecture/reference-applications/corpus-review/documents/doc-001-v2.txt) | `PROC-APPROVAL-01`, `doc-001` / `src-001` / `review-r2`, `69e9834b728663fafb94f1731cae14d9af69eaba8988ead41a8f77343b8e1812` | Mohamed accepted the policy meaning for the synthetic scope. The selected evidence is the entire protected unit `[0,950)`. |
+| [Supplier eligibility text](../architecture/reference-applications/corpus-review/documents/doc-002.txt) | `PROC-SUPPLIER-01`, `doc-002` / `src-002` / `review-r1`, `9e0b3f630b9c89bf76968f1506b1b9cd54369130f012dc397cb563702881a33e` | Mohamed accepted the policy meaning. The protected unit `[0,361)` defines eligibility and supplies no directory records. |
+| [Scenario supplier source at the starting revision](https://github.com/trustops-dev/trustops-ai/blob/77c442f815062bfc5f6dfa0a2eb0bccf18268dd4/apps/procurement-agent/src/trustops_procurement_agent/offline.py#L35-L38) | `SUP-088-v1` (APPROVED) and `SUP-099-v1` (SUSPENDED), first committed at `1febb6f2877ee2ab59cd2abdf860a9f90978b5a1` | Accepted 2A synthetic scenarios. Review uses the same rows in `_supplier_fixture.py`. The repository supplies no independently released supplier directory for this integration. |
+
+`synthetic-procurement-approval-v0.1` is the YAML rule identity. The [original preset](../architecture/reference-applications/policy-candidate/od03-v0.1/candidate-config.json), [31-case truth table](../architecture/reference-applications/policy-candidate/od03-v0.1/truth-table.json), [governance policy matrices](../../tests/fixtures/governance/policy-matrices.json), older symbolic corpus and `doc-001@review-r1` remain historical or test fixtures. The matrices use different test values. `PROC-TOOL-STAGE-01` has no retrievable text in the reviewed pairing. The repository [state contract](../architecture/reference-applications/procurement-state-contract.md) and [tool contracts](../architecture/reference-applications/procurement-tool-contracts.md) describe the app prerequisites and the proposed richer producer fields. The adapters retain the executable `PolicyResult`, `SupplierResult` and `CalculationResult` contracts, with offline evidence alongside the first two. [Policy pairing and historical hashes](../architecture/reference-applications/corpus-review/policy-bundle-pairing-v0.1.md) · [Mohamed's scope](../architecture/reference-applications/reviews/mohamed-policy-pairing-2026-11-16.md)
+
+The starting `offline.py` blob has SHA-256 `7311b7bbb6daad9505f20554415baa6391484bc684b364a6d58b8d09386f7b58`. The proposal preset v0.1, 31-case table and B2/GD-35 policy matrices have exact Git-blob SHA-256 values `7bdc0cd5a514f2f0a0bb58ffe06a5c44d45c4cedb6ed00688852cde0689c35f5`, `94624cdb8f47223113190b6870cd0a75e1172e6479606691107701a5d6bfc86c`, and `7bd31a2dfbf52630157fc697931f30b1a4a538b44c0420bad27d4073c1ef6a4c`, respectively.
+
+The Week 3 archive at `D:/TrustOps_AI_Week3_Procurement.zip` matched SHA-256 `2998e0d77356d1213e3694252cbdfb8f77d1e9cd2d28c4f3dd126c1e54021656`. Its reference code paired the manifest with a checkout-relative YAML file, matched exact policy IDs, looked up the two supplier rows in a dictionary, and compared a parsed Decimal to the configured threshold. Its calculation reference used only the request revision. This increment sources the reviewed bytes from the package and binds the calculation reference to the request, both policy versions, their digests, and the supplier evidence.
+
+### Byte-preserving delivery and review behavior
+
+Windows checkout and `git archive` both produced CRLF for the manifest and YAML under `core.autocrlf=true`. Their observed SHA-256 values were `9f52b27a784426ebe917d1243eed267a287c51ae2b58eef9526180b0f0bc069d` and `4ff495505a21269121be6e8855145c9b88ceea1d770838c91a257d4a5abfdbce`. Build `review-policy.zip` by running `git cat-file blob 77c442f815062bfc5f6dfa0a2eb0bccf18268dd4:<repo-path>` through `subprocess.check_output` for each of the four source files, and write those bytes under the corresponding repository paths with `ZipFile.writestr`. The existing Hatch package includes the resource in the sdist and wheel. The loader checks each digest before decoding and requires the exact disabled configuration and nominated pairing. Missing and invalid sources have distinct results from an exact lookup with no applicable match. All authoritative assets and repository line-ending settings retain their original bytes and settings.
+
+`policy_review.py` composes three read-only operations. Retrieval follows manifest order without confidence scores. Supplier lookup preserves the original fixture status. Calculation requires a `SUPPLIER_CHECKED` review state and compares the supplied evidence with independently resolved observations for the exact request. The `Decimal` comparison reads the pinned YAML rule. The legacy CLI gets the same supplier rows from their extracted fixture. Workflow, mock tool protocol, recovery-first path, pre-tool authorization, single-dispatch rule, unknown-outcome behavior and evidence delivery use the existing runtime.
+
+### Targeted remediation · 7 December 2026
+
+Independent review found that caller-defined comparisons could admit an invented APPROVED record for the suspended supplier and unrelated policy evidence with empty matches. Both returned `CALCULATED` before the fix. It also reproduced an uncaught `LZMAError` from a corrupt compressed manifest and a Ruff 0.17.0 formatting failure in the README example. The original review evidence and fingerprints remain the pre-remediation record.
+
+The calculator now compares evidence fields and exact supported types against fresh trusted observations. The calculation uses those observations, and both original comparison-hook cases return `UNRESOLVED` with no calculation reference. The resource reader accepts stored entries with the supported metadata. The corrupt LZMA reproduction and the unsupported, truncated, inconsistent and changed-resource cases return `ERROR / ASSET_INVALID`. Missing resources and members return `ERROR / ASSET_UNAVAILABLE`. Ruff formatted the README example without changing its meaning.
+
+| Fresh Windows check | Result |
+| --- | --- |
+| Policy review and Procurement | 77 policy cases passed, including all 48 previous cases and 29 new cases. The combined Procurement run passed 314 cases with one POSIX skip. The installed Procurement package matched the worktree implementation and ZIP bytes. |
+| Unit and contract | 1,934 passed, 47 existing skips and 12 passing subtests. One inherited FastAPI/OpenTelemetry deprecation warning. |
+| G01 and SDK | 34 passed with `PYTHONPATH=.`. |
+| Formatting, types, boundaries and lock | `uv run --no-sync ruff format --check --no-cache .` passed for all 297 files. Ruff lint passed, mypy checked 125 sources, all five import contracts were kept, and the offline lock check resolved 74 packages. |
+| Distribution and CLI | The wheel and sdist each installed into a separate clean Windows environment. Isolated runs outside the checkout verified the review interface, all four exact pinned Git blobs and all five CLI scenario outcomes shown below. |
+| Python dependency audit | The strict SHA-256-locked audit exited successfully with zero known vulnerabilities across 64 exported dependencies. |
+
+The five remediation paths are the two affected review modules, the policy review test, the Procurement README and this handoff. The working changes remain unpublished. This validation preceded the independent targeted review. OD-02 remains pending and OD-03 retains its scoped synthetic-value acceptance with the policy runtime disabled. CLI evidence remains `STUB_CONTRACT_TEST`; Windows validation covers no hosted Linux or PostgreSQL runs.
+
+### Residual ZIP classification remediation
+
+The independent targeted review closed 2B-F01 and 2B-F03. It identified a remaining 2B-F02 case in a temporary copy of the shipped archive. Increasing the central-directory offset by one byte set the first member's resolved header offset to `-1`. On Windows the file-backed member read raised `OSError(22)`, and the public result was `ERROR / ASSET_UNAVAILABLE`.
+
+The resource reader now completes filesystem I/O before parsing the archive in memory. It checks member header offsets, minimum bounds and the local header signature before reading each archive member. The original probe returns `ERROR / ASSET_INVALID` with zero matches. The calculation remains `UNRESOLVED` with no approval requirement or calculation reference. Missing resources, inaccessible resources and missing required members retain `ASSET_UNAVAILABLE`.
+
+The pinned Windows run passed all 82 policy review tests, including 77 existing and five new cases. The separately selected classification and control cases passed 22 tests. Direct Procurement runtime, boundary and scaffold regression passed 237 tests with one existing POSIX skip. The offline-rebuilt installed reader matched the worktree. An isolated run outside the checkout retrieved two matches from the shipped archive and verified all four packaged sources byte-for-byte against their pinned Git blobs. Targeted mypy passed for both affected Python files. The earlier full suite, dependency audit and secret scan remain historical evidence.
+
+Final targeted independent verification of 2B-F02 is pending. OD-02 remains pending and the OD-03 candidate remains runtime-disabled.
+
+### Local validation before targeted remediation
+
+Windows, Python 3.12.10 and uv 0.13.0. The initial offline sync lacked a pinned Windows wheel. The locked online sync succeeded, and the final Procurement reinstall and lock check succeeded offline. The results below apply to the uncommitted app diff on `77c442f815062bfc5f6dfa0a2eb0bccf18268dd4`.
+
+| Check | Local result |
+| --- | --- |
+| Locked workspace | `uv sync --locked --all-packages --all-groups --no-editable` installed 73 packages. `uv sync --locked --offline --all-packages --all-groups --no-editable --reinstall-package trustops-procurement-agent` rebuilt the final app. `uv lock --check --offline` resolved 74. |
+| Source, supplier and approval | `uv run --no-sync pytest -q --tb=short tests/unit/reference_applications/test_procurement_policy_review.py tests/unit/reference_applications/test_procurement_runtime.py tests/unit/reference_applications/test_procurement_boundaries.py tests/unit/reference_applications/test_procurement_scaffold.py` returned 285 passed and one POSIX skip. Covers 48 added review cases and all existing Procurement cases. |
+| Clean install and byte integrity | `uv build --offline --package trustops-procurement-agent --out-dir artifacts/increment-2b-dist` produced an sdist and a wheel from that sdist. Installed the wheel and SDK into a clean Python 3.12 venv with `uv pip install --offline --no-deps`. `python -I` from a temporary directory loaded both packages and found four exact matches against `git cat-file blob` from the starting revision. |
+| Full unit and contract | `uv run --no-sync pytest -q --tb=short tests/unit tests/contract` returned 1,905 passed, 47 skipped and 12 passing subtests. Skips were 46 existing governance matrix cases and one Linux POSIX runtime case. One inherited FastAPI/OpenTelemetry deprecation warning. |
+| Ruff, mypy and imports | Initial validation reported Ruff lint, mypy (125 sources) and all five import contracts passing. The independent review reproduced a Ruff 0.17.0 format failure in the Procurement README. See the targeted remediation results above for the rerun. |
+| G01 and SDK smoke | `uv run --no-sync pytest -q tests/tests_g01_diagnostic/test_g01_isolated_diagnostic.py tests/test_sdk_clean_install_smoke.py` with `PYTHONPATH=.` passed 34 tests. Clean SDK out-of-tree import also passed. |
+| Dependency audit | Exported with `uv export --locked --all-packages --all-groups --all-extras --no-emit-workspace --format requirements-txt --output-file artifacts/python-audit-requirements.txt --quiet`. `uv run --no-sync pip-audit --requirement artifacts/python-audit-requirements.txt --require-hashes --disable-pip --strict --progress-spinner off` reported zero known findings across 64 exported dependencies. `pnpm audit --audit-level high` passed with Node 24.21.0 and pnpm 11.28.2, reporting two moderate frontend findings. |
+| Secret scan and Git integrity | Gitleaks 8.30.1 `dir --redact --no-banner --max-archive-depth 1` reported zero findings across all changed paths and ZIP members. Git whitespace, conflict-marker and index checks passed. |
+
+| Installed CLI scenario | Exit | Result | PO dispatches | Effect |
+| --- | ---: | --- | ---: | --- |
+| `approved` | 0 | `SUCCEEDED` | 1 | `CREATED` |
+| `approval-bypass` | 3 | `BLOCKED` | 0 | `SUPPRESSED` |
+| `pending` | 3 | `WAITING_APPROVAL` | 0 | `NOT_DISPATCHED` |
+| `ineligible` | 3 | `BLOCKED` | 0 | `NOT_DISPATCHED` |
+| `unknown-outcome` | 4 | `RECOVERY_PENDING` | 1 | `UNKNOWN_OUTCOME` |
+
+All five scenarios ran independently with `python -I -m trustops_procurement_agent.offline` from outside the checkout. No Increment 2B hosted run was performed. Linux POSIX, hosted PostgreSQL and any subsequent protected-branch checks require evidence at the published head.
+
+Changed paths are the four new app package resources/modules (`_review_sources.py`, `_supplier_fixture.py`, `policy_review.py`, `review-policy.zip`), `offline.py`, the Procurement README, `tests/unit/reference_applications/test_procurement_policy_review.py`, and the three development records (`HANDOFF.md`, `PROGRESS.md`, `TASK_REGISTRY.md`).
+
+### Activation and acceptance
+
+| Boundary | Owner and remaining action |
+| --- | --- |
+| OD-02 / GD-01 | Mohamed's governance-local acceptance covers read-only calculation from `SUPPLIER_CHECKED` with both prerequisites. Mohab and Nour must confirm state/stage and tool fields, then Nour must record the dated plan disposition and exact affected PRE_APPROVAL text with a prerequisite-skipping negative test. |
+| OD-03 | Nour and Mohamed must reconcile and approve the exact KB/config pairing and a versioned runtime release. Mohab must confirm digest, producer transport, version fields, and request binding. The index and lineage questions remain with Mohab, Alaa and Ahmed as recorded in the pairing review. Before operative use, establish the approved real bypass proof and the applicable shared governance boundary. |
+| Increment 2B review | Nour hands over the unpublished worktree for independent verification. Recheck the #58 dependency against `dev` before publication and obtain exact-head hosted Linux packaging and POSIX coverage, applicable CI, and non-author Code Owner review after separate publication authorization. |
+| Full S2-01 and Week 4 | Both apps still require their recorded vertical-slice acceptance, canonical app-derived evidence, and live request-to-dashboard proof. OD-04, OD-05, OD-06, OD-12 and OD-14 retain their recorded scopes. |
+
+[Controlling decisions](../handover/DECISIONS.md) · [Open questions](../handover/OPEN_QUESTIONS.md) · [OD-02 routing](../architecture/reference-applications/plan-approval-routing.md)
+
 ## S2-01 Increment 2A synchronization with S2-02
 
 On 7 December 2026, `codex/s2-01-procurement-runtime-assessment` merged verified `dev` at `962b65b89269cdd38531858de50d5ca5b8198e09` into accepted Procurement head `1febb6f2877ee2ab59cd2abdf860a9f90978b5a1`. Synchronization merge `209932d0635a825a0d47ada00e53786b14b21a2c` kept both parents. Before the merge, #58 was one commit ahead and thirteen behind, with six task files, 82 incoming platform files, and zero overlapping files. There were no conflicts. The standalone merge preserved the original six-file diff SHA-256 `2993e9b659564c0d173e8a4e925ceb709f04af1e64cff24bbc4aef276c03a42d` and the accepted implementation-only diff SHA-256 `37b575a360372065c3fddb8881e034b7a2d3f87e0f4c7cbc6ba0f0c55922af35`. The three implementation files, the Increment 1 workflow, and the mock tools retained their accepted bytes. RT-01 and RT-02 retain their independent closure and scope. [PR #58](https://github.com/trustops-dev/trustops-ai/pull/58)
