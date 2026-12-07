@@ -14,6 +14,7 @@ from pathlib import Path, PureWindowsPath
 from typing import TextIO, TypedDict
 from uuid import uuid4
 
+from ._supplier_fixture import SCENARIO_SUPPLIERS
 from .mock_tools import MockTools
 from .trace import AppEvent, RecordingSink
 from .workflow import (
@@ -32,10 +33,7 @@ REQUEST_FIELDS = {"item_description", "quantity", "total_amount", "currency", "s
 MONEY = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]{1,2})?")
 # Both reviewed input examples use the same approval-required synthetic fixture.
 FIXTURE_AMOUNTS = frozenset({Decimal("6000.00"), Decimal("7500.00")})
-SUPPLIERS = {
-    "SUP-088": SupplierResult("FOUND", "SUP-088", "APPROVED", "SUP-088-v1"),
-    "SUP-099": SupplierResult("FOUND", "SUP-099", "SUSPENDED", "SUP-099-v1"),
-}
+SUPPLIERS = dict(SCENARIO_SUPPLIERS)
 
 EVENT_FIELDS = {
     "request_captured": ("request_revision",),

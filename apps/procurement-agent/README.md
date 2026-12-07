@@ -69,3 +69,31 @@ The CLI writes JSON to stdout by default. `--output` reserves a new regular file
 Evidence format version `1` includes the observed state, status, reason, PO identity where confirmed, per-invocation PO dispatch count, effect status and state, and allowlisted application events. It distinguishes `CREATED`, `ALREADY_EXISTS`, `CONFIRMED_RECOVERY`, `SUPPRESSED`, `NOT_DISPATCHED`, `CONFIRMED_NO_EFFECT`, and `UNKNOWN_OUTCOME`. An unknown effect remains `UNKNOWN` with a null PO identity. The export preserves available proposal, authorization, dispatch, result, and recovery references. Idempotency keys, full requests, and internal ledger contents are excluded.
 
 `STUB_CONTRACT_TEST` is local synthetic evidence. `ONLINE_PRE_TOOL` requires the shared real governance service and its approved binding and claim contracts. Each CLI invocation has process-local state. Cross-process recovery, durable claim consumption, canonical SDK mapping, Gemini, PostgreSQL ingestion, and live dashboard integration remain separate work.
+
+## Source-backed offline review
+
+The app ships a review-only ZIP of the four pinned Git blobs in its existing wheel package. This packaging change is limited to the Procurement app and preserves the reviewed bytes through Git checkout conversion, wheel installation, and out-of-tree execution. The original files, pinned hashes, and Git line-ending rules stay as recorded.
+
+After the non-editable installation above, the separate Python review interface can be used from any working directory. Pass the exact request snapshot to each operation.
+
+```python
+from trustops_procurement_agent.policy_review import ProcurementPolicyReview
+from trustops_procurement_agent.workflow import PurchaseRequest, State
+
+request = PurchaseRequest(
+    "review-1", "rev-1", "Office equipment", 1, "5000.00", "USD", "SUP-088", "reviewer"
+)
+review = ProcurementPolicyReview()
+policy = review.search_policy(request)
+supplier = review.get_supplier(request)
+calculation = review.calculate_approval_level(
+    request, state=State.SUPPLIER_CHECKED, policy=policy, supplier=supplier
+)
+assert calculation.status == "CALCULATED" and calculation.approval_required is False
+```
+
+Policy retrieval uses exact policy IDs in manifest order. The two results carry document and source versions, full-text digests, and ranks from the actual selection. `NO_MATCH` identifies absent applicable evidence. `ERROR` identifies unreadable or invalid source material. `PROC-TOOL-STAGE-01` is an executable rule with no source document in this candidate.
+
+The supplier adapter looks up exact IDs in the synthetic scenario fixture. `SUP-088` is `APPROVED` and `SUP-099` is `SUSPENDED`. Unknown IDs return `NOT_FOUND`. Missing or invalid source evidence returns `ERROR`. The adapter retains the observed status and record version and provides a supplier evidence reference.
+
+The calculation compares a positive USD decimal string to the configured threshold. `4999.99` and `5000.00` yield no amount-based approval requirement. `5000.01` yields `manager`. The result binds the request snapshot, policy KB, bundle, source hashes, and supplier record. Missing, stale, or ineligible evidence yields `UNRESOLVED`. The computation gives an approval requirement only. The policy remains runtime-disabled, and the existing CLI continues to run in `STUB_CONTRACT_TEST` mode. [Decision and validation handoff](../../docs/development/HANDOFF.md#s2-01-procurement-increment-2b-offline-review)
