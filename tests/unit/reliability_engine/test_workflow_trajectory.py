@@ -1902,7 +1902,8 @@ def test_partial_trace_continuity_and_structural_discontinuity() -> None:
 def test_p2_1_tool_call_validation_reference_resolution() -> None:
     """PR #59 P2-1: Unresolved, missing/empty, or duplicate validation references fail closed."""
     # 1. Missing/empty/non-string validation_id on tool_call -> MISSING_TOOL_CALL_VALIDATION_ID.
-    for bad_val_id in (None, "", "   ", 123, []):
+    bad_validation_ids: tuple[object, ...] = (None, "", "   ", 123, [])
+    for bad_val_id in bad_validation_ids:
         trace = _valid_synthetic_complete_trace()
         trace["events"][5]["attributes"]["validation_id"] = bad_val_id
         outcome = evaluate_workflow_trajectory(trace)
