@@ -857,3 +857,207 @@ def test_f5_canonical_examples_pass_spec_walkthrough_validation() -> None:
         validator._validate_walkthrough(1, envelope)
         assert validator.failures == [], f"{label} walkthrough failures: {validator.failures}"
         assert sum(validator.counts.values()) > 0
+
+
+def test_f1a_finalized_completion_timestamp_lock_and_replay() -> None:
+    from trustops_platform.application import IngestTraceUseCase
+    from trustops_platform.domain import ApplicationRecord, IngestionOutcome, TraceRecord
+    from trustops_platform.ports import ApplicationRepository, TraceRepository
+    from trustops_sdk.context import TraceContext
+
+    ctx = TraceContext(
+        trace_id="tr_f1a_ts_lock",
+        application_id="procurement-agent",
+        application_type="agent",
+        environment="test",
+        started_at="2026-11-20T10:00:00.000Z",
+        request={"request_id": "req_f1a", "request_revision": "rev_1", "user_query": "Test"},
+    )
+    ctx.emit_agent_state(
+        step_name="state_request_captured",
+        actor="procurement_agent",
+        attributes={
+            "state_revision_id": "s1",
+            "from_app_state": None,
+            "to_app_state": "REQUEST_CAPTURED",
+            "policy_stage": "PRE_APPROVAL",
+            "transition_reason": "captured",
+        },
+    )
+    finalized_ts = "2026-11-20T10:00:05.000Z"
+    other_ts = "2026-11-20T10:00:09.000Z"
+    env1 = ctx.finish(
+        execution_status="COMPLETED",
+        completed_at=finalized_ts,
+        last_app_state="COMPLETION",
+    )
+    assert env1["completed_at"] == finalized_ts
+    assert env1["total_latency_ms"] == 5000
+
+    # 1. Repeated serialization preserves exact finalized completed_at and total_latency_ms
+    env2 = ctx.to_envelope()
+    assert env2["completed_at"] == finalized_ts
+    assert env2["total_latency_ms"] == 5000
+
+    # 2. Identical timestamp override succeeds harmlessly
+    env3 = ctx.to_envelope(completed_at=finalized_ts)
+    env4 = ctx.finish(execution_status="COMPLETED", completed_at=finalized_ts)
+    assert env3["completed_at"] == finalized_ts
+    assert env4["completed_at"] == finalized_ts
+
+    # 3. Conflicting timestamp override raises ValueError and never mutates ctx
+    with pytest.raises(ValueError, match="completed_at"):
+        ctx.to_envelope(completed_at=other_ts)
+    with pytest.raises(ValueError, match="completed_at"):
+        ctx.finish(execution_status="COMPLETED", completed_at=other_ts)
+    assert ctx.completed_at == finalized_ts
+    assert ctx.to_envelope()["completed_at"] == finalized_ts
+
+    # 4. Idempotent replay through IngestTraceUseCase after rejected override
+    class _MemAppRepo(ApplicationRepository):
+        def register_application(self, application: ApplicationRecord) -> ApplicationRecord:
+            return application
+
+        def get_application(self, application_id: str) -> ApplicationRecord | None:
+            return ApplicationRecord(application_id, "agent", "Proc", "apps")
+
+        def list_applications(self) -> tuple[ApplicationRecord, ...]:
+            return ()
+
+        def register_version(self, entry: Any) -> Any:
+            return entry
+
+        def list_versions(self, application_id: str, *, artifact_kind: str | None = None) -> Any:
+            return ()
+
+    class _MemTraceRepo(TraceRepository):
+        def __init__(self) -> None:
+            self.traces: dict[str, TraceRecord] = {}
+
+        def ingest_trace_atomic(self, trace: TraceRecord) -> IngestionOutcome:
+            assert trace.envelope_sha256 is not None
+            existing = self.traces.get(trace.trace_id)
+            if existing is not None:
+                assert existing.envelope_sha256 == trace.envelope_sha256
+                return IngestionOutcome(
+                    status="IDEMPOTENT_REPLAY_ACCEPTED",
+                    trace_id=trace.trace_id,
+                    envelope_sha256=existing.envelope_sha256,
+                )
+            self.traces[trace.trace_id] = trace
+            return IngestionOutcome(
+                status="CREATED",
+                trace_id=trace.trace_id,
+                envelope_sha256=trace.envelope_sha256,
+            )
+
+        def get_trace(self, trace_id: str, *, projection: Any = "ui_detail") -> Any:
+            return self.traces.get(trace_id)
+
+        def list_traces(self, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def record_quarantine_reject(self, reject: Any) -> None:
+            pass
+
+        def consume_dispatch_claim_atomic(self, **kwargs: Any) -> bool:
+            return True
+
+    class _MemUoW:
+        def __init__(self, a: _MemAppRepo, t: _MemTraceRepo) -> None:
+            self.applications = a
+            self.traces = t
+
+        def __enter__(self) -> _MemUoW:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def commit(self) -> None:
+            pass
+
+        def rollback(self) -> None:
+            pass
+
+    app_repo, trace_repo = _MemAppRepo(), _MemTraceRepo()
+    use_case = IngestTraceUseCase(lambda: _MemUoW(app_repo, trace_repo))
+    out1 = use_case.execute(ctx.to_envelope())
+    assert out1.status == "CREATED"
+    with pytest.raises(ValueError, match="completed_at"):
+        ctx.to_envelope(completed_at=other_ts)
+    out2 = use_case.execute(ctx.to_envelope())
+    assert out2.status == "IDEMPOTENT_REPLAY_ACCEPTED"
+
+
+def test_f1b_auto_submit_preserves_application_exception_on_export_failure() -> None:
+    cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="procurement-agent",
+        application_type="agent",
+        environment="test",
+    )
+
+    # 1. App raises ValueError + export returns 201 -> ValueError propagates, RUNTIME_ERROR submitted
+    calls_1: list[dict[str, Any]] = []
+
+    def ok_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        calls_1.append(body)
+        return httpx.Response(
+            201,
+            json={"status": "CREATED", "trace_id": body["trace_id"], "envelope_sha256": "a" * 64},
+        )
+
+    with TrustOpsClient(cfg, transport=httpx.MockTransport(ok_handler)) as client:
+        with pytest.raises(ValueError, match="app_boom_201"):
+            with client.start_trace(
+                trace_id="tr_f1b_201",
+                request={"request_id": "req_1", "user_query": "Fail"},
+                auto_submit=True,
+            ) as ctx:
+                raise ValueError("app_boom_201")
+        assert len(calls_1) == 1
+        assert calls_1[0]["execution_status"] == "RUNTIME_ERROR"
+        assert ctx.last_export_error is None
+        assert client.last_auto_submit_error is None
+
+    # 2. App raises ValueError + export returns 503 -> ValueError remains primary, 1 attempt only
+    calls_2: list[dict[str, Any]] = []
+
+    def fail_503_handler(req: httpx.Request) -> httpx.Response:
+        calls_2.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(503, json={"detail": "service unavailable"})
+
+    with TrustOpsClient(cfg, transport=httpx.MockTransport(fail_503_handler)) as client:
+        with pytest.raises(ValueError, match="app_boom_503") as exc_info:
+            with client.start_trace(
+                trace_id="tr_f1b_503",
+                request={"request_id": "req_2", "user_query": "Fail"},
+                auto_submit=True,
+            ) as ctx:
+                raise ValueError("app_boom_503")
+
+        assert len(calls_2) == 1
+        assert isinstance(ctx.last_export_error, HttpExportError)
+        assert ctx.last_export_error.status_code == 503
+        assert client.last_auto_submit_error is ctx.last_export_error
+        assert any("auto_submit export failed" in note for note in exc_info.value.__notes__)
+
+    # 3. Normal exit + export returns 503 -> HttpExportError raised explicitly, 1 attempt only
+    calls_3: list[dict[str, Any]] = []
+
+    def fail_503_normal_handler(req: httpx.Request) -> httpx.Response:
+        calls_3.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(503, json={"detail": "service unavailable"})
+
+    with TrustOpsClient(cfg, transport=httpx.MockTransport(fail_503_normal_handler)) as client:
+        with pytest.raises(HttpExportError) as http_exc:
+            with client.start_trace(
+                trace_id="tr_f1b_normal_503",
+                request={"request_id": "req_3", "user_query": "Normal"},
+                auto_submit=True,
+            ):
+                pass
+        assert http_exc.value.status_code == 503
+        assert len(calls_3) == 1

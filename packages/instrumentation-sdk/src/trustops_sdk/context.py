@@ -136,6 +136,7 @@ class TraceContext:
             copy.deepcopy(scenario_metadata) if scenario_metadata is not None else None
         )
         self._finalized: bool = False
+        self.last_export_error: BaseException | None = None
         self.emitter = EventEmitter(self.trace_id)
 
     @property
@@ -411,7 +412,7 @@ class TraceContext:
                     f"TraceContext is already finalized with last_rag_stage="
                     f"{self.last_rag_stage!r}; cannot re-finalize with {last_rag_stage!r}."
                 )
-            return self.to_envelope()
+            return self.to_envelope(completed_at=completed_at)
 
         envelope = self.to_envelope(
             execution_status=execution_status,
@@ -461,6 +462,11 @@ class TraceContext:
                     f"TraceContext is already finalized with last_rag_stage="
                     f"{self.last_rag_stage!r}; cannot override with {last_rag_stage!r}."
                 )
+            if completed_at is not None and completed_at != self.completed_at:
+                raise ValueError(
+                    f"TraceContext is already finalized with completed_at="
+                    f"{self.completed_at!r}; cannot override with {completed_at!r}."
+                )
 
         end_ts = completed_at or self.completed_at or utc_now_iso()
         start_dt = _parse_utc(self.started_at)
@@ -468,7 +474,8 @@ class TraceContext:
         if end_dt < start_dt:
             end_ts = self.started_at
             end_dt = start_dt
-        self.completed_at = end_ts
+        if not self._finalized:
+            self.completed_at = end_ts
         total_latency_ms = max(0, int((end_dt - start_dt).total_seconds() * 1000))
 
         final_status = execution_status or self.execution_status

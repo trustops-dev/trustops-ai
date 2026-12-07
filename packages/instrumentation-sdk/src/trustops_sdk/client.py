@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
@@ -14,6 +15,8 @@ from .redaction import redact_sensitive_fields
 
 if TYPE_CHECKING:
     import httpx
+
+logger = logging.getLogger(__name__)
 
 
 class PolicyBindingMismatchError(ValueError):
@@ -39,6 +42,7 @@ class TrustOpsClient:
             transport=transport,
         )
         self._jsonl_exporter = jsonl_exporter
+        self.last_auto_submit_error: BaseException | None = None
 
     def __enter__(self) -> TrustOpsClient:
         """Enter context manager returning this client instance."""
@@ -84,20 +88,34 @@ class TrustOpsClient:
             is_partial_walkthrough=is_partial_walkthrough,
             trace_id=trace_id,
         )
-        exc_raised = False
+        app_exc: BaseException | None = None
+        self.last_auto_submit_error = None
         try:
             yield ctx
-        except BaseException:
-            exc_raised = True
+        except BaseException as exc:
+            app_exc = exc
             raise
         finally:
             if auto_submit:
-                if ctx.is_finalized:
-                    self.submit_trace(ctx)
-                elif exc_raised:
-                    self.submit_trace(ctx, execution_status=exception_execution_status)
+                target_status = (
+                    None
+                    if ctx.is_finalized
+                    else (exception_execution_status if app_exc is not None else execution_status)
+                )
+                if app_exc is not None:
+                    try:
+                        self.submit_trace(ctx, execution_status=target_status)
+                    except Exception as export_exc:
+                        ctx.last_export_error = export_exc
+                        self.last_auto_submit_error = export_exc
+                        logger.warning(
+                            "TrustOps auto_submit export failed while propagating application exception: %s",
+                            export_exc,
+                        )
+                        if hasattr(app_exc, "add_note"):
+                            app_exc.add_note(f"TrustOps auto_submit export failed: {export_exc}")
                 else:
-                    self.submit_trace(ctx, execution_status=execution_status)
+                    self.submit_trace(ctx, execution_status=target_status)
 
     def redact_envelope(self, trace_envelope: dict[str, Any]) -> dict[str, Any]:
         """Apply configured sensitive-field redaction to a trace envelope."""
