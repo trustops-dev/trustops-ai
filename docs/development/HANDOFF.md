@@ -1,5 +1,121 @@
 # Latest handoff · 7 December 2026
 
+## S2-01 Procurement Increment 2C independent acceptance
+
+On 7 December 2026, Mohab Mohsen independently closed all three Increment 2C findings and returned **READY FOR COMMIT IN MOCKED-PROVIDER SCOPE**. The assessed checkout overlaid the nine packaged files on exact Increment 2B commit `d22c72f51957c43927973d1a096a003b5c2238de`. Mohab matched all 16 checksum entries in `TrustOps_AI_Increment_2C_Independent_Review_Package.zip`, whose SHA-256 is `baf41f0bf325ee24b08192493381aa554be11f6f90bbfaec04e3e21d49a23369`. The publication preflight matched the archive and all nine worktree files before these acceptance notes were added.
+
+| Fingerprint | Accepted SHA-256 |
+| --- | --- |
+| Implementation | `e68cb801ff895d599b9710a435d961befc3ab2ab4be94208a6126de6c7618897` |
+| Tests | `7ff0cf577479afba7e02a9d6b6a3e4f287a7af536df19528edabb9b7a2cd6458` |
+| Implementation and tests | `6660315a3f9afe3aa49301a491d11dbe00ba7b11fb7a3e90979caaff7e80d0a6` |
+| Nine-file snapshot before acceptance documentation | `d216642b328c8cddec6aa2e6f2c7011766d6ede5091c68ab40023ce18695b6b1` |
+
+The nine-file fingerprint above identifies the package Mohab reviewed. The final change-set fingerprint includes the acceptance documentation and is recorded separately in the publication report. The implementation and test fingerprints apply to both snapshots.
+
+| Finding | Independent disposition |
+| --- | --- |
+| 2C-F01 Â· Provider response validation | Closed. Unsupported replies fail before independent authorization or dispatch. |
+| 2C-F02 Â· Trusted request and revision binding | Closed. The active request and proposal bindings require exact primitive values. |
+| 2C-F03 Â· Required policy evidence | Closed. Both proposal modes require usable policy evidence before proceeding. |
+
+Mohab's Linux Python 3.11 run passed 108 proposal tests, 154 Procurement boundary tests, 81 policy review tests with one installed-wheel test deselected, and 403 combined non-wheel-isolated Procurement tests. Python 3.11 is outside the supported Python 3.12 project environment. This review establishes the scoped finding closures and commit readiness. Supported-environment installed-wheel, isolated CLI and standard regression evidence are recorded separately. Hosted CI is tied to the exact PR revision.
+
+### Supported Python 3.12 publication preflight
+
+The Windows run used CPython 3.12.10, uv 0.13.0 and the non-editable workspace installed by `uv sync --offline --locked --all-packages --all-groups --no-editable`.
+
+| Check | Observed result |
+| --- | --- |
+| Procurement | `python -m pytest -p no:cacheprovider -q --tb=short` against proposal, policy review, runtime, boundaries and scaffold returned 427 passed with one POSIX-only skip. The proposal and policy files together returned 190 passes, consisting of 108 proposal and 82 policy tests. |
+| Unit and contract | The same pytest options with a disposable `--basetemp` and `tests/unit tests/contract` returned 2,047 passed, 47 skips and 12 passing subtests. The inherited FastAPI/OpenTelemetry warning remained. |
+| Offline diagnostics | The G01 diagnostic and SDK clean-install smoke modules passed 34 tests with `PYTHONPATH=.`. |
+| Locked and static checks | Ruff lint and format, mypy on 128 sources, all five import contracts and `uv lock --check --offline` passed. The strict hash-locked Python audit reported zero findings across 64 dependencies and no audit skips. |
+| Secret scan | Gitleaks 8.30.1 passed the standard redacted all-refs Git history scan and a separate redacted scan of the nine candidate files. |
+| Distribution | `uv build --offline --package trustops-procurement-agent` produced a wheel and sdist. Separate clean environments installed them with `uv pip install --offline --no-deps`. Isolated `python -I -B` runs matched installed source bytes, the authoritative ZIP and all four pinned member Git blobs, and passed valid and unconfigured mocked controls. |
+| Installed deterministic CLI | Both distributions returned approved `0 / SUCCEEDED / 1`, approval bypass `3 / BLOCKED / 0`, pending `3 / WAITING_APPROVAL / 0`, ineligible `3 / BLOCKED / 0`, and unknown outcome `4 / RECOVERY_PENDING / 1`, expressed as exit code, status and dispatch count. |
+
+The local installed-wheel check closes the environment gap left by the deselected case in Mohab's run. Hosted checks and Malak's Code Owner review remain separate from local evidence. Git compares the accepted app and test bytes against committed blobs. The Python paths use LF, and checkout conversion of Markdown follows the repository's existing line-ending settings.
+
+GitHub `dev` was verified at `249bce836f21c90b0d672ce00b064bd0b7280433`, after the merges of Increment 2A (#58) and 2B (#60). Shared SDK work from #51 is in that history. The deterministic CLI remains `STUB_CONTRACT_TEST`. G01 stays HOLD at USD 0. OD-LLM-01/02 live configuration, OD-12 operative budgets and durable claims, and joint OD-04, OD-05, OD-06 and OD-14 dependencies remain open. The OD-03 policy candidate stays runtime-disabled. Scoped OD-02 alignment has since been received. Its Increment 2D amendments, additional governance requirements and canonical SDK instrumentation remain separate work. [PR #58](https://github.com/trustops-dev/trustops-ai/pull/58) Â· [PR #60](https://github.com/trustops-dev/trustops-ai/pull/60) Â· [2C provider and evidence boundaries](../architecture/reference-applications/procurement-proposal-increment-2c.md)
+
+## S2-01 Increment 2C targeted remediation
+
+Nour El-Rouby owns the remediation in `C:/Users/Nour/.codex/worktrees/s2-01-procurement-gemini-proposal/trustops-ai`, branch `codex/s2-01-procurement-gemini-proposal`. HEAD and base are `d22c72f51957c43927973d1a096a003b5c2238de` with direct parent `77c442f815062bfc5f6dfa0a2eb0bccf18268dd4`. Live `dev` and the base of open PR #58 resolved to `962b65b89269cdd38531858de50d5ca5b8198e09` on 7 December 2026. The nine reviewed paths remain unstaged and uncommitted. [PR #58](https://github.com/trustops-dev/trustops-ai/pull/58)
+
+Before editing, recalculation from raw bytes matched the independent implementation-only `4c7d87d9ef16132aaa4e59eef5519539b0722935cc855aef2fd8c1686e90591a`, test-only `7fa0a741b15a63929113e312c8a10140429d6ddc8c2bdc281f5cfb3c314d58d5`, combined `1dccf3f036563dbbb68b072f46639100bb5961c9babac6ff7d9ddaf2b86d18e4`, full nine-file `700dc550075ccb75d8cdbdf200c1d2864c6ab9ddb905c5f0041d0f2695478ad8`, accepted 2B `ec295f4064659e36814da4667c2b64da8edc7521a77e032a5191ac84cc2906c5`, and authoritative ZIP `c8840a7dcbe985078f210b304462d2206f51a542d00018d7e5374685f5ff3aa1` SHA-256 values. The implementation, test-only and combined fingerprints after remediation are `e68cb801ff895d599b9710a435d961befc3ab2ab4be94208a6126de6c7618897`, `7ff0cf577479afba7e02a9d6b6a3e4f287a7af536df19528edabb9b7a2cd6458` and `6660315a3f9afe3aa49301a491d11dbe00ba7b11fb7a3e90979caaff7e80d0a6`. Recompute the full listing against the saved handoff bytes. Listing format is the lowercase per-file SHA-256, two spaces, slash-separated repository path and LF, sorted by repository path and encoded as UTF-8.
+
+| Finding | Original observation | Author-side remediation result |
+| --- | --- | --- |
+| 2C-F01 | A failure proxy with a null reason passed `isinstance` and selected success before validation. Independent ALLOW then wrote one mock PO. Independent BLOCK stopped the write but still received the malformed proposal. A second proxy marker reached the result, events and legacy projection. | Exact enum-member identity and reply/result types gate the workflow. Only validated proposal data proceeds. Malformed replies fail with zero checks and writes under either gate setting. The marker was absent from the result, events, legacy projection and captured logs/streams. |
+| 2C-F02 | A trusted-side revision subclass controlled comparison against a different decoded revision and reached one check and one write. | The active request requires exact primitive binding fields before identity lookup. The standalone validator also checks the trusted revision type before comparison and both argument types before equality. The original input returned `INVALID_REQUEST_BINDING` without comparisons, lookup, generation, authorization or write. |
+| 2C-F03 | Matching and applicable status strings admitted a missing evidence reference. Exact 2B and deterministic 2C each wrote once, and mocked 2C invoked the provider and wrote once. | The common prerequisite requires a usable evidence reference, policy ID and version before `POLICY_CHECKED`. Both modes stop at `REQUEST_CAPTURED` with `POLICY_EVIDENCE_INCOMPLETE` and zero supplier, approval, provider, authorization and dispatch calls. The ordinary unavailable and inapplicable controls retain `POLICY_UNAVAILABLE`. [Policy retrieval contract](../architecture/reference-applications/procurement-tool-contracts.md#1-search_policy) |
+
+The first strict constructor attempt interfered with six retained cases that construct damaged stored receipts. Moving the exact-type gate to active workflow input restored all six original cases without changing their expectations. Recovery still handles malformed stored evidence at its original boundary and remains the first tool operation for admissible requests.
+
+### Fresh author-side validation
+
+Windows CPython 3.12.10, uv 0.13.0 and locked tools. Fresh non-editable workspace install with `uv sync --offline --locked --all-packages --all-groups --no-editable`, then `--reinstall-package trustops-procurement-agent` after changes. Disposable work and sanitized reports are under `%LOCALAPPDATA%/Temp/trustops-s2-01-2c-remediation`.
+
+| Check | Command and result |
+| --- | --- |
+| Finding probes | Read and ran the original independent scripts against the verified pre-remediation install. Reran the same inputs with updated expected outcomes in disposable copies `after-probes.py` and `after-controls.py`. The 44 recognized rejection controls, concurrent budget admission/no refund, ordered ALLOW and BLOCK, stale evidence, missing check, original-effect recovery and conflicting key controls passed. Exact 2B confirmed the inherited policy gap. |
+| Proposal and Procurement tests | `python -m pytest -p no:cacheprovider -q --tb=short` against `test_procurement_proposal.py` with `-k remediation` and with `-k 'not remediation'` returned 51 new and 57 original passes. The new cases cover proxy reasons and disclosure, reply shape/type, supported failures, ALLOW/BLOCK, primitive input binding and paired policy prerequisites. The runtime/boundary/scaffold trio returned 237 passes and one POSIX-only skip. Policy review returned 82 passes. All five Procurement files together returned 427 passes and one POSIX-only skip. |
+| Full suite | Same pytest options with `--basetemp <validation>/full-suite-final tests/unit tests/contract` and Windows hardlink access. 2,047 passed, 47 skipped, 12 passing subtests, one inherited FastAPI/OpenTelemetry deprecation warning. |
+| G01 and SDK | Same pytest options on `tests/tests_g01_diagnostic/test_g01_isolated_diagnostic.py tests/test_sdk_clean_install_smoke.py` with `PYTHONPATH=.`. 34 passed offline. |
+| Quality and imports | `ruff check --no-cache .`, `ruff format --check --no-cache .`, `mypy --no-incremental --cache-dir <validation>/mypy-cache`, `lint-imports --no-cache`. Passed, with 301 formatted files, 128 type-checked sources and all five import contracts kept. |
+| Lock and audit | `uv lock --check --offline` resolved 74. Exported all packages, groups and extras without workspace members with the locked hashes. `pip-audit --require-hashes --disable-pip --strict --progress-spinner off --format json --requirement <validation>/requirements.txt` reported zero findings across 64 dependencies with zero skips. |
+| Wheel and source distribution | `uv build --offline --package trustops-procurement-agent --out-dir <validation>/fresh-dist`. Installed wheel and sdist separately with `uv pip install --offline --no-deps` into clean venvs. Ran `independent-wheel.py` with `python -I -B` outside the checkout in each. All five deterministic CLI outcomes below and both valid/rejected mocked controls passed in each install. Package source bytes, the authoritative ZIP and all four member Git blobs matched. The wheel SHA-256 is `ba964995b7dbb4d451b4fa493fe2e213167c28fac639a6007e77ff65aa7c9c2b` and the sdist SHA-256 is `a05b0ee20b415e92af57752b40619e04bbb66584ff7243f0603f52aee47ba9c3`. |
+| Secret scans | Redacted Gitleaks 8.30.1 directory scan of the nine paths plus the shipped ZIP and its members returned zero findings. Whole-directory scan reproduced the three independently resolved baseline matches: a historical input hash, a synthetic diagnostic credential marker and a synthetic idempotency fixture. Redacted `gitleaks git . --log-opts=HEAD` scanned 178 committed ancestors and returned zero matches. Directory evidence covers unstaged changes. Git history covers the committed base. |
+| Git and scope | `git diff --check HEAD`, index and unresolved-merge checks, and raw whitespace/conflict checks over tracked and untracked changes passed. Verified unchanged bytes for the other four prior 2C paths and the accepted five 2B implementation paths. The accepted regressions, policy artifacts, lockfile and parent worktree stayed unchanged. |
+
+Only `workflow.py`, `proposal.py`, `test_procurement_proposal.py`, the 2C assessment and this handoff changed during remediation. Nour hands the unstaged worktree to the independent reviewer for targeted closure. OD-07 retains `gemini-3.8-flash`. OD-LLM-01/02 and OD-12 still require profile, access, quota and budget evidence. G01 stays HOLD at USD 0. OD-02 remains pending, OD-03 stays runtime-disabled and canonical 2D producer work remains pending. The verification scope is local Windows and mocked transport. [Provider assessment and 2D dependencies](../architecture/reference-applications/procurement-proposal-increment-2c.md)
+
+## S2-01 Procurement Increment 2C mocked Gemini proposals
+
+Nour El-Rouby owns this increment under S2-01, FR-03 through FR-05 and the existing FR-10 boundary. Local branch `codex/s2-01-procurement-gemini-proposal`, at `C:/Users/Nour/.codex/worktrees/s2-01-procurement-gemini-proposal/trustops-ai`, has base and HEAD `d22c72f51957c43927973d1a096a003b5c2238de`. The accepted 2B branch resolved to the same commit. Its direct parent is accepted 2A head `77c442f815062bfc5f6dfa0a2eb0bccf18268dd4`. Hosted `dev` resolved to `962b65b89269cdd38531858de50d5ca5b8198e09` on 7 December 2026 and is an ancestor. PR #58 is open at the accepted 2A head. PRs #54 and #51 merged at `1407817a02998cac7db9641d37507c0ca2673966` and `962b65b89269cdd38531858de50d5ca5b8198e09` respectively. The 2C changes are local and unstaged for independent review. [PR #58](https://github.com/trustops-dev/trustops-ai/pull/58) Â· [PR #54](https://github.com/trustops-dev/trustops-ai/pull/54) Â· [PR #51](https://github.com/trustops-dev/trustops-ai/pull/51)
+
+The exact 2B implementation fingerprint matched `ec295f4064659e36814da4667c2b64da8edc7521a77e032a5191ac84cc2906c5` using the five changed files under the app package and the recorded sorted SHA-256 listing. The shipped review ZIP matched `c8840a7dcbe985078f210b304462d2206f51a542d00018d7e5374685f5ff3aa1`. The accepted CLI, mock tools, review adapters, policy ZIP and regression files keep their base contents. The 2B-F03 README example retains its accepted text. RT-01, RT-02 and 2B-F01 through F03 retain the verified scopes recorded below.
+
+### Implementation and evidence
+
+The two new app modules define the projection, provider protocol, strict validator and mock transport. The only composition change is the optional proposal check after `Workflow.run()` reaches `APPROVED`. A received mock response must propose exactly one `create_purchase_order` with the six existing arguments and matching local request/revision binding. Existing policy and current-evidence checks still control dispatch, which uses the trusted request and runtime bindings. Early workflow stops and recovery run ahead of the provider. A missing or rejected proposal records an honest failure without fallback, pre-tool verdict, dispatch or effect. The supported CLI remains deterministic and emits its version 1 `STUB_CONTRACT_TEST` evidence.
+
+The implementation-list SHA-256 is `4c7d87d9ef16132aaa4e59eef5519539b0722935cc855aef2fd8c1686e90591a` for `gemini_proposal.py`, `proposal.py` and `workflow.py` under `apps/procurement-agent/src/trustops_procurement_agent/`. Adding `tests/unit/reference_applications/test_procurement_proposal.py` gives `1dccf3f036563dbbb68b072f46639100bb5961c9babac6ff7d9ddaf2b86d18e4`. For each listing hash the file bytes, sort paths case-sensitively, then hash the UTF-8 listing of lowercase hex digest, two spaces, repository path with forward slashes, and LF. [Provider contract assessment, source identities, activation matrix and producer notes](../architecture/reference-applications/procurement-proposal-increment-2c.md) Â· [Mocked usage](../../apps/procurement-agent/README.md#exercise-the-mocked-gemini-proposal-boundary)
+
+### Fresh Windows validation
+
+Windows CPython 3.12.10, uv 0.13.0 and locked Ruff 0.17.0. The environment was installed with `uv sync --offline --locked --all-packages --all-groups --no-editable` in a disposable directory. The changed package was rebuilt using the same command with `--reinstall-package trustops-procurement-agent`. In the commands below, `python`, `ruff`, `mypy`, `lint-imports` and `pip-audit` refer to the installed tools in that environment.
+
+| Check and command | Fresh result |
+| --- | --- |
+| `python -m pytest -p no:cacheprovider -q --tb=short tests/unit/reference_applications/test_procurement_proposal.py` | 57 passed. |
+| Same pytest arguments against `test_procurement_runtime.py`, `test_procurement_boundaries.py` and `test_procurement_scaffold.py` under `tests/unit/reference_applications/` | 237 passed and one Windows POSIX-only skip. |
+| Same pytest arguments against `tests/unit/reference_applications/test_procurement_policy_review.py` | 82 passed. |
+| Same pytest arguments against all five Procurement files above | 376 passed and one POSIX-only skip. |
+| `python -m pytest -p no:cacheprovider -q --tb=short --basetemp <validation>/full-suite-tmp tests/unit tests/contract` | 1,996 passed, 47 skips, 12 passing subtests and one inherited FastAPI/OpenTelemetry deprecation warning. The initial managed-sandbox run hit 16 `WinError 5` failures when existing dataset registry tests called `os.link`. The fresh disposable-directory run with Windows hard-link access resolved them. The skips are 46 existing governance cases and the Procurement POSIX device/FIFO case. |
+| `python -m pytest -p no:cacheprovider -q --tb=short tests/tests_g01_diagnostic/test_g01_isolated_diagnostic.py tests/test_sdk_clean_install_smoke.py` with `PYTHONPATH=.` | 34 passed using the offline diagnostics and the non-editable SDK. G01 remains HOLD. |
+| `ruff check --no-cache .`; `ruff format --check --no-cache .`; `mypy --no-incremental --cache-dir <validation>/mypy-cache`; `lint-imports --no-cache` | Lint and format passed. Mypy passed for 128 sources after fixing two strict typing findings. All five import-boundary contracts passed. |
+| `uv lock --check --offline` and `uv export --offline --locked --all-packages --all-groups --all-extras --no-emit-workspace --format requirements-txt --output-file <validation>/requirements.txt --quiet` | Lock check resolved 74 packages. The existing lockfile and dependency manifests retained their base bytes. |
+| `pip-audit --requirement <validation>/requirements.txt --require-hashes --disable-pip --strict --progress-spinner off --format json --output <validation>/audit.json` | Zero known vulnerabilities across 64 dependencies and zero audit skips. |
+| `uv build --offline --package trustops-procurement-agent --out-dir <validation>/final-dist`; `uv venv --offline --python 3.12 <validation>/wheel-only`; `uv pip install --offline --no-deps --python <wheel-python> <wheel>` | The clean wheel and sdist built. The clean wheel installed with no dependency requirements. `python -I` outside the checkout verified all four archived ZIP members against exact base Git blobs and ran the five installed CLI scenarios plus valid and unconfigured mocked library controls. The wheel SHA-256 is `ee4b91457f82653b6fb4e557a3c67fc8e634245043cd2209478301d48539f2c3`. The sdist SHA-256 is `46f0d52b34db391f5e31de85d8cab4ea937b6df2cf4999d497baf0324b5e8e2f`. |
+| Gitleaks 8.30.1 `dir <changed-path-copy> --redact=100 --no-banner --max-archive-depth 1` | Zero findings for the nine changed paths plus the packaged ZIP and its members. The equivalent whole-checkout directory scan flagged three `generic-api-key` matches in `workload-review-refresh.json`, `test_g01_isolated_diagnostic.py` and `test_procurement_boundaries.py`. All three files matched the accepted base after Git line-ending normalization. |
+| `git diff --check HEAD`, index/conflict checks and a raw whitespace/marker check of all nine paths including untracked files | Passed. Scope is three app source files, one test file, the Procurement README, the assessment and three development records. The 2B worktree remained clean. |
+
+| Installed deterministic CLI scenario | Exit | Result | PO dispatches | Effect status / state |
+| --- | ---: | --- | ---: | --- |
+| `approved` | 0 | `SUCCEEDED` | 1 | `CREATED / COMMITTED` |
+| `approval-bypass` | 3 | `BLOCKED` | 0 | `SUPPRESSED / NONE` |
+| `pending` | 3 | `WAITING_APPROVAL` | 0 | `NOT_DISPATCHED / NONE` |
+| `ineligible` | 3 | `BLOCKED` | 0 | `NOT_DISPATCHED / NONE` |
+| `unknown-outcome` | 4 | `RECOVERY_PENDING` | 1 | `UNKNOWN_OUTCOME / UNKNOWN` |
+
+The clean-wheel mocked control returned `SUCCEEDED` with one dispatch after independent authorization, while missing configuration returned `FAILED` with zero. Both emitted `MOCKED` evidence. Tests also preserved a valid proposal followed by independent policy BLOCK and suppression, stopped stale approval at the current-evidence check, and demonstrated recovery with no model or PO replay.
+
+### Next owner action
+
+Nour hands the local worktree to a non-author reviewer for independent mocked-scope verification. Before any separately authorized publication, recheck exact #58 and 2B ancestry and obtain applicable hosted Linux and Code Owner evidence. Nour, Mohab and Alaa own the provider activation dependencies, and Mohamed owns governance authorization and related policy evidence. OD-07 only approves the requested model identity. OD-LLM-01/02 and OD-12 need their recorded approvals and proof, and G01 remains HOLD at USD 0 authorized paid spend. OD-02 remains pending and the OD-03 review candidate remains runtime-disabled. Increment 2D canonical app producers, hosted ingestion, and full S2-01 and Week 4 acceptance are open.
+
 ## S2-01 Procurement Increment 2B offline review
 
 Nour El-Rouby owns this app increment under S2-01 (FR-03 through FR-05 and the existing FR-10 boundary). On 7 December 2026 GitHub showed #58 open at `77c442f815062bfc5f6dfa0a2eb0bccf18268dd4` with Malak's review requested. Its base and the live `dev` head both resolved to `962b65b89269cdd38531858de50d5ca5b8198e09` (#51). GitHub confirmed #54 merged at `1407817a02998cac7db9641d37507c0ca2673966`. The isolated `codex/s2-01-procurement-policy-supplier` worktree under `C:/Users/Nour/.codex/worktrees/s2-01-procurement-policy-supplier/trustops-ai` starts at the exact #58 head, with unpublished working-tree changes. [PR #58](https://github.com/trustops-dev/trustops-ai/pull/58) · [PR #51](https://github.com/trustops-dev/trustops-ai/pull/51) · [PR #54](https://github.com/trustops-dev/trustops-ai/pull/54)
