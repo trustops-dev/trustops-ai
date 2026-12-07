@@ -1,4 +1,36 @@
-# Latest handoff · 6 December 2026
+# Latest handoff · 7 December 2026
+
+## S2-01 Increment 2A synchronization with S2-02
+
+On 7 December 2026, `codex/s2-01-procurement-runtime-assessment` merged verified `dev` at `962b65b89269cdd38531858de50d5ca5b8198e09` into accepted Procurement head `1febb6f2877ee2ab59cd2abdf860a9f90978b5a1`. Synchronization merge `209932d0635a825a0d47ada00e53786b14b21a2c` kept both parents. Before the merge, #58 was one commit ahead and thirteen behind, with six task files, 82 incoming platform files, and zero overlapping files. There were no conflicts. The standalone merge preserved the original six-file diff SHA-256 `2993e9b659564c0d173e8a4e925ceb709f04af1e64cff24bbc4aef276c03a42d` and the accepted implementation-only diff SHA-256 `37b575a360372065c3fddb8881e034b7a2d3f87e0f4c7cbc6ba0f0c55922af35`. The three implementation files, the Increment 1 workflow, and the mock tools retained their accepted bytes. RT-01 and RT-02 retain their independent closure and scope. [PR #58](https://github.com/trustops-dev/trustops-ai/pull/58)
+
+### S2-02 platform merge evidence
+
+PR #51 was accepted at `cc08c1f4894ae3e43345a4686f8a9807299f2b0d` and merged into `dev` by Nour El-Rouby at `962b65b89269cdd38531858de50d5ca5b8198e09` on 7 December 2026. The merged tree matches the accepted platform head. GitHub recorded eight passing pre-merge checks and seven passing applicable post-merge checks. Dependency review passed on the PR and skipped on the `dev` push. The SDK, FastAPI `/v1` trace and application APIs, PostgreSQL persistence, and platform test fixtures are available on `dev`. API authentication and reference-application SDK wiring are pending. [PR #51](https://github.com/trustops-dev/trustops-ai/pull/51) · [Review at accepted head](https://github.com/trustops-dev/trustops-ai/pull/51#pullrequestreview-6218395572) · [Accepted head checks](https://github.com/trustops-dev/trustops-ai/commit/cc08c1f4894ae3e43345a4686f8a9807299f2b0d/checks) · [Merged dev checks](https://github.com/trustops-dev/trustops-ai/commit/962b65b89269cdd38531858de50d5ca5b8198e09/checks)
+
+- **F1–F5 closed at the accepted head.** The corrections preserve finalized trace status, sanitize rejection and quarantine evidence, verify policy bundle and KB identity, clarify the handoff, and validate the canonical example walkthroughs. Follow-up F1-A protects the finalized completion timestamp across replay. F1-B preserves the application exception if automatic export fails. The subsequent disclosure fix limits automatic warning logs and exception notes to safe metadata, including exception type and HTTP status where available. Full export details are available through explicit error inspection. [F1–F5 remediation](https://github.com/trustops-dev/trustops-ai/commit/996a65c8b6b83a447ed1675fd976804c483ffd9c) · [Lifecycle follow-ups](https://github.com/trustops-dev/trustops-ai/commit/92ba283b7c3b65e12f78ecbe2a1a1bd5a204c6e8) · [Diagnostic disclosure fix](https://github.com/trustops-dev/trustops-ai/commit/cc08c1f4894ae3e43345a4686f8a9807299f2b0d)
+- **Concurrent ingestion passed on hosted PostgreSQL 17.** Six simultaneous identical requests for one trace ID produced one HTTP 201 and five idempotent HTTP 200 responses. Two conflicting requests for one trace ID produced one HTTP 201 and one HTTP 409. Each case asserted one persisted trace and two event rows. The merged-`dev` PostgreSQL job passed all 26 cases, including the concurrency case and SDK-to-API-to-database test fixture. [Post-merge PostgreSQL job](https://github.com/trustops-dev/trustops-ai/actions/runs/47787465579/job/146521129750) · [Concurrency test](../../tests/integration/test_api_vertical_slice_postgres.py)
+- **Administrative follow-up.** PR #51's description still contains the default template prompts. The hosted evidence and the platform handoff support the scoped merge record. Completing the PR description is nonblocking. [PR #51](https://github.com/trustops-dev/trustops-ai/pull/51) · [Platform handoff](../handover/S2_02_INTEGRATION_HANDOFF.md)
+
+### Combined validation and remaining gates
+
+The pinned non-editable workspace synchronized with `uv sync --locked --all-packages --all-groups --no-editable`. The 10 additional locked external dependencies and the expanded PostgreSQL CI test list were inherited from `dev`. The task diff introduces no dependency or CI edits.
+
+| Local Windows check | Result |
+| --- | --- |
+| Procurement runtime and existing boundary tests | 80 runtime passes, one POSIX skip, 157 existing passes. All five installed scenarios retained the accepted effect and verdict outcomes in `STUB_CONTRACT_TEST`. |
+| SDK and platform suites | 109 passed. |
+| Full unit and contract suite | 1,857 passed, 47 skipped, 12 passing subtests. One inherited FastAPI/OpenTelemetry deprecation warning. |
+| G01 diagnostic and clean SDK installation | 34 passed. Isolated non-editable SDK install and out-of-tree import passed. |
+| Ruff, mypy, import boundaries, lock integrity | Passed. 293 files formatted, 121 sources type-checked, five import contracts kept, 74 lock packages resolved. |
+| Complete locked dependency audit | 64 dependencies, zero findings, zero skips. |
+| Secret scan and Git integrity | Combined commit range reported zero leaks. The task diff passed whitespace and conflict checks. Five Markdown hard breaks in the inherited platform handoff were flagged by the old-to-new baseline whitespace check and preserved as upstream content. |
+
+The local environment lacked an approved PostgreSQL configuration. The original #58 Ubuntu run at `1febb6f2877ee2ab59cd2abdf860a9f90978b5a1` passed the POSIX device and FIFO regression. The synchronized #58 head requires its own hosted Ubuntu POSIX and PostgreSQL evidence. Malak Sayed is the intended non-author Code Owner reviewer for the new head. [Original #58 Ubuntu checks](https://github.com/trustops-dev/trustops-ai/actions/runs/47686849262/job/146200196687) · [PR #58 checks](https://github.com/trustops-dev/trustops-ai/pull/58/checks)
+
+Application-side instrumentation, canonical event mapping, SDK wiring, real governance, durable recovery, and the live two-app dashboard proof remain open. OD-04, OD-05, OD-06, OD-12, and OD-14 remain open in their recorded scopes. Full S2-01, S2-02, and Week 4 acceptance remain pending. [Decisions](../handover/DECISIONS.md) · [Open questions](../handover/OPEN_QUESTIONS.md)
+
+The entries below preserve their original review dates, test evidence, and decisions.
 
 ## S2-01 Procurement Increment 2A final verification and submission
 
