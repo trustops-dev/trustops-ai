@@ -155,6 +155,7 @@ class PreToolPolicyStubClient:
             "check_id": check_id,
             "target_proposal_id": authorization_snapshot["proposal_id"],
             "policy_bundle_version": self.policy_bundle_version,
+            "policy_kb_version": self.policy_kb_version,
             "check_mode": "STUB_CONTRACT_TEST",
             "evaluated_policies": [
                 {
