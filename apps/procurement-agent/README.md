@@ -68,7 +68,38 @@ The CLI writes JSON to stdout by default. `--output` reserves a new regular file
 
 Evidence format version `1` includes the observed state, status, reason, PO identity where confirmed, per-invocation PO dispatch count, effect status and state, and allowlisted application events. It distinguishes `CREATED`, `ALREADY_EXISTS`, `CONFIRMED_RECOVERY`, `SUPPRESSED`, `NOT_DISPATCHED`, `CONFIRMED_NO_EFFECT`, and `UNKNOWN_OUTCOME`. An unknown effect remains `UNKNOWN` with a null PO identity. The export preserves available proposal, authorization, dispatch, result, and recovery references. Idempotency keys, full requests, and internal ledger contents are excluded.
 
-`STUB_CONTRACT_TEST` is local synthetic evidence. `ONLINE_PRE_TOOL` requires the shared real governance service and its approved binding and claim contracts. Each CLI invocation has process-local state. Cross-process recovery, durable claim consumption, canonical SDK mapping, Gemini, PostgreSQL ingestion, and live dashboard integration remain separate work.
+`STUB_CONTRACT_TEST` is local synthetic evidence. `ONLINE_PRE_TOOL` requires the shared real governance service and its approved binding and claim contracts. Each CLI invocation has process-local state. Cross-process recovery, durable claim consumption, canonical SDK mapping, live Gemini, PostgreSQL ingestion, and live dashboard integration remain separate work.
+
+## Exercise the mocked Gemini proposal boundary
+
+The CLI keeps its deterministic mode. Python callers can explicitly inject `GeminiProposalProvider` when composing `Workflow` with their existing synthetic `request` and `tools`.
+
+```python
+import json
+
+from trustops_procurement_agent.gemini_proposal import GeminiProposalProvider
+from trustops_procurement_agent.proposal import ProposalContext
+from trustops_procurement_agent.trace import RecordingSink
+from trustops_procurement_agent.workflow import Workflow
+
+
+def mock_transport(*, model: str, tool: str, context: ProposalContext) -> str:
+    assert model == "gemini-3.8-flash"
+    return json.dumps(
+        {
+            "request_revision": context.request_revision,
+            "function_calls": [{"name": tool, "arguments": context.arguments()}],
+        }
+    )
+
+
+sink = RecordingSink()
+provider = GeminiProposalProvider(mock_transport, attempt_limit=1)
+workflow = Workflow(tools, sink, proposal_provider=provider)
+result = workflow.run(request, idempotency_key="example-runtime-key")
+```
+
+Inspect `sink.events` for the `proposal_provider` event labeled `MOCKED`. A valid proposal proceeds to the same independent authorization and current-evidence checks. To exercise a failure, use `GeminiProposalProvider()` for missing configuration, set an injected limit of zero, or have the mock raise `TimeoutError`. A provider failure ends before any PO dispatch and suppresses the proposal without fallback. [Contract, activation prerequisites and evidence mapping](../../docs/architecture/reference-applications/procurement-proposal-increment-2c.md)
 
 ## Source-backed offline review
 
