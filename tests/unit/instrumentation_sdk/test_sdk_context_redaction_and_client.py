@@ -1061,3 +1061,99 @@ def test_f1b_auto_submit_preserves_application_exception_on_export_failure() -> 
                 pass
         assert http_exc.value.status_code == 503
         assert len(calls_3) == 1
+
+
+def test_f1_auto_submit_export_failure_does_not_leak_response_body_to_diagnostics(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import traceback
+
+    cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="procurement-agent",
+        application_type="agent",
+        environment="test",
+    )
+    marker = "test-diag-marker-503"  # gitleaks:allow
+    request_count = 0
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+        return httpx.Response(503, json={"api_key": marker})  # gitleaks:allow
+
+    original_exc = ValueError("app-failure")
+    with caplog.at_level(logging.WARNING, logger="trustops_sdk.client"):
+        with TrustOpsClient(cfg, transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(ValueError) as exc_info:
+                with client.start_trace(
+                    trace_id="tr_diag_503",
+                    request={"request_id": "req_diag_1", "user_query": "Fail"},
+                    auto_submit=True,
+                ) as ctx:
+                    raise original_exc
+
+    assert exc_info.value is original_exc
+    assert request_count == 1
+    assert marker not in caplog.text
+    notes = getattr(exc_info.value, "__notes__", [])
+    assert all(marker not in note for note in notes)
+    formatted_tb = "".join(traceback.format_exception(exc_info.value))
+    assert marker not in formatted_tb
+    assert "exception_type=HttpExportError" in caplog.text
+    assert "http_status=503" in caplog.text
+    assert any(
+        "exception_type=HttpExportError" in note and "http_status=503" in note for note in notes
+    )
+    assert isinstance(ctx.last_export_error, HttpExportError)
+    assert ctx.last_export_error.status_code == 503
+    assert client.last_auto_submit_error is ctx.last_export_error
+
+
+def test_f1_auto_submit_transport_failure_safe_diagnostic_without_http_status(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import traceback
+
+    cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="procurement-agent",
+        application_type="agent",
+        environment="test",
+    )
+    marker = "test-transport-marker-999"  # gitleaks:allow
+    request_count = 0
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+        raise RuntimeError(f"Bearer {marker}")  # gitleaks:allow
+
+    original_exc = ValueError("app-failure")
+    with caplog.at_level(logging.WARNING, logger="trustops_sdk.client"):
+        with TrustOpsClient(cfg, transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(ValueError) as exc_info:
+                with client.start_trace(
+                    trace_id="tr_diag_transport",
+                    request={"request_id": "req_diag_2", "user_query": "Fail"},
+                    auto_submit=True,
+                ) as ctx:
+                    raise original_exc
+
+    assert exc_info.value is original_exc
+    assert request_count == 1
+    assert marker not in caplog.text
+    notes = getattr(exc_info.value, "__notes__", [])
+    assert all(marker not in note for note in notes)
+    formatted_tb = "".join(traceback.format_exception(exc_info.value))
+    assert marker not in formatted_tb
+    assert "exception_type=RuntimeError" in caplog.text
+    assert "http_status=unavailable" in caplog.text
+    assert any(
+        "exception_type=RuntimeError" in note and "http_status=unavailable" in note
+        for note in notes
+    )
+    assert isinstance(ctx.last_export_error, RuntimeError)
+    assert client.last_auto_submit_error is ctx.last_export_error

@@ -23,6 +23,18 @@ class PolicyBindingMismatchError(ValueError):
     """Raised when a policy check response does not match requested bundle/KB bindings."""
 
 
+def _format_safe_export_diagnostic(export_exc: BaseException) -> str:
+    """Build a safe diagnostic summary without interpolating raw messages or response bodies."""
+    exc_type = type(export_exc).__name__
+    status_code = getattr(export_exc, "status_code", None)
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        return (
+            f"TrustOps auto_submit export failed: "
+            f"exception_type={exc_type}, http_status={status_code}"
+        )
+    return f"TrustOps auto_submit export failed: exception_type={exc_type}, http_status=unavailable"
+
+
 class TrustOpsClient:
     """Coordinates TraceContext lifecycle, secret redaction, and trace/policy export."""
 
@@ -108,12 +120,10 @@ class TrustOpsClient:
                     except Exception as export_exc:
                         ctx.last_export_error = export_exc
                         self.last_auto_submit_error = export_exc
-                        logger.warning(
-                            "TrustOps auto_submit export failed while propagating application exception: %s",
-                            export_exc,
-                        )
+                        diagnostic = _format_safe_export_diagnostic(export_exc)
+                        logger.warning("%s", diagnostic)
                         if hasattr(app_exc, "add_note"):
-                            app_exc.add_note(f"TrustOps auto_submit export failed: {export_exc}")
+                            app_exc.add_note(diagnostic)
                 else:
                     self.submit_trace(ctx, execution_status=target_status)
 
