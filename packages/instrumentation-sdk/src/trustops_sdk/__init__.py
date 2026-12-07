@@ -1,7 +1,7 @@
 """TrustOps AI Python Instrumentation SDK package."""
 
 from . import validate_s1_01_schema_v1_11 as schema_validator
-from .client import TrustOpsClient
+from .client import PolicyBindingMismatchError, TrustOpsClient
 from .config import SdkConfig
 from .context import EventEmitter, TraceContext
 from .exporters import HttpExportError, HttpTraceExporter, JsonlTraceExporter, OTelSpanMapper
@@ -39,6 +39,7 @@ __all__ = [
     "JsonlTraceExporter",
     "OTelGenAIMapper",
     "OTelSpanMapper",
+    "PolicyBindingMismatchError",
     "PreToolPolicyStubClient",
     "ProcurementRuntimeEmitter",
     "REDACTED_PLACEHOLDER",

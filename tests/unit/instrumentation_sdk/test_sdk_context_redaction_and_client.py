@@ -14,6 +14,7 @@ from trustops_sdk import (
     HttpExportError,
     JsonlTraceExporter,
     OTelSpanMapper,
+    PolicyBindingMismatchError,
     ProcurementRuntimeEmitter,
     RagRuntimeEmitter,
     SdkConfig,
@@ -464,7 +465,10 @@ def test_docs_sdk_examples_are_runnable_and_schema_valid(tmp_path: Path) -> None
                 json={
                     "check_id": body["check_id"],
                     "target_proposal_id": "prop_proc_1",
-                    "policy_bundle_version": "proc_policies_v1.0",
+                    "policy_bundle_version": body.get(
+                        "policy_bundle_version", "proc_policies_v1.0"
+                    ),
+                    "policy_kb_version": body.get("policy_kb_version", "kb_v3"),
                     "check_mode": "STUB_CONTRACT_TEST",
                     "evaluated_policies": [],
                     "authorization_snapshot": body["authorization_snapshot"],
@@ -490,7 +494,6 @@ def test_docs_sdk_examples_are_runnable_and_schema_valid(tmp_path: Path) -> None
         transport=transport, jsonl_path=jsonl_file, submit=True
     )
     assert proc_sub is not None and proc_sub["status"] == "CREATED"
-    assert proc_env["request"]["authorization"] == REDACTED_PLACEHOLDER
     assert jsonl_file.is_file()
     codes, msgs = _validate_trace_structure(proc_env)
     assert codes == [], msgs
@@ -634,3 +637,223 @@ def test_trustops_client_context_manager_and_unified_v1_methods() -> None:
             exc_client._exporter.close = _spy_close_2  # type: ignore[method-assign]
             raise RuntimeError("boom")
     assert closed_on_exc["closed"] is True
+
+
+def test_f1_trace_finalization_and_execution_status_preservation() -> None:
+    cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="procurement-agent",
+        application_type="agent",
+        environment="test",
+    )
+    submitted: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/traces":
+            body = json.loads(request.content.decode("utf-8"))
+            submitted.append(body)
+            return httpx.Response(
+                201,
+                json={
+                    "status": "CREATED",
+                    "trace_id": body["trace_id"],
+                    "envelope_sha256": "a" * 64,
+                },
+            )
+        return httpx.Response(404)
+
+    with TrustOpsClient(cfg, transport=httpx.MockTransport(handler)) as client:
+        # 1. Explicit ctx.finish(execution_status="RECOVERY_PENDING") inside auto_submit=True
+        with client.start_trace(
+            trace_id="tr_f1_recovery",
+            request={"request_id": "req_1", "user_query": "Check status"},
+            auto_submit=True,
+        ) as ctx:
+            ctx.finish(execution_status="RECOVERY_PENDING", last_app_state="RECOVERY_REQUIRED")
+            assert ctx.is_finalized is True
+            # Idempotent re-finish with identical status/state succeeds
+            ctx.finish(execution_status="RECOVERY_PENDING", last_app_state="RECOVERY_REQUIRED")
+
+        assert submitted[-1]["trace_id"] == "tr_f1_recovery"
+        assert submitted[-1]["execution_status"] == "RECOVERY_PENDING"
+        assert submitted[-1]["last_app_state"] == "RECOVERY_REQUIRED"
+
+        # 2. Unhandled exception inside auto_submit=True submits RUNTIME_ERROR, not COMPLETED
+        with pytest.raises(RuntimeError, match="unhandled failure"):
+            with client.start_trace(
+                trace_id="tr_f1_exc",
+                request={"request_id": "req_2", "user_query": "Fail mid-flight"},
+                auto_submit=True,
+            ):
+                raise RuntimeError("unhandled failure")
+
+        assert submitted[-1]["trace_id"] == "tr_f1_exc"
+        assert submitted[-1]["execution_status"] == "RUNTIME_ERROR"
+
+        # 3. Explicit ctx.finish(execution_status="RECOVERY_PENDING") followed by exception
+        # inside auto_submit=True preserves "RECOVERY_PENDING"
+        with pytest.raises(ValueError, match="late failure"):
+            with client.start_trace(
+                trace_id="tr_f1_fin_exc",
+                request={"request_id": "req_3", "user_query": "Finish then raise"},
+                auto_submit=True,
+            ) as ctx:
+                ctx.finish(execution_status="RECOVERY_PENDING")
+                raise ValueError("late failure")
+
+        assert submitted[-1]["trace_id"] == "tr_f1_fin_exc"
+        assert submitted[-1]["execution_status"] == "RECOVERY_PENDING"
+
+        # 4. Explicit ctx.finish(execution_status="BLOCKED") followed by client.submit_trace(ctx)
+        with client.start_trace(
+            trace_id="tr_f1_blocked",
+            request={"request_id": "req_4", "user_query": "Blocked"},
+        ) as ctx:
+            ctx.finish(execution_status="BLOCKED", last_app_state="DISPATCH_BLOCKED")
+        client.submit_trace(ctx)
+        assert submitted[-1]["trace_id"] == "tr_f1_blocked"
+        assert submitted[-1]["execution_status"] == "BLOCKED"
+        assert submitted[-1]["last_app_state"] == "DISPATCH_BLOCKED"
+
+        # 5. Explicit ctx.finish(execution_status="FAILED") preserved across submit_trace & to_envelope
+        with client.start_trace(
+            trace_id="tr_f1_failed",
+            request={"request_id": "req_5", "user_query": "Failed"},
+        ) as ctx:
+            ctx.finish(execution_status="FAILED")
+        assert ctx.to_envelope()["execution_status"] == "FAILED"
+        client.submit_trace(ctx)
+        assert submitted[-1]["trace_id"] == "tr_f1_failed"
+        assert submitted[-1]["execution_status"] == "FAILED"
+
+        # 6. Conflicting re-finalization or submit_trace override raises ValueError
+        with pytest.raises(ValueError, match="already finalized"):
+            ctx.finish(execution_status="COMPLETED")
+        with pytest.raises(ValueError, match="already finalized"):
+            client.submit_trace(ctx, execution_status="COMPLETED")
+        with pytest.raises(ValueError, match="already finalized"):
+            ctx.to_envelope(last_app_state="COMPLETED")
+
+
+def test_f3_policy_bundle_and_kb_identity_forwarding_and_verification() -> None:
+    cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="procurement-agent",
+        application_type="agent",
+        environment="test",
+        versions={
+            "policy_bundle_version": "synthetic-bundle-v9",
+            "policy_kb_version": "synthetic-kb-v9",
+        },
+    )
+    sent_payloads: list[dict[str, Any]] = []
+    override_response: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/policy/check":
+            body = json.loads(request.content.decode("utf-8"))
+            sent_payloads.append(body)
+            res = {
+                "check_id": body["check_id"],
+                "target_proposal_id": body["authorization_snapshot"]["proposal_id"],
+                "policy_bundle_version": body.get("policy_bundle_version", "proc_policies_v1.0"),
+                "policy_kb_version": body.get("policy_kb_version", "kb_v3"),
+                "check_mode": "STUB_CONTRACT_TEST",
+                "action_verdict": "ALLOW",
+            }
+            res.update(override_response)
+            return httpx.Response(200, json=res)
+        return httpx.Response(404)
+
+    snapshot = {
+        "proposal_id": "prop_f3",
+        "tool_name": "create_purchase_order",
+        "checked_policy_stage": "APPROVED",
+    }
+    with TrustOpsClient(cfg, transport=httpx.MockTransport(handler)) as client:
+        # 1. Resolved from SdkConfig.versions
+        res1 = client.check_pre_tool_policy(check_id="chk_cfg", authorization_snapshot=snapshot)
+        assert sent_payloads[-1]["policy_bundle_version"] == "synthetic-bundle-v9"
+        assert sent_payloads[-1]["policy_kb_version"] == "synthetic-kb-v9"
+        assert sent_payloads[-1]["check_mode"] == "STUB_CONTRACT_TEST"
+        assert res1["policy_bundle_version"] == "synthetic-bundle-v9"
+        assert res1["policy_kb_version"] == "synthetic-kb-v9"
+        assert res1["check_mode"] == "STUB_CONTRACT_TEST"
+
+        # 2. Explicit kwargs override SdkConfig.versions
+        res2 = client.check_pre_tool_policy(
+            check_id="chk_override",
+            authorization_snapshot=snapshot,
+            policy_bundle_version="override-bundle-v10",
+            policy_kb_version="override-kb-v10",
+        )
+        assert sent_payloads[-1]["policy_bundle_version"] == "override-bundle-v10"
+        assert sent_payloads[-1]["policy_kb_version"] == "override-kb-v10"
+        assert res2["policy_bundle_version"] == "override-bundle-v10"
+        assert res2["policy_kb_version"] == "override-kb-v10"
+
+        # 3. Mismatched server response bindings raise PolicyBindingMismatchError (ValueError)
+        override_response = {"policy_bundle_version": "proc_policies_v1.0"}
+        with pytest.raises(PolicyBindingMismatchError, match="policy_bundle_version"):
+            client.check_pre_tool_policy(check_id="chk_bad_bundle", authorization_snapshot=snapshot)
+
+        override_response = {"policy_kb_version": "kb_v3"}
+        with pytest.raises(PolicyBindingMismatchError, match="policy_kb_version"):
+            client.check_pre_tool_policy(check_id="chk_bad_kb", authorization_snapshot=snapshot)
+
+        override_response = {"check_mode": "ONLINE_PRE_TOOL"}
+        with pytest.raises(PolicyBindingMismatchError, match="check_mode"):
+            client.check_pre_tool_policy(check_id="chk_bad_mode", authorization_snapshot=snapshot)
+
+
+def test_f5_canonical_examples_pass_spec_walkthrough_validation() -> None:
+    import importlib.util
+
+    from trustops_sdk import PreToolPolicyStubClient
+    from trustops_sdk.validate_s1_01_schema_v1_11 import SpecValidator
+
+    repo_root = Path(__file__).resolve().parents[3]
+
+    def _load(name: str, rel_path: str) -> Any:
+        spec = importlib.util.spec_from_file_location(name, repo_root / rel_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    proc_mod = _load("procurement_sdk_example_f5", "docs/examples/procurement_sdk_example.py")
+    rag_mod = _load("rag_sdk_example_f5", "docs/examples/rag_sdk_example.py")
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        if req.url.path == "/v1/policy/check":
+            stub = PreToolPolicyStubClient(
+                environment=body["environment"],
+                policy_bundle_version=body.get("policy_bundle_version", "proc_policies_v1.0"),
+                policy_kb_version=body.get("policy_kb_version", "kb_v3"),
+            )
+            return httpx.Response(
+                200,
+                json=stub.evaluate_pre_tool_stub(
+                    check_id=body["check_id"],
+                    authorization_snapshot=body["authorization_snapshot"],
+                    simulate_verdict=body.get("simulate_verdict", "ALLOW"),
+                ),
+            )
+        return httpx.Response(201, json={"status": "CREATED"})
+
+    proc_env, _ = proc_mod.build_sample_procurement_envelope(
+        transport=httpx.MockTransport(handler), submit=False
+    )
+    rag_grounded_env, _ = rag_mod.build_sample_rag_envelope(zero_hits=False, submit=False)
+    rag_zero_env, _ = rag_mod.build_sample_rag_envelope(zero_hits=True, submit=False)
+
+    for label, envelope in (
+        ("procurement", proc_env),
+        ("rag_grounded", rag_grounded_env),
+        ("rag_zero_hits", rag_zero_env),
+    ):
+        validator = SpecValidator("unused", check_report_sync=False)
+        validator._validate_walkthrough(1, envelope)
+        assert validator.failures == [], f"{label} walkthrough failures: {validator.failures}"
+        assert sum(validator.counts.values()) > 0

@@ -135,7 +135,13 @@ class TraceContext:
         self.scenario_metadata = (
             copy.deepcopy(scenario_metadata) if scenario_metadata is not None else None
         )
+        self._finalized: bool = False
         self.emitter = EventEmitter(self.trace_id)
+
+    @property
+    def is_finalized(self) -> bool:
+        """Return whether finish() has finalized this trace context."""
+        return self._finalized
 
     @property
     def events(self) -> list[dict[str, Any]]:
@@ -380,13 +386,47 @@ class TraceContext:
         last_app_state: str | None = None,
         last_rag_stage: str | None = None,
     ) -> dict[str, Any]:
-        """Finalize timestamps and return a schema-aligned trace envelope."""
-        return self.to_envelope(
+        """Finalize timestamps and status, returning a schema-aligned trace envelope."""
+        if self._finalized:
+            if execution_status != self.execution_status:
+                raise ValueError(
+                    f"TraceContext is already finalized with execution_status="
+                    f"{self.execution_status!r}; cannot re-finalize with {execution_status!r}."
+                )
+            if (
+                self.application_type == "agent"
+                and last_app_state is not None
+                and last_app_state != self.last_app_state
+            ):
+                raise ValueError(
+                    f"TraceContext is already finalized with last_app_state="
+                    f"{self.last_app_state!r}; cannot re-finalize with {last_app_state!r}."
+                )
+            if (
+                self.application_type == "rag"
+                and last_rag_stage is not None
+                and last_rag_stage != self.last_rag_stage
+            ):
+                raise ValueError(
+                    f"TraceContext is already finalized with last_rag_stage="
+                    f"{self.last_rag_stage!r}; cannot re-finalize with {last_rag_stage!r}."
+                )
+            return self.to_envelope()
+
+        envelope = self.to_envelope(
             execution_status=execution_status,
             completed_at=completed_at,
             last_app_state=last_app_state,
             last_rag_stage=last_rag_stage,
         )
+        self.execution_status = execution_status
+        if self.application_type == "agent":
+            self.last_app_state = envelope["last_app_state"]
+        else:
+            self.last_rag_stage = envelope["last_rag_stage"]
+        self.completed_at = envelope["completed_at"]
+        self._finalized = True
+        return envelope
 
     def to_envelope(
         self,
@@ -397,6 +437,31 @@ class TraceContext:
         last_rag_stage: str | None = None,
     ) -> dict[str, Any]:
         """Build the serialized trace envelope dictionary."""
+        if self._finalized:
+            if execution_status is not None and execution_status != self.execution_status:
+                raise ValueError(
+                    f"TraceContext is already finalized with execution_status="
+                    f"{self.execution_status!r}; cannot override with {execution_status!r}."
+                )
+            if (
+                self.application_type == "agent"
+                and last_app_state is not None
+                and last_app_state != self.last_app_state
+            ):
+                raise ValueError(
+                    f"TraceContext is already finalized with last_app_state="
+                    f"{self.last_app_state!r}; cannot override with {last_app_state!r}."
+                )
+            if (
+                self.application_type == "rag"
+                and last_rag_stage is not None
+                and last_rag_stage != self.last_rag_stage
+            ):
+                raise ValueError(
+                    f"TraceContext is already finalized with last_rag_stage="
+                    f"{self.last_rag_stage!r}; cannot override with {last_rag_stage!r}."
+                )
+
         end_ts = completed_at or self.completed_at or utc_now_iso()
         start_dt = _parse_utc(self.started_at)
         end_dt = _parse_utc(end_ts)

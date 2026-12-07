@@ -153,6 +153,7 @@ class PreToolPolicyCheckResponse(BaseModel):
     check_id: str
     target_proposal_id: str
     policy_bundle_version: str
+    policy_kb_version: str
     check_mode: Literal["STUB_CONTRACT_TEST"]
     evaluated_policies: list[dict[str, Any]]
     authorization_snapshot: dict[str, Any]

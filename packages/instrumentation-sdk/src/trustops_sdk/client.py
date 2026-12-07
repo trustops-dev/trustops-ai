@@ -16,6 +16,10 @@ if TYPE_CHECKING:
     import httpx
 
 
+class PolicyBindingMismatchError(ValueError):
+    """Raised when a policy check response does not match requested bundle/KB bindings."""
+
+
 class TrustOpsClient:
     """Coordinates TraceContext lifecycle, secret redaction, and trace/policy export."""
 
@@ -62,6 +66,7 @@ class TrustOpsClient:
         trace_id: str | None = None,
         auto_submit: bool = False,
         execution_status: str = "COMPLETED",
+        exception_execution_status: str = "RUNTIME_ERROR",
     ) -> Iterator[TraceContext]:
         """Create a TraceContext configured with client defaults."""
         merged_versions = {**self.config.versions, **(versions or {})}
@@ -79,11 +84,20 @@ class TrustOpsClient:
             is_partial_walkthrough=is_partial_walkthrough,
             trace_id=trace_id,
         )
+        exc_raised = False
         try:
             yield ctx
+        except BaseException:
+            exc_raised = True
+            raise
         finally:
             if auto_submit:
-                self.submit_trace(ctx, execution_status=execution_status)
+                if ctx.is_finalized:
+                    self.submit_trace(ctx)
+                elif exc_raised:
+                    self.submit_trace(ctx, execution_status=exception_execution_status)
+                else:
+                    self.submit_trace(ctx, execution_status=execution_status)
 
     def redact_envelope(self, trace_envelope: dict[str, Any]) -> dict[str, Any]:
         """Apply configured sensitive-field redaction to a trace envelope."""
@@ -116,15 +130,40 @@ class TrustOpsClient:
         check_id: str,
         authorization_snapshot: dict[str, Any],
         simulate_verdict: str = "ALLOW",
+        policy_bundle_version: str | None = None,
+        policy_kb_version: str | None = None,
     ) -> dict[str, Any]:
-        """Call `/v1/policy/check` with explicit environment context."""
-        payload = {
+        """Call `/v1/policy/check` with explicit environment and policy binding verification."""
+        resolved_bundle = policy_bundle_version or self.config.versions.get("policy_bundle_version")
+        resolved_kb = policy_kb_version or self.config.versions.get("policy_kb_version")
+        payload: dict[str, Any] = {
             "check_id": check_id,
             "environment": self.config.environment,
+            "check_mode": "STUB_CONTRACT_TEST",
             "authorization_snapshot": authorization_snapshot,
             "simulate_verdict": simulate_verdict,
         }
-        return self._exporter.check_pre_tool_policy(payload)
+        if resolved_bundle is not None:
+            payload["policy_bundle_version"] = resolved_bundle
+        if resolved_kb is not None:
+            payload["policy_kb_version"] = resolved_kb
+
+        result = self._exporter.check_pre_tool_policy(payload)
+        if result.get("check_mode") != "STUB_CONTRACT_TEST":
+            raise PolicyBindingMismatchError(
+                f"Expected check_mode='STUB_CONTRACT_TEST', got {result.get('check_mode')!r}."
+            )
+        if resolved_bundle is not None and result.get("policy_bundle_version") != resolved_bundle:
+            raise PolicyBindingMismatchError(
+                f"Requested policy_bundle_version={resolved_bundle!r}, "
+                f"got {result.get('policy_bundle_version')!r}."
+            )
+        if resolved_kb is not None and result.get("policy_kb_version") != resolved_kb:
+            raise PolicyBindingMismatchError(
+                f"Requested policy_kb_version={resolved_kb!r}, "
+                f"got {result.get('policy_kb_version')!r}."
+            )
+        return result
 
     def register_application(
         self,

@@ -750,6 +750,10 @@
             "type": "string",
             "title": "Policy Bundle Version"
           },
+          "policy_kb_version": {
+            "type": "string",
+            "title": "Policy Kb Version"
+          },
           "check_mode": {
             "type": "string",
             "const": "STUB_CONTRACT_TEST",
@@ -790,6 +794,7 @@
           "check_id",
           "target_proposal_id",
           "policy_bundle_version",
+          "policy_kb_version",
           "check_mode",
           "evaluated_policies",
           "authorization_snapshot",

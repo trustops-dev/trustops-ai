@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 from sqlalchemy import and_, column, exists, func, insert, or_, select, table, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
@@ -132,13 +133,48 @@ class PostgresTraceRepository:
                 "TraceRecord requires root_request_id, request_revision, and envelope_sha256 for ingestion."
             )
 
-        existing_hash = self._session.scalar(
-            select(TraceModel.envelope_sha256)
-            .where(TraceModel.trace_id == trace.trace_id)
-            .with_for_update()
+        if self._session.get(ApplicationModel, trace.application_id) is None:
+            raise ApplicationNotFoundError(trace.application_id)
+
+        insert_stmt = (
+            pg_insert(TraceModel)
+            .values(
+                trace_id=trace.trace_id,
+                schema_version=trace.schema_version,
+                application_id=trace.application_id,
+                application_type=trace.application_type,
+                ingestion_mode=trace.ingestion_mode,
+                is_partial_walkthrough=trace.is_partial_walkthrough,
+                environment=trace.environment,
+                started_at=trace.started_at,
+                completed_at=trace.completed_at,
+                total_latency_ms=trace.total_latency_ms,
+                execution_status=trace.execution_status,
+                last_app_state=trace.last_app_state,
+                last_rag_stage=trace.last_rag_stage,
+                root_request_id=trace.root_request_id,
+                request_revision=trace.request_revision,
+                business_payload_sha256=trace.business_payload_sha256,
+                envelope_sha256=trace.envelope_sha256,
+                versions_json=copy.deepcopy(trace.versions),
+                metadata_availability_json=copy.deepcopy(trace.metadata_availability),
+                request_json=copy.deepcopy(trace.request),
+                execution_budget_telemetry_json=copy.deepcopy(trace.execution_budget_telemetry),
+                scenario_metadata_json=(
+                    copy.deepcopy(trace.scenario_metadata)
+                    if trace.scenario_metadata is not None
+                    else None
+                ),
+            )
+            .on_conflict_do_nothing(index_elements=[TraceModel.trace_id])
+            .returning(TraceModel.trace_id)
         )
-        if existing_hash is not None:
-            normalized_existing = existing_hash.strip()
+        inserted_trace_id = self._session.scalar(insert_stmt)
+        if inserted_trace_id is None:
+            existing_hash = self._session.scalar(
+                select(TraceModel.envelope_sha256).where(TraceModel.trace_id == trace.trace_id)
+            )
+            normalized_existing = (existing_hash or "").strip()
             if normalized_existing == trace.envelope_sha256:
                 return IngestionOutcome(
                     status="IDEMPOTENT_REPLAY_ACCEPTED",
@@ -150,40 +186,6 @@ class PostgresTraceRepository:
                 existing_envelope_sha256=normalized_existing,
                 conflicting_envelope_sha256=trace.envelope_sha256,
             )
-
-        if self._session.get(ApplicationModel, trace.application_id) is None:
-            raise ApplicationNotFoundError(trace.application_id)
-
-        trace_model = TraceModel(
-            trace_id=trace.trace_id,
-            schema_version=trace.schema_version,
-            application_id=trace.application_id,
-            application_type=trace.application_type,
-            ingestion_mode=trace.ingestion_mode,
-            is_partial_walkthrough=trace.is_partial_walkthrough,
-            environment=trace.environment,
-            started_at=trace.started_at,
-            completed_at=trace.completed_at,
-            total_latency_ms=trace.total_latency_ms,
-            execution_status=trace.execution_status,
-            last_app_state=trace.last_app_state,
-            last_rag_stage=trace.last_rag_stage,
-            root_request_id=trace.root_request_id,
-            request_revision=trace.request_revision,
-            business_payload_sha256=trace.business_payload_sha256,
-            envelope_sha256=trace.envelope_sha256,
-            versions_json=copy.deepcopy(trace.versions),
-            metadata_availability_json=copy.deepcopy(trace.metadata_availability),
-            request_json=copy.deepcopy(trace.request),
-            execution_budget_telemetry_json=copy.deepcopy(trace.execution_budget_telemetry),
-            scenario_metadata_json=(
-                copy.deepcopy(trace.scenario_metadata)
-                if trace.scenario_metadata is not None
-                else None
-            ),
-        )
-        self._session.add(trace_model)
-        self._session.flush()
 
         ordered_events = sorted(trace.events, key=lambda ev: ev.sequence_number)
         if ordered_events:

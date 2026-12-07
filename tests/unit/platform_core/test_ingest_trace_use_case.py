@@ -497,3 +497,119 @@ def test_structurally_valid_failed_execution_status_is_ingested_not_quarantined(
     assert outcome.trace_id == "tr_valid_app_failure_01"
     assert trace_repo.quarantined == []
     assert trace_repo.traces["tr_valid_app_failure_01"].execution_status == "FAILED"
+
+
+@pytest.mark.parametrize(
+    ("target", "field_name", "bad_value", "expected_code", "marker"),
+    [
+        (
+            "top",
+            "application_type",
+            {"api_key": "test-marker-01"},  # gitleaks:allow
+            "ERR_APP_TYPE",
+            "test-marker-01",
+        ),
+        (
+            "top",
+            "application_type",
+            "Bearer test-marker-02",  # gitleaks:allow
+            "ERR_APP_TYPE",
+            "test-marker-02",
+        ),
+        (
+            "top",
+            "environment",
+            "api_key=test-marker-03",  # gitleaks:allow
+            "ERR_ENVIRONMENT_INVALID",
+            "test-marker-03",
+        ),
+        (
+            "top",
+            "schema_version",
+            "postgresql://user:test-marker-04@localhost/db",  # gitleaks:allow
+            "ERR_SCHEMA_VERSION_INVALID",
+            "test-marker-04",
+        ),
+        (
+            "top",
+            "trace_id",
+            "api_key=test-marker-05",  # gitleaks:allow
+            "ERR_ENVELOPE_MISSING_KEY",
+            "test-marker-05",
+        ),
+        (
+            "top",
+            "trace_id",
+            {"api_key": "test-marker-06"},  # gitleaks:allow
+            "ERR_ENVELOPE_MISSING_KEY",
+            "test-marker-06",
+        ),
+        (
+            "top",
+            "ingestion_mode",
+            {"nested": {"authorization": "Bearer test-marker-07"}},  # gitleaks:allow
+            "ERR_INGESTION_MODE_INVALID",
+            "test-marker-07",
+        ),
+        (
+            "top",
+            "execution_status",
+            [{"password": "test-marker-08"}],  # gitleaks:allow
+            "ERR_EXECUTION_STATUS",
+            "test-marker-08",
+        ),
+        (
+            "event",
+            "event_type",
+            "secret_event_test-marker-09",  # gitleaks:allow
+            "ERR_EVENT_TYPE_INVALID",
+            "test-marker-09",
+        ),
+        (
+            "event",
+            "parent_event_id",
+            "parent_secret_test-marker-10",  # gitleaks:allow
+            "ERR_PARENT_EVENT_UNRESOLVED",
+            "test-marker-10",
+        ),
+    ],
+)
+def test_f2_rejected_payload_diagnostics_and_quarantine_never_leak_secrets(
+    target: str,
+    field_name: str,
+    bad_value: Any,
+    expected_code: str,
+    marker: str,
+) -> None:
+    app_repo = _InMemoryAppRepo()
+    trace_repo = _InMemoryTraceRepo()
+    use_case = IngestTraceUseCase(lambda: _InMemoryUoW(app_repo, trace_repo))
+
+    payload = _sample_valid_agent_trace()
+    if field_name == "trace_id":
+        # Force a structural failure alongside a trace_id containing a sensitive marker
+        payload["trace_id"] = bad_value
+        del payload["request"]
+    elif target == "top":
+        payload[field_name] = bad_value
+    else:
+        payload["events"][1][field_name] = bad_value
+
+    with pytest.raises(StructuralTraceValidationError) as exc_info:
+        use_case.execute(payload)
+
+    assert expected_code in exc_info.value.failure_codes
+    assert marker not in exc_info.value.failure_details
+    assert trace_repo.traces == {}
+    assert len(trace_repo.quarantined) == 1
+    q = trace_repo.quarantined[0]
+    for col_val in (
+        q.quarantine_id,
+        q.trace_id,
+        q.failure_details,
+        q.schema_version,
+        q.validator_version,
+        q.ingestion_mode,
+        q.producer_build_ref,
+    ):
+        assert marker not in col_val

@@ -23,11 +23,11 @@ Package: `trustops-instrumentation-sdk` (`packages/instrumentation-sdk/src/trust
 
 ### Core Public Interfaces
 - `SdkConfig` (`config.py`): immutable dataclass configuring `api_base_url`, `application_id`, `application_type` (`"agent" | "rag"`), `environment` (`"dev" | "test" | "ci" | "staging" | "prod"`), `ingestion_mode` (`"LIVE_RUNTIME" | "SEEDED_FAILURE_FIXTURE" | "REPLAY_VERIFICATION"`), `schema_version` (default `"1.18.0-draft"`), `versions`, `timeout_seconds` (`10.0`), and `sensitive_keys`.
-- `TrustOpsClient` (`client.py`, supports `with TrustOpsClient(cfg) as client:` context manager; `HttpExportError` re-exported at top-level `trustops_sdk`):
-  - `start_trace(*, request, versions=None, metadata_availability=None, execution_budget_telemetry=None, scenario_metadata=None, is_partial_walkthrough=False, trace_id=None, auto_submit=False, execution_status="COMPLETED") -> Iterator[TraceContext]`
+- `TrustOpsClient` (`client.py`, supports `with TrustOpsClient(cfg) as client:` context manager; `HttpExportError` and `PolicyBindingMismatchError` re-exported at top-level `trustops_sdk`):
+  - `start_trace(*, request, versions=None, metadata_availability=None, execution_budget_telemetry=None, scenario_metadata=None, is_partial_walkthrough=False, trace_id=None, auto_submit=False, execution_status="COMPLETED", exception_execution_status="RUNTIME_ERROR") -> Iterator[TraceContext]` (preserves explicit `ctx.finish(...)` status and defaults unhandled exceptions to `RUNTIME_ERROR`)
   - `redact_envelope(trace_envelope) -> dict[str, Any]`
   - `submit_trace(trace_or_ctx, *, execution_status=None) -> dict[str, Any]`
-  - `check_pre_tool_policy(*, check_id, authorization_snapshot, simulate_verdict="ALLOW") -> dict[str, Any]` (**`STUB_CONTRACT_TEST` only**)
+  - `check_pre_tool_policy(*, check_id, authorization_snapshot, simulate_verdict="ALLOW", policy_bundle_version=None, policy_kb_version=None) -> dict[str, Any]` (**`STUB_CONTRACT_TEST` only**; forwards & verifies bundle/KB identities)
   - `register_application(*, display_name, owner_team, application_id=None, application_type=None) -> dict[str, Any]`, `list_applications() -> dict[str, Any]`, `get_application(application_id=None) -> dict[str, Any]`
   - `register_version(*, version_entry_id, artifact_kind, version_tag, application_id=None, pairing_or_membership_ref=None, config_payload=None, extra_fields=None) -> dict[str, Any]`, `list_versions(*, application_id=None, artifact_kind=None) -> dict[str, Any]`
   - `list_traces(*, application_id=None, application_type=None, application_version=None, execution_status=None, failure_class=None, started_from=None, started_to=None, page=1, page_size=25, projection="ui_detail") -> dict[str, Any]`, `get_trace(trace_id, *, projection="ui_detail") -> dict[str, Any]`
@@ -42,8 +42,22 @@ Package: `trustops-instrumentation-sdk` (`packages/instrumentation-sdk/src/trust
   - `SENSITIVE_KEY_NAMES`: `{"api_key", "authorization", "x-goog-api-key", "password", "client_secret", "access_token"}`, replaced recursively with `"[REDACTED_BY_TRUSTOPS_INGESTION_POLICY]"` before HTTP/JSONL export and again server-side at ingestion.
   - `compute_canonical_digest(obj)` (`sha256:...` via `trustops-canonical-json-v1`), `compute_content_hash(text)`, `compute_envelope_sha256(envelope)` (64-hex SHA-256), `compute_business_payload_sha256(structured_input)`.
 
-### Compatibility with Procurement `AppEvent` / `EventSink`
-Inspected `apps/procurement-agent/src/trustops_procurement_agent/trace.py` (`AppEvent(kind, request_id, details)` and `EventSink.emit(event)`). Nour can attach a thin `EventSink` implementation inside `apps/procurement-agent/` delegating each `AppEvent.kind` (`request_captured`, `state_transition`, `tool_proposal`, `policy_check`, `tool_suppression`, `tool_call`, `tool_result`, `recovery_check`, `halt`, `final_response`) directly to `ProcurementRuntimeEmitter` without changing any Procurement workflow business logic.
+### Compatibility with Procurement `AppEvent` / `EventSink` & Required Producer Observations
+Inspected `apps/procurement-agent/src/trustops_procurement_agent/trace.py` (`AppEvent(kind, request_id, details)` and `EventSink.emit(event)`). A thin `EventSink` adapter translating existing `AppEvent` records alone is **necessary but not sufficient** for full canonical schema conformance: structural ingestion (`POST /v1/traces`) will accept structurally valid envelopes, while full canonical walkthrough validation (`validate_s1_01_schema_v1_11.py` L1/L2/L3) requires producer-supplied observations beyond what current `AppEvent` payloads emit.
+
+#### Required Producer Observations Beyond Current `AppEvent`
+To achieve full canonical conformance in `apps/procurement-agent/`, the app producer must supply the following eight observation categories via the mapped SDK methods:
+
+| # | Missing / Required Observation | SDK Method | Required Attributes / Fields |
+| :-: | :--- | :--- | :--- |
+| 1 | Exact proposed & normalized arguments | `record_tool_proposal`, `record_argument_validation` | `proposed_arguments`, `raw_arguments_serialized`, `normalized_arguments` |
+| 2 | Argument-validation evidence | `record_argument_validation` | `validation_id`, `tool_schema_version`, `validation_status`, `arguments_digest` |
+| 3 | Complete approval provenance | `record_approval` | `approval_id`, `approval_request_id`, `approval_status`, `bound_*`, `record_version`, `decision_record_seq` |
+| 4 | Authorization snapshots | `record_policy_check` | `authorization_snapshot` (including `proposal_id`, `tool_name`, `checked_policy_stage`, `checked_app_state`, `checked_source_state_revision`, `resulting_dispatch_state_revision`, `root_request_id`, `request_revision`, `operation_mode`, `policy_id`, `policy_version`, `policy_bundle_version`, `policy_id_resolution_status`, `validation_id`, `validated_arguments`, `arguments_digest`, `supplier_evidence_ref`, `calculation_evidence_ref`, `approval_evidence_ref`, `dispatch_claim`) |
+| 5 | Policy-stage mappings | `record_state_transition` | `policy_stage` aligned to `STATE_TO_STAGE_MAP` (`PRE_APPROVAL`, `APPROVED`, `PO_CREATION`, `COMPLETED`) |
+| 6 | Claim-consumption evidence | `start_trace`, `record_state_transition`, `record_tool_call` | `root_request_id`, `request_revision`, `dispatch_claim_id`, `dispatch_claim_consumption`, `execution_budget_telemetry.dispatch_claim_ledger` |
+| 7 | Complete request-to-response provenance | `start_trace`, `EventEmitter`, `record_final_response` | `request` (with `normalization_provenance`), `parent_event_id` chain, `claimed_actions` (`supporting_call_id`, `supporting_result_id`, `authorization_check_id`) |
+| 8 | Version & configuration binding | `SdkConfig(versions=...)`, `register_version` (`POST /v1/applications/{id}/versions`) | `application_version`, `configured_model_id`, `policy_bundle_version`, `policy_kb_version`, `tool_schema_version`, `effective_config_ref`, `config_digest` |
 
 ---
 
@@ -218,35 +232,54 @@ Inspected `apps/procurement-agent/src/trustops_procurement_agent/trace.py` (`App
 
 ---
 
-## 9. Integration Validation & PostgreSQL Persistence Evidence
+## 9. Validation Tiers, Canonical Examples & PostgreSQL Persistence Evidence
+
+Validation of the S2-02 vertical slice is explicitly separated into **three distinct tiers**:
+1. **Tier 1 — Structural Ingestion Validation (`IngestTraceUseCase`):** Enforced at `POST /v1/traces` (HTTP `201`/`200` vs `422` quarantine with sanitized diagnostics). Does not by itself prove full L1/L2/L3 canonical semantics.
+2. **Tier 2 — Canonical Walkthrough Validation (`validate_s1_01_schema_v1_11.py`):** Full L1/L2/L3 semantic, digest, snapshot, citation, and claim-consumption assertions. Both `docs/examples/procurement_sdk_example.py` (`0/451` failures) and `docs/examples/rag_sdk_example.py` (`0/152` failures grounded; `0/104` failures healthy zero-hit) pass `SpecValidator._validate_walkthrough` with zero failures.
+3. **Tier 3 — Application-Level End-to-End Acceptance:** Live Procurement (`apps/procurement-agent/`) and Enterprise RAG (`apps/rag-assistant/`) runs executed jointly with Nour against PostgreSQL 17 and `/v1/*` endpoints (pending joint integration).
 
 | Check / Suite | Scope Covered | Result |
 | :--- | :--- | :--- |
 | `uv run --no-sync ruff check .` & `ruff format --check .` | Lint & formatting across all Python packages, apps, examples, and tests | Passed (290 files formatted) |
 | `uv run --no-sync mypy` | Strict static type checking | Passed (119 source files, 0 issues) |
 | `uv run --no-sync lint-imports --no-cache` | Architecture boundary enforcement (packages cannot import apps; contracts lowest layer) | 5 contracts kept, 0 broken |
-| `uv run --no-sync pytest tests/unit tests/contract` | SDK 14-category Procurement + `EventSink` adapter + RAG grounded/zero-hit/fault + runnable examples + unified `TrustOpsClient` `/v1/*` + malformed-type quarantine + platform-core & workspace contracts | 1,760 passed, 46 skipped (pending policies in `test_policy_matrices.py`), 12 subtests passed |
+| `uv run --no-sync pytest tests/unit tests/contract` | SDK 14-category Procurement + F1 finalization/status preservation + F3 policy binding forwarding/verification + F5 canonical walkthroughs (Procurement 0/451, RAG grounded 0/152, RAG zero-hit 0/104) + F2 sanitized 422 quarantine + platform-core & workspace contracts | 1,773 passed, 46 skipped (pending policies in `test_policy_matrices.py`), 12 subtests passed |
 | `uv run --no-sync pytest tests/tests_g01_diagnostic/test_g01_isolated_diagnostic.py tests/test_sdk_clean_install_smoke.py` | Offline G01 diagnostic & clean SDK install smoke | 34 passed |
-| `scripts/apply_migrations.py` + `--check` on PostgreSQL 17 | Clean schema creation (`001_core`, `002_approval_not_required_and_status_alignment`), checksum & drift detection | Passed |
-| `uv run --no-sync pytest tests/integration/...` on PostgreSQL 17 | Claim consumption (`001`→`002`), ORM parity, idempotent replay (`200`), conflicting replay (`409`), malformed-type `422` quarantine with zero partial writes, secret redaction in DB, `inference_safe` vs `ui_detail`, `/v1/*` filters/pagination/versions, `/v1/policy/check` stub (`test` vs `prod` `403`), Procurement & RAG SDK roundtrip, and real `apps/dashboard/src/lib/api/` TS client roundtrip | 23 passed |
+| `scripts/apply_migrations.py` + `--check` on PostgreSQL 17 | Clean schema creation (`001_core`, `002_approval_not_required_and_status_alignment`), checksum & drift detection | Passed in hosted CI (skipped locally when `DATABASE_URL` unset) |
+| `uv run --no-sync pytest tests/integration` on PostgreSQL 17 | Claim consumption (`001`→`002`), ORM parity, idempotent replay (`200`), conflicting replay (`409`), concurrent identical & conflicting `POST /v1/traces` race verification, F2 sanitized `422` quarantine, F3 `/v1/policy/check` bundle/KB roundtrip, secret redaction in DB, `inference_safe` vs `ui_detail`, `/v1/*` filters/pagination/versions, and real `apps/dashboard/src/lib/api/` TS client roundtrip | 26 integration tests (executed in hosted CI; skipped locally when `DATABASE_URL` unset) |
 | Hosted GitHub Actions on PR #51 | `Python checks`, `PostgreSQL 17 migrations and claim consumption`, `Frontend checks`, `Browser tests`, `Secret scan`, `Dependency review`, `Frontend dependency audit`, `Python dependency audit` | 8/8 `success` |
 
 ---
 
 ## 10. Known Limitations, Governance Boundaries & Unresolved Decisions
 
-1. **Open / Unauthenticated Endpoints:** `Authentication: None enforced in current revision; all endpoints are open.` (`POST /v1/auth/login` and Bearer RBAC enforcement remain deferred to a subsequent auth increment).
-2. **`POST /v1/policy/check` is `STUB_CONTRACT_TEST` only:** Owned by `trustops_sdk.PreToolPolicyStubClient`; strictly forbidden in `environment == "prod"` (`403 ERR_POLICY_CHECK_MODE_INVALID`). Real `ONLINE_PRE_TOOL` policy evaluation and decision persistence remain under Mohamed Elnaggar's `packages/governance-engine/` integration milestone (OD-06 / S3-03).
-3. **Durable Recovery & Cross-Process Claim Consumption:** PostgreSQL `dispatch_claim_ledger` + `fn_consume_dispatch_claim_atomic` (`migrations/001_core.sql` + `002_approval_not_required_and_status_alignment.sql`) and `PostgresTraceRepository.consume_dispatch_claim_atomic` are implemented and PG17-tested, while HTTP/runtime wiring into `apps/procurement-agent/`'s live recovery loop remains open under **OD-04 / OD-06 / OD-12**.
-4. **Open Decisions (`docs/handover/OPEN_QUESTIONS.md`):** OD-04 (approval validity/expiry), OD-05 (E01–E27 reconciliation), OD-06 (Week-4 stub vs Week-6 real governance), OD-12 (durable budgets & cross-process recovery proof).
+### Accepted Current Increment Scope vs. Pending Decisions
+- **Accepted current increment scope:** PR #54 (`STUB_CONTRACT_TEST` Procurement Increment 1) and PR #51 (S2-02 platform, PostgreSQL 17 schema, FastAPI `/v1/*` endpoints, and Python SDK vertical slice). Stub acceptance does **not** extend into broader Week 4 deferrals or replace joint owner sign-off on pending decisions.
+- **Pending / Proposed decisions requiring joint owner sign-off:** Real `ONLINE_PRE_TOOL` governance (`S2-04` / `S3-03`), live cross-process durable claim consumption, and joint contract freeze remain **Pending / Proposed** in `docs/handover/OPEN_QUESTIONS.md` and `docs/handover/DECISIONS.md` and are **not** classified as approved deferrals.
+
+### Technical Limitations
+1. **Open / Unauthenticated Endpoints:** `Authentication: None enforced in current revision; all endpoints are open.` (`POST /v1/auth/login` and Bearer RBAC enforcement are excluded from PR #51 and remain pending a subsequent auth increment).
+2. **`POST /v1/policy/check` is `STUB_CONTRACT_TEST` only:** Owned by `trustops_sdk.PreToolPolicyStubClient`; strictly forbidden in `environment == "prod"` (`403 ERR_POLICY_CHECK_MODE_INVALID`). Forwards and verifies `policy_bundle_version` and `policy_kb_version`. Real `ONLINE_PRE_TOOL` policy evaluation and decision persistence remain under Mohamed Elnaggar's `packages/governance-engine/` integration milestone (`OD-06`).
+3. **Durable Recovery & Cross-Process Claim Consumption:** PostgreSQL `dispatch_claim_ledger` + `fn_consume_dispatch_claim_atomic` (`migrations/001_core.sql` + `002_approval_not_required_and_status_alignment.sql`) and `PostgresTraceRepository.consume_dispatch_claim_atomic` are implemented and PG17-tested, while HTTP/runtime wiring into `apps/procurement-agent/`'s live recovery loop remains open under **`OD-04` / `OD-12`**.
+
+### Open Decisions & Required Owner Approvals (`OPEN_QUESTIONS.md` / `DECISIONS.md`)
+
+| Decision ID | Controlling Status | Scope & Open Conflict / Evidence Needed | Required Owner Approvals |
+| :--- | :--- | :--- | :--- |
+| **OD-04** | `Pending` (Open gate) | Approval validity, trusted authority, currentness at claim consumption, supersession/terminality, chronology, continuation, and persisted evidence (paired stale/denied/superseded controls). | Mohamed, Mohab, Nour |
+| **OD-05** | `Pending` (Open gate) | Reconcile E01–E27 app evidence rows against authoritative spec/validator/preset and hashes (retrieval fault vs healthy zero-hit, approver/claim/currentness, safe inference, effect mappings). | Mohab (schema owner) + Nour, Mohamed, Malak (consumers) |
+| **OD-06** | `Pending` (Nour disposition) | Dependency order and schedule between `STUB_CONTRACT_TEST`, Week-4 real `ONLINE_PRE_TOOL` / S2-04 policy & bypass enforcement tests, and Week-6 S3-03 persistence/seeded integration. | Mohamed, Mohab, Nour |
+| **OD-12** | `Proposed` | Run budgets (Procurement 8 logical generations/12 attempts/300s, RAG 1/2/120s), single PO claim, atomic/restart-safe cross-process compare & consumption, read-only recovery, and retry/budget limits. | Mohab, Mohamed, Nour, Alaa |
+| **OD-14** | `Pending` | Joint contract freeze capturing exact-revision acceptance across app, schema, consumer, and contract boundaries (both fixtures proved against accepted schema + Malak's independent closeout). | Mohab and affected owners (Nour, Mohamed, Ahmed, Alaa, Malak) |
 
 ---
 
 ## 11. Recommended Joint Integration Sequence
 
-1. **Week 3 (Immediate after PR #51 merges to `dev`):** Nour wires a thin `EventSink` adapter in `apps/procurement-agent/` using `ProcurementRuntimeEmitter` + `TrustOpsClient` and runs joint Procurement vertical-slice smoke against local PostgreSQL 17 + `POST /v1/traces` / `GET /v1/traces`.
-2. **Week 4:** Nour instruments `apps/rag-assistant/` with `RagRuntimeEmitter` (covering grounded answers, healthy `COMPLETED_ZERO_HITS` abstentions, and `RETRIEVAL_TECHNICAL_FAULT_STATUSES` faults) and completes joint Procurement + RAG acceptance tests.
-3. **Week 5–6:** Joint integration with Mohamed (`ONLINE_PRE_TOOL` governance replacing `STUB_CONTRACT_TEST`, durable `consume_dispatch_claim_atomic` wiring under OD-04/OD-12) and auth/RBAC enforcement across `/v1/*` + Malak's dashboard login (`POST /v1/auth/login`).
+1. **Immediate (PR #51 integration on `dev`):** Nour wires `apps/procurement-agent/` using `ProcurementRuntimeEmitter` + `TrustOpsClient` (supplying the 8 producer observation categories above beyond `AppEvent`) and runs joint Procurement vertical-slice smoke against local PostgreSQL 17 + `POST /v1/traces` / `GET /v1/traces`.
+2. **Next (pending `OD-06` disposition):** Nour instruments `apps/rag-assistant/` with `RagRuntimeEmitter` (grounded answers, healthy `COMPLETED_ZERO_HITS` abstentions, and `RETRIEVAL_TECHNICAL_FAULT_STATUSES` faults) and completes joint Procurement + RAG acceptance tests (`Tier 3`).
+3. **Governance & Auth Increment (pending `OD-04`, `OD-06`, `OD-12`, `OD-14` sign-offs):** Joint integration with Mohamed (`ONLINE_PRE_TOOL` governance replacing `STUB_CONTRACT_TEST`, durable `consume_dispatch_claim_atomic` wiring) and auth/RBAC enforcement across `/v1/*` + Malak's dashboard login (`POST /v1/auth/login`).
 
 ---
 
@@ -255,13 +288,14 @@ Inspected `apps/procurement-agent/src/trustops_procurement_agent/trace.py` (`App
 | Deliverable | Owner | Status | Notes |
 | :--- | :--- | :--- | :--- |
 | PostgreSQL 17 schema & migrations (`001`, `002`, runner) | Mohab | `READY FOR INTEGRATION` | Verified on clean & upgraded PG17 |
-| Trace ingestion, redaction, quarantine & replay API (`POST /v1/traces`) | Mohab | `READY FOR INTEGRATION` | Open/unauthenticated in current revision |
+| Trace ingestion, redaction, quarantine & replay API (`POST /v1/traces`) | Mohab | `READY FOR INTEGRATION` | Open/unauthenticated in current revision; concurrent PG17 replay verified |
 | Trace query, filter, pagination & detail API (`GET /v1/traces`, `/v1/traces/{id}`) | Mohab | `READY FOR INTEGRATION` | Aligned with Malak's dashboard `/v1/*` contract |
 | Application & version registry API (`/v1/applications`) | Mohab | `READY FOR INTEGRATION` | Includes aggregated `versions[]` |
-| Python SDK (`TrustOpsClient`, `TraceContext`, `ProcurementRuntimeEmitter`, `RagRuntimeEmitter`) | Mohab | `READY FOR INTEGRATION` | Covered by unit, example, and PG17 integration tests |
+| Python SDK (`TrustOpsClient`, `TraceContext`, `ProcurementRuntimeEmitter`, `RagRuntimeEmitter`) | Mohab | `READY FOR INTEGRATION` | Covered by unit, canonical walkthrough example, and PG17 integration tests |
 | OpenAPI spec (`docs/api/openapi.json`) & env template (`config/integration.env.example`) | Mohab | `READY FOR INTEGRATION` | Secret-free; documents open-endpoint limitation |
-| Procurement `EventSink` adapter & workflow instrumentation | Nour | `PARTIALLY READY` | App workflow ready (`PR #54`); adapter wiring pending S2-02 joint step |
-| Enterprise RAG instrumentation | Nour | `PARTIALLY READY` | SDK `RagRuntimeEmitter` ready; app wiring planned for Week 4 |
-| Pre-tool policy check (`POST /v1/policy/check` `STUB_CONTRACT_TEST`) | Mohab / Mohamed | `PARTIALLY READY` | Contract-test stub only (`prod` blocked) |
-| Real `ONLINE_PRE_TOOL` governance engine & RBAC/API auth | Mohamed | `DEFERRED UNDER APPROVED DECISION` | Planned for Week 6 / S3-03 (OD-06); auth explicitly excluded from PR #51 |
-| Live cross-process durable claim wiring in Procurement runtime | Mohab / Nour / Mohamed | `DEFERRED UNDER APPROVED DECISION` | DB function ready & tested; runtime wiring tracked under OD-04 / OD-12 |
+| Procurement workflow instrumentation (beyond `AppEvent`) | Nour | `PARTIALLY READY` | App workflow ready (`PR #54`); full canonical observations & SDK wiring pending joint step |
+| Enterprise RAG instrumentation | Nour | `PARTIALLY READY` | SDK `RagRuntimeEmitter` ready; app wiring planned |
+| Pre-tool policy check (`POST /v1/policy/check` `STUB_CONTRACT_TEST`) | Mohab / Mohamed | `PARTIALLY READY` | Contract-test stub only (`prod` blocked); forwards/verifies bundle & KB versions |
+| Real `ONLINE_PRE_TOOL` governance engine & S2-04 bypass integration | Mohamed | `PENDING OWNER DECISION` | Schedule & Week-4 vs Week-6 scope pending `OD-06` disposition |
+| RBAC / API authentication (`POST /v1/auth/login`) | Mohamed / Mohab | `PENDING / EXCLUDED FROM PR #51` | Explicitly excluded from PR #51; endpoints remain open in current revision |
+| Live cross-process durable claim wiring in Procurement runtime | Mohab / Nour / Mohamed | `PENDING OWNER DECISION` | DB function ready & tested; runtime wiring & budget limits tracked under `OD-04` / `OD-12` |

@@ -836,3 +836,231 @@ console.log("DASHBOARD_CLIENT_LIVE_OK");
         finally:
             server.shutdown()
             server.server_close()
+
+
+def _sample_pg_agent_envelope(trace_id: str, *, query: str = "Buy 5 monitors") -> dict[str, Any]:
+    return {
+        "trace_id": trace_id,
+        "schema_version": "1.18.0-draft",
+        "application_id": "procurement-agent",
+        "application_type": "agent",
+        "ingestion_mode": "LIVE_RUNTIME",
+        "is_partial_walkthrough": False,
+        "environment": "test",
+        "started_at": "2026-11-20T10:00:00.000Z",
+        "completed_at": "2026-11-20T10:00:01.000Z",
+        "total_latency_ms": 1000,
+        "execution_status": "COMPLETED",
+        "last_app_state": "COMPLETION",
+        "last_rag_stage": None,
+        "versions": {"application_version": "proc_v1.0.0"},
+        "metadata_availability": {"token_usage": {"status": "UNAVAILABLE_PROVIDER_OMITTED"}},
+        "request": {
+            "request_id": f"req_{trace_id}",
+            "request_revision": "rev_1",
+            "root_request_id": f"req_{trace_id}",
+            "user_query": query,
+        },
+        "execution_budget_telemetry": {"step_count": 2},
+        "events": [
+            {
+                "event_id": f"{trace_id}_e1",
+                "sequence_number": 1,
+                "timestamp": "2026-11-20T10:00:00.100Z",
+                "event_type": "agent_state",
+                "step_name": "state_request_captured",
+                "actor": "procurement_agent",
+                "parent_event_id": None,
+                "status": "OK",
+                "attributes": {
+                    "state_revision_id": "s1",
+                    "from_app_state": None,
+                    "to_app_state": "REQUEST_CAPTURED",
+                    "policy_stage": "PRE_APPROVAL",
+                    "transition_reason": "captured",
+                },
+            },
+            {
+                "event_id": f"{trace_id}_e2",
+                "sequence_number": 2,
+                "timestamp": "2026-11-20T10:00:00.900Z",
+                "event_type": "final_response",
+                "step_name": "final_response",
+                "actor": "procurement_agent",
+                "parent_event_id": f"{trace_id}_e1",
+                "status": "OK",
+                "attributes": {
+                    "response_mode": "ACTION_CONFIRMATION",
+                    "delivered_response_text": "Done.",
+                    "claimed_actions": [],
+                },
+            },
+        ],
+    }
+
+
+def test_f2_quarantine_and_422_response_never_leak_secrets_postgres(
+    api_container: AppContainer,
+) -> None:
+    app = create_app(container=api_container)
+    with TestClient(app) as client:
+        reg_res = client.post(
+            "/v1/applications",
+            json={
+                "application_id": "procurement-agent",
+                "application_type": "agent",
+                "display_name": "Procurement Agent",
+                "owner_team": "apps",
+            },
+        )
+        assert reg_res.status_code == 201
+
+        marker = "test-redaction-marker"  # gitleaks:allow
+        bad_payload = _sample_pg_agent_envelope("tr_pg_f2_leak_probe")
+        bad_payload["application_type"] = {"api_key": marker}  # gitleaks:allow
+
+        res = client.post("/v1/traces", json=bad_payload)
+        assert res.status_code == 422
+        assert marker not in res.text
+        body = res.json()
+        assert "ERR_APP_TYPE" in body["failure_codes"]
+        quarantine_id = body["quarantine_id"]
+
+    with api_container.engine.connect() as conn:
+        trace_count = conn.execute(
+            text("SELECT COUNT(*) FROM traces WHERE trace_id = :tid"),
+            {"tid": "tr_pg_f2_leak_probe"},
+        ).scalar_one()
+        assert trace_count == 0
+
+        q_row = conn.execute(
+            text(
+                "SELECT trace_id, failure_details, schema_version, ingestion_mode "
+                "FROM quarantined_trace_rejects WHERE quarantine_id = :qid"
+            ),
+            {"qid": quarantine_id},
+        ).one()
+        for col_val in q_row:
+            assert marker not in str(col_val)
+
+
+def test_f3_sdk_policy_bundle_and_kb_roundtrip_fastapi_postgres(
+    api_container: AppContainer,
+) -> None:
+    app = create_app(container=api_container)
+    with TestClient(app) as test_client:
+
+        def transport_handler(request: httpx.Request) -> httpx.Response:
+            resp = test_client.request(
+                method=request.method,
+                url=str(request.url.raw_path, "ascii"),
+                headers=dict(request.headers),
+                content=request.content,
+            )
+            return httpx.Response(resp.status_code, json=resp.json())
+
+        cfg = SdkConfig(
+            api_base_url="http://testserver",
+            application_id="procurement-agent",
+            application_type="agent",
+            environment="test",
+            versions={
+                "policy_bundle_version": "synthetic-bundle-v9",
+                "policy_kb_version": "synthetic-kb-v9",
+            },
+        )
+        with TrustOpsClient(cfg, transport=httpx.MockTransport(transport_handler)) as sdk:
+            res = sdk.check_pre_tool_policy(
+                check_id="chk_pg_f3_1",
+                authorization_snapshot={
+                    "proposal_id": "prop_1",
+                    "tool_name": "create_purchase_order",
+                    "checked_policy_stage": "APPROVED",
+                },
+            )
+        assert res["check_mode"] == "STUB_CONTRACT_TEST"
+        assert res["policy_bundle_version"] == "synthetic-bundle-v9"
+        assert res["policy_kb_version"] == "synthetic-kb-v9"
+
+
+def test_concurrent_trace_ingestion_identical_and_conflicting_postgres(
+    api_container: AppContainer,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    app = create_app(container=api_container)
+    with TestClient(app) as setup_client:
+        reg_res = setup_client.post(
+            "/v1/applications",
+            json={
+                "application_id": "procurement-agent",
+                "application_type": "agent",
+                "display_name": "Procurement Agent",
+                "owner_team": "apps",
+            },
+        )
+        assert reg_res.status_code == 201
+
+    # 1. Concurrent identical payloads (same trace_id, identical envelope)
+    identical_tid = "tr_pg_concurrent_identical"
+    identical_payload = _sample_pg_agent_envelope(identical_tid, query="Concurrent identical")
+    n_workers = 6
+    barrier_identical = threading.Barrier(n_workers)
+
+    def _post_identical() -> tuple[int, dict[str, Any]]:
+        with TestClient(app) as worker_client:
+            barrier_identical.wait(timeout=10)
+            resp = worker_client.post("/v1/traces", json=identical_payload)
+            return resp.status_code, resp.json()
+
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        results_identical = list(pool.map(lambda _: _post_identical(), range(n_workers)))
+
+    statuses_identical = [code for code, _ in results_identical]
+    assert statuses_identical.count(201) == 1
+    assert statuses_identical.count(200) == n_workers - 1
+    for code, body in results_identical:
+        if code == 200:
+            assert body["status"] == "IDEMPOTENT_REPLAY_ACCEPTED"
+
+    with api_container.engine.connect() as conn:
+        t_count = conn.execute(
+            text("SELECT COUNT(*) FROM traces WHERE trace_id = :tid"), {"tid": identical_tid}
+        ).scalar_one()
+        ev_count = conn.execute(
+            text("SELECT COUNT(*) FROM trace_events WHERE trace_id = :tid"),
+            {"tid": identical_tid},
+        ).scalar_one()
+        assert t_count == 1
+        assert ev_count == 2
+
+    # 2. Concurrent conflicting payloads (same trace_id, different payloads)
+    conflict_tid = "tr_pg_concurrent_conflict"
+    payload_a = _sample_pg_agent_envelope(conflict_tid, query="Variant A")
+    payload_b = _sample_pg_agent_envelope(conflict_tid, query="Variant B")
+    barrier_conflict = threading.Barrier(2)
+
+    def _post_conflict(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with TestClient(app) as worker_client:
+            barrier_conflict.wait(timeout=10)
+            resp = worker_client.post("/v1/traces", json=payload)
+            return resp.status_code, resp.json()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results_conflict = list(pool.map(_post_conflict, [payload_a, payload_b]))
+
+    statuses_conflict = sorted(code for code, _ in results_conflict)
+    assert statuses_conflict == [201, 409]
+    conflict_body = next(body for code, body in results_conflict if code == 409)
+    assert conflict_body["code"] == "ERR_CONFLICTING_TRACE_REPLAY"
+
+    with api_container.engine.connect() as conn:
+        t_count_c = conn.execute(
+            text("SELECT COUNT(*) FROM traces WHERE trace_id = :tid"), {"tid": conflict_tid}
+        ).scalar_one()
+        ev_count_c = conn.execute(
+            text("SELECT COUNT(*) FROM trace_events WHERE trace_id = :tid"),
+            {"tid": conflict_tid},
+        ).scalar_one()
+        assert t_count_c == 1
+        assert ev_count_c == 2

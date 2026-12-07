@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import datetime
 import hashlib
+import re
 import uuid
 from collections.abc import Callable
 from typing import Any, Literal, cast
@@ -24,11 +25,17 @@ from trustops_sdk.validate_s1_01_schema_v1_11 import (
     PROC_APP_STATES,
     RAG_STAGES,
     TRACE_EXECUTION_STATUSES,
+    UNSANITIZED_FAULT_RE,
     VALIDATOR_VERSION,
     canonical_json_bytes,
     compute_business_payload_sha256,
     is_strict_int,
     validate_canonical_json_domain,
+)
+
+_SAFE_METADATA_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_SENSITIVE_TEXT_RE = re.compile(
+    r"(?i)(bearer\s+\S+|(?:api[_-]?key|password|secret|token|authorization)\s*[:=]\s*\S+)"
 )
 
 ALLOWED_DB_SCHEMA_VERSIONS: frozenset[str] = frozenset(
@@ -79,6 +86,34 @@ def _is_str_in(value: object, allowed: set[str] | frozenset[str]) -> bool:
     return isinstance(value, str) and value in allowed
 
 
+def _describe_invalid_value(field_name: str, value: object) -> str:
+    """Return a non-echoing diagnostic description for an invalid untrusted field value."""
+    if value is None:
+        return f"Invalid {field_name} (null)."
+    if isinstance(value, (dict, list, tuple, set)):
+        return f"Invalid {field_name} (<{type(value).__name__} redacted>)."
+    return f"Invalid {field_name} (type={type(value).__name__})."
+
+
+def _safe_quarantine_metadata(value: object, *, default: str, max_len: int) -> str:
+    """Extract a safe identifier for quarantine metadata columns without leaking secrets."""
+    if not isinstance(value, str):
+        return default
+    stripped = value.strip()
+    if not stripped or not _SAFE_METADATA_RE.fullmatch(stripped):
+        return default
+    if UNSANITIZED_FAULT_RE.search(stripped) or _SENSITIVE_TEXT_RE.search(stripped):
+        return default
+    return stripped[:max_len]
+
+
+def _sanitize_diagnostic_text(text: str) -> str:
+    """Defense-in-depth scrub of any sensitive patterns from diagnostic strings."""
+    scrubbed = UNSANITIZED_FAULT_RE.sub("[REDACTED]", text)
+    scrubbed = _SENSITIVE_TEXT_RE.sub("[REDACTED]", scrubbed)
+    return scrubbed[:2000]
+
+
 def _parse_iso_datetime(value: Any) -> datetime.datetime | None:
     if isinstance(value, datetime.datetime):
         return value if value.tzinfo is not None else value.replace(tzinfo=datetime.UTC)
@@ -122,11 +157,13 @@ def _validate_trace_structure(
 
     extra_top = sorted(set(payload.keys()) - ALLOWED_TRACE_TOP_KEYS)
     if extra_top:
-        fail("ERR_UNKNOWN_FIELD_REJECTED", f"Unknown top-level keys: {extra_top}")
+        fail("ERR_UNKNOWN_FIELD_REJECTED", f"Rejected {len(extra_top)} unknown top-level key(s).")
 
     schema_version = payload.get("schema_version")
     if not _is_str_in(schema_version, ALLOWED_DB_SCHEMA_VERSIONS):
-        fail("ERR_SCHEMA_VERSION_INVALID", f"Unsupported schema_version: {schema_version!r}")
+        fail(
+            "ERR_SCHEMA_VERSION_INVALID", _describe_invalid_value("schema_version", schema_version)
+        )
 
     app_id = payload.get("application_id")
     if not isinstance(app_id, str) or not app_id.strip():
@@ -134,22 +171,24 @@ def _validate_trace_structure(
 
     app_type = payload.get("application_type")
     if not _is_str_in(app_type, ALLOWED_APPLICATION_TYPES):
-        fail("ERR_APP_TYPE", f"Invalid application_type: {app_type!r}")
+        fail("ERR_APP_TYPE", _describe_invalid_value("application_type", app_type))
 
     ingestion_mode = payload.get("ingestion_mode")
     if not _is_str_in(ingestion_mode, ALLOWED_INGESTION_MODES):
-        fail("ERR_INGESTION_MODE_INVALID", f"Invalid ingestion_mode: {ingestion_mode!r}")
+        fail(
+            "ERR_INGESTION_MODE_INVALID", _describe_invalid_value("ingestion_mode", ingestion_mode)
+        )
 
     if not isinstance(payload.get("is_partial_walkthrough"), bool):
         fail("ERR_ENVELOPE_INVALID_TYPE", "is_partial_walkthrough must be a boolean.")
 
     env = payload.get("environment")
     if not _is_str_in(env, ALLOWED_ENVIRONMENTS):
-        fail("ERR_ENVIRONMENT_INVALID", f"Invalid environment: {env!r}")
+        fail("ERR_ENVIRONMENT_INVALID", _describe_invalid_value("environment", env))
 
     exec_status = payload.get("execution_status")
     if not _is_str_in(exec_status, TRACE_EXECUTION_STATUSES):
-        fail("ERR_EXECUTION_STATUS", f"Invalid execution_status: {exec_status!r}")
+        fail("ERR_EXECUTION_STATUS", _describe_invalid_value("execution_status", exec_status))
 
     last_app_state = payload.get("last_app_state")
     last_rag_stage = payload.get("last_rag_stage")
@@ -169,9 +208,9 @@ def _validate_trace_structure(
     started_dt = _parse_iso_datetime(payload.get("started_at"))
     completed_dt = _parse_iso_datetime(payload.get("completed_at"))
     if started_dt is None:
-        fail("ERR_TIMESTAMP", f"Invalid started_at: {payload.get('started_at')!r}")
+        fail("ERR_TIMESTAMP", _describe_invalid_value("started_at", payload.get("started_at")))
     if completed_dt is None:
-        fail("ERR_TIMESTAMP", f"Invalid completed_at: {payload.get('completed_at')!r}")
+        fail("ERR_TIMESTAMP", _describe_invalid_value("completed_at", payload.get("completed_at")))
     if started_dt is not None and completed_dt is not None and started_dt > completed_dt:
         fail("ERR_TIMESTAMP", "started_at must be <= completed_at.")
 
@@ -205,47 +244,56 @@ def _validate_trace_structure(
         if not isinstance(eid, str) or not eid.strip():
             fail("ERR_EVENT_ID_INVALID", f"Event at index {idx} has invalid event_id.")
         elif eid in seen_event_ids:
-            fail("ERR_DUPLICATE_EVENT_ID", f"Duplicate event_id {eid!r}.")
+            fail("ERR_DUPLICATE_EVENT_ID", f"Event at index {idx} has duplicate event_id.")
         else:
             seen_event_ids.add(eid)
 
         seq = ev.get("sequence_number")
         if not is_strict_int(seq) or seq < 1:
-            fail("ERR_EVENT_SEQ_ORDER", f"Event {eid!r} has invalid sequence_number {seq!r}.")
+            fail(
+                "ERR_EVENT_SEQ_ORDER",
+                f"Event at index {idx} has invalid sequence_number ({_describe_invalid_value('sequence_number', seq)}).",
+            )
         elif seq in seen_seqs:
             fail("ERR_EVENT_SEQ_ORDER", f"Duplicate sequence_number {seq}.")
         else:
             seen_seqs.add(seq)
 
         if _parse_iso_datetime(ev.get("timestamp")) is None:
-            fail("ERR_TIMESTAMP", f"Event {eid!r} has invalid timestamp.")
+            fail("ERR_TIMESTAMP", f"Event at index {idx} has invalid timestamp.")
 
         et = ev.get("event_type")
         if not _is_str_in(et, ALLOWED_EVENT_TYPES):
-            fail("ERR_EVENT_TYPE_INVALID", f"Event {eid!r} has invalid event_type {et!r}.")
+            fail(
+                "ERR_EVENT_TYPE_INVALID",
+                f"Event at index {idx} has invalid event_type ({_describe_invalid_value('event_type', et)}).",
+            )
 
         for str_key in ("step_name", "actor", "status", "span_id", "parent_span_id"):
             str_val = ev.get(str_key)
             if str_val is not None and not isinstance(str_val, str):
                 fail(
                     "ERR_ENVELOPE_INVALID_TYPE",
-                    f"Event {eid!r} field {str_key} must be a string or null.",
+                    f"Event at index {idx} field {str_key} must be a string or null.",
                 )
 
         lat = ev.get("latency_ms")
         if lat is not None and (not is_strict_int(lat) or lat < 0):
-            fail("ERR_LATENCY_INVALID", f"Event {eid!r} has negative or non-int latency_ms.")
+            fail("ERR_LATENCY_INVALID", f"Event at index {idx} has negative or non-int latency_ms.")
 
         attrs = ev.get("attributes")
         if not isinstance(attrs, dict):
-            fail("ERR_EVENT_ATTRIBUTES_INVALID", f"Event {eid!r} attributes must be an object.")
+            fail(
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"Event at index {idx} attributes must be an object.",
+            )
         elif et == "approval" and attrs.get("superseded_by_approval_id") is not None:
             fail(
                 "ERR_APPROVAL_SUPERSEDED_BY_NON_NULL",
-                f"Stored approval event {eid!r} must have superseded_by_approval_id = null.",
+                f"Stored approval event at index {idx} must have superseded_by_approval_id = null.",
             )
 
-    for ev in events:
+    for idx, ev in enumerate(events, 1):
         if not isinstance(ev, dict):
             continue
         parent_id = ev.get("parent_event_id")
@@ -257,7 +305,7 @@ def _validate_trace_structure(
         ):
             fail(
                 "ERR_PARENT_EVENT_UNRESOLVED",
-                f"Event {ev.get('event_id')!r} references missing parent_event_id {parent_id!r}.",
+                f"Event at index {idx} references missing or invalid parent_event_id ({_describe_invalid_value('parent_event_id', parent_id)}).",
             )
 
     return codes, messages
@@ -282,28 +330,30 @@ class IngestTraceUseCase:
         failure_codes, failure_messages = _validate_trace_structure(trace_payload)
         if failure_codes:
             quarantine_id = f"quar_{uuid.uuid4().hex[:16]}"
-            raw_tid = (
-                str(trace_payload.get("trace_id") or "") if isinstance(trace_payload, dict) else ""
+            raw_tid = _safe_quarantine_metadata(
+                trace_payload.get("trace_id") if isinstance(trace_payload, dict) else None,
+                default="unknown",
+                max_len=128,
             )
-            raw_schema = (
-                str(trace_payload.get("schema_version") or "unknown")
-                if isinstance(trace_payload, dict)
-                else "unknown"
+            raw_schema = _safe_quarantine_metadata(
+                trace_payload.get("schema_version") if isinstance(trace_payload, dict) else None,
+                default="unknown",
+                max_len=32,
             )
-            raw_mode = (
-                str(trace_payload.get("ingestion_mode") or "UNKNOWN")
-                if isinstance(trace_payload, dict)
-                else "UNKNOWN"
+            raw_mode = _safe_quarantine_metadata(
+                trace_payload.get("ingestion_mode") if isinstance(trace_payload, dict) else None,
+                default="UNKNOWN",
+                max_len=32,
             )
-            details = "; ".join(failure_messages)[:2000]
+            details = _sanitize_diagnostic_text("; ".join(failure_messages))
             reject = QuarantinedTraceRecord(
                 quarantine_id=quarantine_id,
-                trace_id=(raw_tid or "unknown")[:128],
+                trace_id=raw_tid,
                 failure_codes=tuple(failure_codes),
                 failure_details=details,
-                schema_version=raw_schema[:32],
+                schema_version=raw_schema,
                 validator_version=self._validator_version[:32],
-                ingestion_mode=raw_mode[:32],
+                ingestion_mode=raw_mode,
                 producer_build_ref=self._producer_build_ref[:128],
             )
             with self._uow_factory() as uow:

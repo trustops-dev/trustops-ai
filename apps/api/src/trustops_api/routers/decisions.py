@@ -78,6 +78,7 @@ def pre_tool_policy_check(
         check_id=str(result["check_id"]),
         target_proposal_id=str(result["target_proposal_id"]),
         policy_bundle_version=str(result["policy_bundle_version"]),
+        policy_kb_version=str(result["policy_kb_version"]),
         check_mode="STUB_CONTRACT_TEST",
         evaluated_policies=list(result["evaluated_policies"]),
         authorization_snapshot=dict(result["authorization_snapshot"]),
