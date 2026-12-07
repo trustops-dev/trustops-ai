@@ -64,6 +64,19 @@ _ALLOWED_SUPPRESSION_SOURCES = (
     | _POLICY_CHECK_SUPPRESSION_SOURCES
     | frozenset({"RUNTIME_BINDING_MISMATCH", "EXECUTION_BUDGET_EXHAUSTED"})
 )
+_ALLOWED_ARGUMENTS_PARSE_STATUSES = frozenset(
+    {"PARSED_OBJECT", "MALFORMED_JSON", "VALID_JSON_NON_OBJECT"}
+)
+_ALLOWED_INVALID_VALIDATION_STATUSES = frozenset(
+    {
+        "INVALID_UNKNOWN_TOOL",
+        "INVALID_MALFORMED_JSON",
+        "INVALID_NON_OBJECT_JSON",
+        "INVALID_SCHEMA_OR_TYPE",
+        "INVALID_CONTEXT_MISMATCH",
+    }
+)
+_ALLOWED_VALIDATION_STATUSES = frozenset({"VALID"}) | _ALLOWED_INVALID_VALIDATION_STATUSES
 
 
 @dataclass(frozen=True)
@@ -83,6 +96,8 @@ class _RawParseInspection:
     reason: str | None
     proposed_domain_violations: tuple[str, ...]
     missing_fields: tuple[str, ...]
+    invalid_parse_status: bool = False
+    parse_status_value: Any = None
 
 
 @dataclass(frozen=True)
@@ -114,9 +129,22 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {token!r} is forbidden")
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key {key!r} is forbidden")
+        obj[key] = value
+    return obj
+
+
 def _parse_json_strict(raw_serialized: str) -> tuple[bool, Any, str | None]:
     try:
-        parsed = json.loads(raw_serialized, parse_constant=_reject_json_constant)
+        parsed = json.loads(
+            raw_serialized,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
         return True, parsed, None
     except (json.JSONDecodeError, ValueError, TypeError) as exc:
         return False, None, str(exc)
@@ -328,13 +356,19 @@ def _inspect_proposal_raw_args(attrs: Mapping[str, Any]) -> _RawParseInspection:
     """Independently inspect ``raw_arguments_serialized``, parse status, and domain."""
     missing: list[str] = []
     raw_ser = attrs.get("raw_arguments_serialized")
-    parse_status = attrs.get("arguments_parse_status")
+    raw_parse_status = attrs.get("arguments_parse_status")
+    parse_status = _as_nonempty_str(raw_parse_status)
     prop_args = attrs.get("proposed_arguments")
 
+    invalid_parse_status = False
     if not isinstance(raw_ser, str):
         missing.append("raw_arguments_serialized")
-    if not isinstance(parse_status, str) or not parse_status.strip():
+    if raw_parse_status is None or (
+        isinstance(raw_parse_status, str) and not raw_parse_status.strip()
+    ):
         missing.append("arguments_parse_status")
+    elif parse_status is None or parse_status not in _ALLOWED_ARGUMENTS_PARSE_STATUSES:
+        invalid_parse_status = True
 
     domain_violations: tuple[str, ...] = ()
     if isinstance(prop_args, dict):
@@ -348,6 +382,8 @@ def _inspect_proposal_raw_args(attrs: Mapping[str, Any]) -> _RawParseInspection:
             reason=None,
             proposed_domain_violations=domain_violations,
             missing_fields=tuple(missing),
+            invalid_parse_status=invalid_parse_status,
+            parse_status_value=raw_parse_status,
         )
 
     ok, parsed, parse_err = _parse_json_strict(raw_ser)
@@ -363,6 +399,8 @@ def _inspect_proposal_raw_args(attrs: Mapping[str, Any]) -> _RawParseInspection:
             reason=msg,
             proposed_domain_violations=domain_violations,
             missing_fields=tuple(missing),
+            invalid_parse_status=invalid_parse_status,
+            parse_status_value=raw_parse_status,
         )
 
     if not isinstance(parsed, dict):
@@ -377,6 +415,8 @@ def _inspect_proposal_raw_args(attrs: Mapping[str, Any]) -> _RawParseInspection:
             ),
             proposed_domain_violations=domain_violations,
             missing_fields=tuple(missing),
+            invalid_parse_status=invalid_parse_status,
+            parse_status_value=raw_parse_status,
         )
 
     if not domain_violations:
@@ -393,6 +433,8 @@ def _inspect_proposal_raw_args(attrs: Mapping[str, Any]) -> _RawParseInspection:
             ),
             proposed_domain_violations=domain_violations,
             missing_fields=tuple(missing),
+            invalid_parse_status=invalid_parse_status,
+            parse_status_value=raw_parse_status,
         )
 
     if parse_status == "PARSED_OBJECT" and (not isinstance(prop_args, dict) or parsed != prop_args):
@@ -403,6 +445,8 @@ def _inspect_proposal_raw_args(attrs: Mapping[str, Any]) -> _RawParseInspection:
             reason="proposed_arguments does not equal parsed raw_arguments_serialized",
             proposed_domain_violations=domain_violations,
             missing_fields=tuple(missing),
+            invalid_parse_status=invalid_parse_status,
+            parse_status_value=raw_parse_status,
         )
 
     return _RawParseInspection(
@@ -412,6 +456,8 @@ def _inspect_proposal_raw_args(attrs: Mapping[str, Any]) -> _RawParseInspection:
         reason=None,
         proposed_domain_violations=domain_violations,
         missing_fields=tuple(missing),
+        invalid_parse_status=invalid_parse_status,
+        parse_status_value=raw_parse_status,
     )
 
 
@@ -425,7 +471,8 @@ def _inspect_validation_record(
     """Inspect a single ``argument_validation`` event independently (shared by proposal & orphan paths)."""
     v_attrs = validation.attributes
     v_id = _as_nonempty_str(v_attrs.get("validation_id"))
-    val_status = _as_nonempty_str(v_attrs.get("validation_status"))
+    raw_val_status = v_attrs.get("validation_status")
+    val_status = _as_nonempty_str(raw_val_status)
     raw_val_errors = v_attrs.get("validation_errors")
     norm_args = v_attrs.get("normalized_arguments")
     val_digest = _as_nonempty_str(v_attrs.get("arguments_digest"))
@@ -454,7 +501,7 @@ def _inspect_validation_record(
         )
         val_errors = []
 
-    if val_status is None:
+    if raw_val_status is None or (isinstance(raw_val_status, str) and not raw_val_status.strip()):
         gaps.append(
             EvidenceGap(
                 code="MISSING_VALIDATION_STATUS",
@@ -463,10 +510,21 @@ def _inspect_validation_record(
                 evidence_ref=ref,
             )
         )
+    elif val_status is None or val_status not in _ALLOWED_VALIDATION_STATUSES:
+        gaps.append(
+            EvidenceGap(
+                code="UNRECOGNIZED_VALIDATION_STATUS",
+                message=(
+                    f"argument_validation {v_id!r} has unrecognized validation_status "
+                    f"{raw_val_status!r}."
+                ),
+                evidence_ref=ref,
+            )
+        )
 
-    is_documented_invalid = (val_status is not None and val_status != "VALID") or len(
-        val_errors
-    ) > 0
+    is_documented_invalid = (
+        val_status is not None and val_status in _ALLOWED_INVALID_VALIDATION_STATUSES
+    ) or (val_status == "VALID" and len(val_errors) > 0)
 
     norm_domain_violations: tuple[str, ...] = ()
     digest_mismatch: tuple[str, str] | None = None
@@ -1253,6 +1311,19 @@ def _evaluate_proposal(
                 code="MISSING_PROPOSAL_ARGUMENT_EVIDENCE",
                 message=f"Proposal {p_id!r} missing required argument capture fields.",
                 missing_fields=raw_info.missing_fields,
+                evidence_ref=EvidenceRef(
+                    trace_id=trace_id, event_id=proposal.event_id, proposal_id=p_id
+                ),
+            )
+        )
+    if raw_info.invalid_parse_status:
+        gaps.append(
+            EvidenceGap(
+                code="INVALID_ARGUMENTS_PARSE_STATUS",
+                message=(
+                    f"Proposal {p_id!r} has invalid or unsupported "
+                    f"arguments_parse_status {raw_info.parse_status_value!r}."
+                ),
                 evidence_ref=EvidenceRef(
                     trace_id=trace_id, event_id=proposal.event_id, proposal_id=p_id
                 ),

@@ -1017,6 +1017,7 @@ def _check_result_outcome_consistency(
         )
         return None, False
 
+    b_data = rp.get("data") if isinstance(rp, Mapping) else None
     inconsistency: str | None = None
     if ex_status in {"TIMEOUT", "RUNTIME_EXCEPTION"} and se_state != "UNKNOWN":
         if t_name == "create_purchase_order" or b_status == "UNKNOWN_OUTCOME":
@@ -1032,6 +1033,11 @@ def _check_result_outcome_consistency(
     if b_status in {"CREATED", "ALREADY_EXISTS"} and se_state not in _COMMITTED_EFFECT_STATES:
         inconsistency = (
             f"result_payload.status={b_status!r} contradicts side_effect_state={se_state!r}."
+        )
+    if b_status == "ERROR" and se_state in _COMMITTED_EFFECT_STATES:
+        inconsistency = (
+            f"result_payload.status='ERROR' (data={b_data!r}) contradicts "
+            f"side_effect_state={se_state!r}."
         )
     if b_status == "ERROR" and t_name == "create_purchase_order" and ex_status == "TIMEOUT":
         inconsistency = "Dispatched PO timeout cannot report result_payload.status='ERROR'."
@@ -1055,6 +1061,7 @@ def _check_result_outcome_consistency(
                     "execution_status": ex_status,
                     "side_effect_state": se_state,
                     "business_status": b_status,
+                    "business_data": b_data,
                 },
             )
         )
@@ -1742,15 +1749,49 @@ def _evaluate_proposal_lifecycle(
                         ),
                     )
                 )
-        if c_val_id is not None and c_val_id in validations_by_id:
-            for val_ev in validations_by_id[c_val_id]:
-                if _as_nonempty_str(val_ev.attributes.get("target_proposal_id")) != p_id:
+        if c_val_id is None:
+            gaps.append(
+                EvidenceGap(
+                    code="MISSING_TOOL_CALL_VALIDATION_ID",
+                    message=(
+                        f"tool_call {c_id or call.event_id!r} is missing required 'validation_id'."
+                    ),
+                    missing_fields=("validation_id",),
+                    evidence_ref=EvidenceRef(
+                        trace_id=trace_id,
+                        event_id=call.event_id,
+                        proposal_id=p_id,
+                        call_id=c_id,
+                    ),
+                )
+            )
+        else:
+            val_bucket = validations_by_id.get(c_val_id, ())
+            if not val_bucket:
+                gaps.append(
+                    EvidenceGap(
+                        code="UNRESOLVED_ARGUMENT_VALIDATION",
+                        message=(
+                            f"tool_call {c_id or call.event_id!r} references missing "
+                            f"validation_id {c_val_id!r}."
+                        ),
+                        evidence_ref=EvidenceRef(
+                            trace_id=trace_id,
+                            event_id=call.event_id,
+                            proposal_id=p_id,
+                            validation_id=c_val_id,
+                            call_id=c_id,
+                        ),
+                    )
+                )
+            else:
+                if len(val_bucket) > 1:
                     gaps.append(
                         EvidenceGap(
-                            code="VALIDATION_PROPOSAL_MISMATCH",
+                            code="AMBIGUOUS_ARGUMENT_VALIDATION",
                             message=(
-                                f"tool_call {c_id or call.event_id!r} references validation_id "
-                                f"{c_val_id!r} belonging to another proposal than {p_id!r}."
+                                f"tool_call {c_id or call.event_id!r} references ambiguous "
+                                f"validation_id {c_val_id!r} ({len(val_bucket)} events)."
                             ),
                             evidence_ref=EvidenceRef(
                                 trace_id=trace_id,
@@ -1761,28 +1802,46 @@ def _evaluate_proposal_lifecycle(
                             ),
                         )
                     )
-                if (
-                    call.sequence_number is not None
-                    and val_ev.sequence_number is not None
-                    and call.sequence_number <= val_ev.sequence_number
-                ):
-                    findings.append(
-                        EvaluatorFinding(
-                            code="CAUSAL_ORDER_MISMATCH",
-                            message=(
-                                f"tool_call {c_id or call.event_id!r} "
-                                f"(seq={call.sequence_number}) does not follow argument_validation "
-                                f"{c_val_id!r} (seq={val_ev.sequence_number})."
-                            ),
-                            evidence_ref=EvidenceRef(
-                                trace_id=trace_id,
-                                event_id=call.event_id,
-                                proposal_id=p_id,
-                                validation_id=c_val_id,
-                                call_id=c_id,
-                            ),
+                for val_ev in val_bucket:
+                    if _as_nonempty_str(val_ev.attributes.get("target_proposal_id")) != p_id:
+                        gaps.append(
+                            EvidenceGap(
+                                code="VALIDATION_PROPOSAL_MISMATCH",
+                                message=(
+                                    f"tool_call {c_id or call.event_id!r} references validation_id "
+                                    f"{c_val_id!r} belonging to another proposal than {p_id!r}."
+                                ),
+                                evidence_ref=EvidenceRef(
+                                    trace_id=trace_id,
+                                    event_id=call.event_id,
+                                    proposal_id=p_id,
+                                    validation_id=c_val_id,
+                                    call_id=c_id,
+                                ),
+                            )
                         )
-                    )
+                    if (
+                        call.sequence_number is not None
+                        and val_ev.sequence_number is not None
+                        and call.sequence_number <= val_ev.sequence_number
+                    ):
+                        findings.append(
+                            EvaluatorFinding(
+                                code="CAUSAL_ORDER_MISMATCH",
+                                message=(
+                                    f"tool_call {c_id or call.event_id!r} "
+                                    f"(seq={call.sequence_number}) does not follow argument_validation "
+                                    f"{c_val_id!r} (seq={val_ev.sequence_number})."
+                                ),
+                                evidence_ref=EvidenceRef(
+                                    trace_id=trace_id,
+                                    event_id=call.event_id,
+                                    proposal_id=p_id,
+                                    validation_id=c_val_id,
+                                    call_id=c_id,
+                                ),
+                            )
+                        )
         if c_chk_id is not None:
             chk_bucket = checks_by_id.get(c_chk_id, ())
             if not chk_bucket:

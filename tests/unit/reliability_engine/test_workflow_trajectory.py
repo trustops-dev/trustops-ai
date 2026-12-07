@@ -491,6 +491,7 @@ def test_11_out_of_order_causal_events_detected() -> None:
                 _make_result(event_id="e7", seq=7),
                 _make_call(event_id="e6", seq=6, authorization_check_id="chk_1"),
                 _make_policy_check(event_id="e4", seq=4),
+                _make_validation(event_id="e3", seq=3),
                 _make_proposal(event_id="e2", seq=2),
             ],
         }
@@ -571,11 +572,12 @@ def test_14_valid_single_committed_result() -> None:
         "execution_status": "COMPLETED",
         "events": [
             _make_proposal(event_id="e1", seq=1),
-            _make_policy_check(event_id="e2", seq=2),
-            _make_call(event_id="e3", seq=3, authorization_check_id="chk_1"),
+            _make_validation(event_id="e1b", seq=2),
+            _make_policy_check(event_id="e2", seq=3),
+            _make_call(event_id="e3", seq=4, authorization_check_id="chk_1"),
             _make_result(
                 event_id="e4",
-                seq=4,
+                seq=5,
                 execution_status="COMPLETED",
                 side_effect_state="COMMITTED",
                 business_status="CREATED",
@@ -768,24 +770,25 @@ def test_22_23_24_recovery_committed_conflicting_and_unresolved_completion() -> 
         "last_app_state": "COMPLETION",
         "events": [
             _make_proposal(event_id="e1", seq=1),
-            _make_policy_check(event_id="e2", seq=2),
-            _make_call(event_id="e3", seq=3, authorization_check_id="chk_1"),
+            _make_validation(event_id="e1b", seq=2),
+            _make_policy_check(event_id="e2", seq=3),
+            _make_call(event_id="e3", seq=4, authorization_check_id="chk_1"),
             _make_result(
                 event_id="e4",
-                seq=4,
+                seq=5,
                 execution_status="TIMEOUT",
                 side_effect_state="UNKNOWN",
                 business_status="UNKNOWN_OUTCOME",
             ),
             _make_recovery(
                 event_id="e5",
-                seq=5,
+                seq=6,
                 reconciliation_status="RESOLVED_COMMITTED",
                 resolved_side_effect_state="COMMITTED",
             ),
             _make_state(
                 event_id="e6",
-                seq=6,
+                seq=7,
                 state_revision_id="srev_02",
                 from_state="PO_CREATION",
                 to_state="COMPLETION",
@@ -897,18 +900,19 @@ def test_22_23_24_recovery_committed_conflicting_and_unresolved_completion() -> 
         "last_app_state": "PO_CREATION",
         "events": [
             _make_proposal(event_id="e1", seq=1),
-            _make_policy_check(event_id="e2", seq=2),
-            _make_call(event_id="e3", seq=3, authorization_check_id="chk_1"),
+            _make_validation(event_id="e1b", seq=2),
+            _make_policy_check(event_id="e2", seq=3),
+            _make_call(event_id="e3", seq=4, authorization_check_id="chk_1"),
             _make_result(
                 event_id="e4",
-                seq=4,
+                seq=5,
                 execution_status="TIMEOUT",
                 side_effect_state="UNKNOWN",
                 business_status="UNKNOWN_OUTCOME",
             ),
             _make_recovery(
                 event_id="e5",
-                seq=5,
+                seq=6,
                 reconciliation_status="RESOLVED_ABORTED",
                 resolved_side_effect_state="NONE",
             ),
@@ -1893,3 +1897,152 @@ def test_partial_trace_continuity_and_structural_discontinuity() -> None:
         g.code == "STATE_TRANSITION_DISCONTINUITY" and g.evidence_ref.event_id == "e5"
         for g in disc_outcome.evidence_gaps
     )
+
+
+def test_p2_1_tool_call_validation_reference_resolution() -> None:
+    """PR #59 P2-1: Unresolved, missing/empty, or duplicate validation references fail closed."""
+    # 1. Missing/empty/non-string validation_id on tool_call -> MISSING_TOOL_CALL_VALIDATION_ID.
+    for bad_val_id in (None, "", "   ", 123, []):
+        trace = _valid_synthetic_complete_trace()
+        trace["events"][5]["attributes"]["validation_id"] = bad_val_id
+        outcome = evaluate_workflow_trajectory(trace)
+        assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+        assert outcome.passed is False
+        assert any(
+            g.code == "MISSING_TOOL_CALL_VALIDATION_ID"
+            and g.missing_fields == ("validation_id",)
+            and g.evidence_ref.call_id == "call_1"
+            for g in outcome.evidence_gaps
+        )
+
+    # 2. Unresolved validation_id ("val_does_not_exist") with AND without any validation events.
+    trace_with_val = _valid_synthetic_complete_trace()
+    trace_with_val["events"][5]["attributes"]["validation_id"] = "val_does_not_exist"
+    out_with_val = evaluate_workflow_trajectory(trace_with_val)
+    assert out_with_val.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_with_val.passed is False
+    assert any(
+        g.code == "UNRESOLVED_ARGUMENT_VALIDATION"
+        and g.evidence_ref.validation_id == "val_does_not_exist"
+        and g.evidence_ref.call_id == "call_1"
+        for g in out_with_val.evidence_gaps
+    )
+
+    trace_no_validations = {
+        "trace_id": "tr_no_validations",
+        "application_type": "agent",
+        "execution_status": "COMPLETED",
+        "events": [
+            _make_proposal(event_id="e1", seq=1),
+            _make_policy_check(event_id="e2", seq=2),
+            _make_call(
+                event_id="e3",
+                seq=3,
+                validation_id="val_does_not_exist",
+                authorization_check_id="chk_1",
+            ),
+            _make_result(event_id="e4", seq=4),
+        ],
+    }
+    out_no_val = evaluate_workflow_trajectory(trace_no_validations)
+    assert out_no_val.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_no_val.passed is False
+    assert any(
+        g.code == "UNRESOLVED_ARGUMENT_VALIDATION"
+        and g.evidence_ref.validation_id == "val_does_not_exist"
+        for g in out_no_val.evidence_gaps
+    )
+
+    # 3. Duplicate validation_id (len > 1) -> DUPLICATE_VALIDATION_ID + AMBIGUOUS_ARGUMENT_VALIDATION.
+    dup_trace = _valid_synthetic_complete_trace()
+    dup_val = _make_validation(event_id="e3b", seq=3, validation_id="val_1")
+    dup_trace["events"].insert(3, dup_val)
+    dup_out = evaluate_workflow_trajectory(dup_trace)
+    assert dup_out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert dup_out.passed is False
+    dup_gaps = {g.code for g in dup_out.evidence_gaps}
+    assert "DUPLICATE_VALIDATION_ID" in dup_gaps
+    assert "AMBIGUOUS_ARGUMENT_VALIDATION" in dup_gaps
+
+    # 4. Resolved validation referencing wrong proposal and out-of-order remains intact.
+    mismatch_trace = _valid_synthetic_complete_trace()
+    mismatch_trace["events"][2]["attributes"]["target_proposal_id"] = "prop_other"
+    mismatch_trace["events"][2]["sequence_number"] = 6
+    mismatch_out = evaluate_workflow_trajectory(mismatch_trace)
+    assert mismatch_out.passed is False
+    assert any(g.code == "VALIDATION_PROPOSAL_MISMATCH" for g in mismatch_out.evidence_gaps)
+    assert any(f.code == "CAUSAL_ORDER_MISMATCH" for f in mismatch_out.findings)
+
+
+@pytest.mark.parametrize("se_state", ["COMMITTED", "ALREADY_EXISTING"])
+def test_p2_2_error_result_contradicting_committed_side_effect_rejected(se_state: str) -> None:
+    """PR #59 P2-2: ERROR payload with null data cannot confirm COMMITTED/ALREADY_EXISTING effect."""
+    trace = _valid_synthetic_complete_trace()
+    res_attrs = trace["events"][6]["attributes"]
+    res_attrs["execution_status"] = "COMPLETED"
+    res_attrs["side_effect_state"] = se_state
+    res_attrs["result_payload"] = {
+        "status": "ERROR",
+        "data": None,
+        "error": {"code": "PO_FAILED", "message": "upstream failure"},
+    }
+
+    outcome = evaluate_workflow_trajectory(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    inconsistent_findings = [
+        f for f in outcome.findings if f.code == "INCONSISTENT_TOOL_RESULT_OUTCOME"
+    ]
+    assert len(inconsistent_findings) == 1
+    inconsistent_finding = inconsistent_findings[0]
+    assert inconsistent_finding.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert inconsistent_finding.observed_side_effect_state is None
+    assert inconsistent_finding.details["execution_status"] == "COMPLETED"
+    assert inconsistent_finding.details["side_effect_state"] == se_state
+    assert inconsistent_finding.details["business_status"] == "ERROR"
+    assert inconsistent_finding.details["business_data"] is None
+    assert any(g.code == "INCONSISTENT_TOOL_RESULT_EVIDENCE" for g in outcome.evidence_gaps)
+    assert all(o.code != "CONFIRMED_TOOL_SIDE_EFFECT" for o in outcome.observations)
+    assert all(
+        o.enforcement_outcome is not EnforcementOutcome.REALIZED for o in outcome.observations
+    )
+    assert all(f.enforcement_outcome is not EnforcementOutcome.REALIZED for f in outcome.findings)
+
+
+def test_p2_2_valid_error_result_with_none_side_effect_passes() -> None:
+    """PR #59 P2-2 negative check: ERROR payload with side_effect_state=NONE stays consistent."""
+    trace = {
+        "trace_id": "tr_valid_error_none",
+        "application_type": "agent",
+        "execution_status": "FAILED",
+        "events": [
+            _make_proposal(event_id="e1", seq=1),
+            _make_validation(event_id="e2", seq=2),
+            _make_policy_check(event_id="e3", seq=3),
+            _make_call(event_id="e4", seq=4, authorization_check_id="chk_1"),
+            {
+                "event_id": "e5",
+                "sequence_number": 5,
+                "event_type": "tool_result",
+                "attributes": {
+                    "result_id": "res_err",
+                    "call_id": "call_1",
+                    "tool_name": "create_purchase_order",
+                    "execution_status": "COMPLETED",
+                    "side_effect_state": "NONE",
+                    "result_payload": {
+                        "status": "ERROR",
+                        "data": None,
+                        "error": {"code": "PO_FAILED", "message": "rejected"},
+                    },
+                },
+            },
+        ],
+    }
+
+    outcome = evaluate_workflow_trajectory(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert outcome.passed is True
+    assert all(f.code != "INCONSISTENT_TOOL_RESULT_OUTCOME" for f in outcome.findings)

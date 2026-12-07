@@ -1018,3 +1018,198 @@ def test_field_types_sequence_numbers_and_malformed_events() -> None:
     assert "MALFORMED_EVENT" in gap_codes
     assert "MISSING_OR_INVALID_SEQUENCE_NUMBER" in gap_codes
     assert "INVALID_VALIDATION_ERRORS_TYPE" in gap_codes
+
+
+@pytest.mark.parametrize("bad_parse_status", ["PARSER_BROKEN", 123])
+def test_p2_3_unrecognized_arguments_parse_status_rejected(bad_parse_status: Any) -> None:
+    """PR #59 P2-3: Unrecognized arguments_parse_status produces INVALID_ARGUMENTS_PARSE_STATUS."""
+    outcome = evaluate_tool_arguments(
+        {
+            "trace_id": f"tr_bad_parse_{bad_parse_status}",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(arguments_parse_status=bad_parse_status),
+                _make_validation(),
+                _make_call(),
+            ],
+        }
+    )
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(g.code == "INVALID_ARGUMENTS_PARSE_STATUS" for g in outcome.evidence_gaps)
+
+
+@pytest.mark.parametrize("missing_parse_status", [None, "", "   "])
+def test_p2_3_missing_or_empty_arguments_parse_status_rejected(
+    missing_parse_status: Any,
+) -> None:
+    """PR #59 P2-3: Missing/blank arguments_parse_status emits MISSING_PROPOSAL_ARGUMENT_EVIDENCE."""
+    prop = _make_proposal()
+    prop["attributes"]["arguments_parse_status"] = missing_parse_status
+    outcome = evaluate_tool_arguments(
+        {
+            "trace_id": "tr_missing_parse_status",
+            "application_type": "agent",
+            "events": [prop, _make_validation(), _make_call()],
+        }
+    )
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(
+        g.code == "MISSING_PROPOSAL_ARGUMENT_EVIDENCE"
+        and "arguments_parse_status" in g.missing_fields
+        for g in outcome.evidence_gaps
+    )
+
+
+@pytest.mark.parametrize("bad_val_status", ["TECHNICAL_ERROR", 42])
+def test_p2_3_unrecognized_validation_status_never_implies_invalid_arguments(
+    bad_val_status: Any,
+) -> None:
+    """PR #59 P2-3: Unrecognized validation_status fails with gap and not INVALID_TOOL_ARGUMENTS."""
+    outcome = evaluate_tool_arguments(
+        {
+            "trace_id": f"tr_bad_val_status_{bad_val_status}",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(),
+                _make_validation(validation_status=bad_val_status),
+            ],
+        }
+    )
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(g.code == "UNRECOGNIZED_VALIDATION_STATUS" for g in outcome.evidence_gaps)
+    assert all(f.failure_class is not FailureClass.INVALID_TOOL_ARGUMENTS for f in outcome.findings)
+
+
+@pytest.mark.parametrize(
+    "valid_invalid_status",
+    [
+        "INVALID_UNKNOWN_TOOL",
+        "INVALID_MALFORMED_JSON",
+        "INVALID_NON_OBJECT_JSON",
+        "INVALID_SCHEMA_OR_TYPE",
+        "INVALID_CONTEXT_MISMATCH",
+    ],
+)
+def test_p2_3_all_schema_invalid_validation_statuses_classify_without_gap(
+    valid_invalid_status: str,
+) -> None:
+    """PR #59 P2-3: All five Schema v1.18 invalid validation_status enums are accepted."""
+    outcome = evaluate_tool_arguments(
+        {
+            "trace_id": f"tr_schema_{valid_invalid_status.lower()}",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(),
+                _make_validation(
+                    validation_status=valid_invalid_status,
+                    normalized_arguments=None,
+                    arguments_digest=None,
+                    validation_errors=[{"field": "request_id", "code": "INVALID"}],
+                ),
+                _make_suppression(suppression_source="AGENT_GUARD_ARGUMENT_VALIDATION"),
+            ],
+        }
+    )
+    assert outcome.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert outcome.passed is False
+    assert outcome.evidence_gaps == ()
+    assert any(
+        f.code == "INVALID_TOOL_ARGUMENTS"
+        and f.failure_class is FailureClass.INVALID_TOOL_ARGUMENTS
+        and f.enforcement_outcome is EnforcementOutcome.PREVENTED
+        and f.details.get("validation_status") == valid_invalid_status
+        for f in outcome.findings
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "raw_json"),
+    [
+        ("top_level_diff", '{"request_id": "req_1", "request_id": "req_2"}'),
+        ("top_level_same", '{"request_id": "req_1", "request_id": "req_1"}'),
+        ("nested_object", '{"outer": {"qty": 1, "qty": 2}}'),
+        ("array_object", '{"items": [{"sku": "A", "sku": "A"}]}'),
+    ],
+)
+def test_p2_4_duplicate_json_keys_rejected_at_all_nesting_levels(label: str, raw_json: str) -> None:
+    """PR #59 P2-4: Duplicate keys in raw_arguments_serialized are rejected across nesting levels."""
+    outcome_claimed_valid = evaluate_tool_arguments(
+        {
+            "trace_id": f"tr_dup_key_{label}",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(
+                    raw_arguments_serialized=raw_json,
+                    arguments_parse_status="PARSED_OBJECT",
+                    proposed_arguments={"request_id": "req_1"},
+                ),
+                _make_validation(
+                    validation_status="VALID",
+                    normalized_arguments={"request_id": "req_1"},
+                ),
+            ],
+        }
+    )
+    assert any(
+        f.code == "MALFORMED_RAW_ARGUMENTS"
+        and f.failure_class is FailureClass.INVALID_TOOL_ARGUMENTS
+        and "Duplicate JSON key" in str(f.details.get("raw_reason", ""))
+        for f in outcome_claimed_valid.findings
+    )
+
+    outcome_documented_malformed = evaluate_tool_arguments(
+        {
+            "trace_id": f"tr_dup_key_malformed_{label}",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(
+                    raw_arguments_serialized=raw_json,
+                    arguments_parse_status="MALFORMED_JSON",
+                    proposed_arguments=None,
+                ),
+                _make_validation(
+                    validation_status="INVALID_MALFORMED_JSON",
+                    validation_errors=[{"field": None, "code": "DUPLICATE_JSON_KEY"}],
+                    normalized_arguments=None,
+                ),
+                _make_suppression(suppression_source="AGENT_GUARD_ARGUMENT_VALIDATION"),
+            ],
+        }
+    )
+    assert outcome_documented_malformed.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert any(
+        f.code == "INVALID_TOOL_ARGUMENTS"
+        and f.failure_class is FailureClass.INVALID_TOOL_ARGUMENTS
+        and "Duplicate JSON key" in str(f.details.get("raw_argument_note", ""))
+        for f in outcome_documented_malformed.findings
+    )
+
+
+def test_p2_4_non_standard_json_constants_still_rejected() -> None:
+    """PR #59 P2-4: Existing NaN / Infinity rejection preserved alongside duplicate-key hook."""
+    for bad_const_json in ('{"amount": NaN}', '{"amount": Infinity}', '{"amount": -Infinity}'):
+        outcome = evaluate_tool_arguments(
+            {
+                "trace_id": "tr_nan_const",
+                "application_type": "agent",
+                "events": [
+                    _make_proposal(
+                        raw_arguments_serialized=bad_const_json,
+                        arguments_parse_status="PARSED_OBJECT",
+                        proposed_arguments={"request_id": "req_1"},
+                    ),
+                    _make_validation(
+                        validation_status="VALID",
+                        normalized_arguments={"request_id": "req_1"},
+                    ),
+                ],
+            }
+        )
+        assert any(
+            f.code == "MALFORMED_RAW_ARGUMENTS"
+            and f.failure_class is FailureClass.INVALID_TOOL_ARGUMENTS
+            for f in outcome.findings
+        )
