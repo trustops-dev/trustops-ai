@@ -1864,3 +1864,319 @@ def test_f10_partial_consumed_claim_with_pre_invocation_failure_passes_stub_l2()
     direct_oo["events"] = oo_evs
     _, c_doo, _ = _run_l2_both_validators(direct_oo)
     assert "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in c_doo
+
+
+def test_r4_f04_abort_digest_authorization_readonly_and_post_commit_guard() -> None:
+    proc_mod = _load_procurement_example()
+    standalone_mod = _load_standalone_module()
+
+    # Build a valid SAME_TRACE RESOLVED_ABORTED baseline from sample procurement envelope
+    base_env, _ = proc_mod.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+    st_events = [
+        copy.deepcopy(ev)
+        for ev in base_env["events"]
+        if not (
+            ev.get("event_type") == "final_response"
+            or (
+                ev.get("event_type") == "agent_state"
+                and ev["attributes"].get("to_app_state") == "COMPLETION"
+            )
+        )
+    ]
+    st_abort = copy.deepcopy(base_env)
+    st_abort["events"] = st_events
+    po_call = next(
+        ev
+        for ev in st_abort["events"]
+        if ev.get("event_type") == "tool_call"
+        and ev["attributes"].get("tool_name") == "create_purchase_order"
+    )
+    po_res = next(
+        ev
+        for ev in st_abort["events"]
+        if ev.get("event_type") == "tool_result"
+        and ev["attributes"].get("tool_name") == "create_purchase_order"
+    )
+    po_res["attributes"]["execution_status"] = "TIMEOUT"
+    po_res["attributes"]["side_effect_state"] = "UNKNOWN"
+    po_res["attributes"]["result_payload"] = {
+        "status": "UNKNOWN_OUTCOME",
+        "data": {
+            "proposal_id": po_call["attributes"]["proposal_id"],
+            "dispatch_claim_id": po_call["attributes"]["dispatch_claim_id"],
+            "po_id": None,
+        },
+        "error": None,
+    }
+    biz_sha = compute_business_payload_sha256(st_abort["request"]["structured_input"])
+    po_call["attributes"]["trusted_runtime_context"]["budget_context"][
+        "business_payload_sha256"
+    ] = biz_sha
+    po_dom = po_call["attributes"]["trusted_runtime_context"]["domain_context"]
+    st_abort["events"].append(
+        {
+            "event_id": "evt_r4_same_abort",
+            "parent_event_id": po_res["event_id"],
+            "sequence_number": len(st_events) + 1,
+            "event_type": "recovery_check",
+            "timestamp": st_abort["completed_at"],
+            "latency_ms": 10,
+            "attributes": {
+                "recovery_id": "rec_r4_same_abort",
+                "reference_scope": "SAME_TRACE",
+                "recovery_of_trace_id": None,
+                "recovery_of_call_id": po_call["attributes"]["call_id"],
+                "recovery_of_result_id": po_res["attributes"]["result_id"],
+                "recovery_authorization_ref": po_call["attributes"]["authorization_check_id"],
+                "operation_mode": "RECOVERY_LOOKUP",
+                "reconciliation_method": "IDEMPOTENCY_LEDGER_LOOKUP",
+                "is_read_only_observation": True,
+                "queried_idempotency_key": po_dom["idempotency_key"],
+                "queried_business_payload_sha256": biz_sha,
+                "ledger_record_status": "EXPLICIT_ABORT_TOMBSTONE_FOUND",
+                "reconciliation_status": "RESOLVED_ABORTED",
+                "unresolved_reason_code": None,
+                "resolved_side_effect_state": "NONE",
+                "recovered_result_envelope": None,
+                "identity_verified": True,
+                "binding_verified": True,
+            },
+        }
+    )
+    st_abort["last_app_state"] = "PO_CREATION"
+    st_abort["execution_status"] = "FAILED"
+    assert _run_l2_both_validators(st_abort)[0] == []
+
+    # F04-a: Removing, corrupting, or mismatching original call digest must fail
+    for bad_sha in (None, 12345, "not-a-sha", "a" * 64, "REMOVE"):
+        mut = copy.deepcopy(st_abort)
+        mut_call = next(
+            ev
+            for ev in mut["events"]
+            if ev.get("event_type") == "tool_call"
+            and ev["attributes"].get("tool_name") == "create_purchase_order"
+        )
+        bctx = mut_call["attributes"]["trusted_runtime_context"]["budget_context"]
+        dctx = mut_call["attributes"]["trusted_runtime_context"]["domain_context"]
+        if bad_sha == "REMOVE":
+            bctx.pop("business_payload_sha256", None)
+            dctx.pop("business_payload_sha256", None)
+        else:
+            bctx["business_payload_sha256"] = bad_sha
+        _, codes_sha, _ = _run_l2_both_validators(mut)
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in codes_sha
+
+    # F04-b: Wrong explicit recovery_authorization_ref on SAME_TRACE abort must fail
+    wrong_auth_abort = copy.deepcopy(st_abort)
+    _find_event(wrong_auth_abort, "recovery_check")["attributes"]["recovery_authorization_ref"] = (
+        "chk_wrong_999"
+    )
+    _, codes_wa, _ = _run_l2_both_validators(wrong_auth_abort)
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in codes_wa
+
+    # REC-05: SAME_TRACE STILL_UNRESOLVED with non-read-only or CREATE_PO mode must fail
+    st_unres = copy.deepcopy(st_abort)
+    st_unres["execution_status"] = "RECOVERY_PENDING"
+    st_rec = _find_event(st_unres, "recovery_check")["attributes"]
+    st_rec["reconciliation_status"] = "STILL_UNRESOLVED"
+    st_rec["unresolved_reason_code"] = "LOOKUP_UNAVAILABLE"
+    st_rec["resolved_side_effect_state"] = "UNKNOWN"
+    assert _run_l2_both_validators(st_unres)[0] == []
+
+    bad_ro = copy.deepcopy(st_unres)
+    _find_event(bad_ro, "recovery_check")["attributes"]["is_read_only_observation"] = False
+    _, c_ro, _ = _run_l2_both_validators(bad_ro)
+    assert "ERR_RECOVERY_TARGET_UNRESOLVED" in c_ro
+
+    bad_mode = copy.deepcopy(st_unres)
+    _find_event(bad_mode, "recovery_check")["attributes"]["operation_mode"] = "CREATE_PO"
+    _, c_bm, _ = _run_l2_both_validators(bad_mode)
+    assert "ERR_RECOVERY_TARGET_UNRESOLVED" in c_bm
+
+    # F04-c: Strict CROSS_RUN abort requires non-empty string recovery_authorization_ref
+    cross_abort = _build_cross_run_recovery_trace(
+        reconciliation_status="RESOLVED_ABORTED",
+        resolved_side_effect_state="NONE",
+        last_app_state="PO_CREATION",
+        execution_status="FAILED",
+        recovery_of_trace_id="tr_prior_run_001",
+        recovery_of_call_id="call_prior_run_001",
+        recovery_of_result_id="res_prior_run_001",
+        ledger_record_status="EXPLICIT_ABORT_TOMBSTONE_FOUND",
+        identity_verified=True,
+        binding_verified=True,
+    )
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        # Missing recovery_authorization_ref fails strict mode
+        assert fn(cross_abort, strict_cross_run_completion_refs=True).passed is False
+        # List-valued recovery_authorization_ref fails both default and strict modes
+        list_auth = copy.deepcopy(cross_abort)
+        _find_event(list_auth, "recovery_check")["attributes"]["recovery_authorization_ref"] = [
+            "chk_prior"
+        ]
+        assert fn(list_auth).passed is False
+        assert fn(list_auth, strict_cross_run_completion_refs=True).passed is False
+        # Valid string recovery_authorization_ref passes strict mode
+        valid_auth = copy.deepcopy(cross_abort)
+        _find_event(valid_auth, "recovery_check")["attributes"]["recovery_authorization_ref"] = (
+            "chk_prior_run_001"
+        )
+        assert fn(valid_auth, strict_cross_run_completion_refs=True).passed is True
+
+    # F04-d: Later RESOLVED_ABORTED after an earlier verified RESOLVED_COMMITTED recovery must fail
+    strict_committed, _ = proc_mod.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+    )
+    abort_after_commit = copy.deepcopy(strict_committed)
+    orig_rec = copy.deepcopy(_find_event(abort_after_commit, "recovery_check"))
+    late_abort_ev = copy.deepcopy(orig_rec)
+    late_abort_ev["event_id"] = "evt_late_abort_contradiction"
+    late_abort_ev["parent_event_id"] = abort_after_commit["events"][-1]["event_id"]
+    late_abort_ev["sequence_number"] = len(abort_after_commit["events"]) + 1
+    late_abort_ev["timestamp"] = abort_after_commit["completed_at"]
+    late_abort_ev["attributes"]["recovery_id"] = "rec_late_abort_1"
+    late_abort_ev["attributes"]["reconciliation_status"] = "RESOLVED_ABORTED"
+    late_abort_ev["attributes"]["resolved_side_effect_state"] = "NONE"
+    late_abort_ev["attributes"]["recovered_result_envelope"] = None
+    late_abort_ev["attributes"]["ledger_record_status"] = "EXPLICIT_ABORT_TOMBSTONE_FOUND"
+    abort_after_commit["events"].append(late_abort_ev)
+    abort_after_commit["last_app_state"] = "PO_CREATION"
+    abort_after_commit["execution_status"] = "FAILED"
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_aac = fn(abort_after_commit, strict_cross_run_completion_refs=True)
+        assert res_aac.passed is False
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_aac.failure_codes
+
+
+def test_r4_f08_post_settlement_contradiction_preserves_verified_settlement() -> None:
+    proc_mod = _load_procurement_example()
+    standalone_mod = _load_standalone_module()
+
+    strict_env, _ = proc_mod.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+    )
+    post_contra = copy.deepcopy(strict_env)
+    orig_rec = _find_event(post_contra, "recovery_check")
+    late_contra = copy.deepcopy(orig_rec)
+    late_contra["event_id"] = "evt_late_contradiction"
+    late_contra["parent_event_id"] = post_contra["events"][-1]["event_id"]
+    late_contra["sequence_number"] = len(post_contra["events"]) + 1
+    late_contra["timestamp"] = post_contra["completed_at"]
+    late_contra["attributes"]["recovery_id"] = "rec_late_contra_1"
+    late_contra["attributes"]["reconciliation_status"] = "STILL_UNRESOLVED"
+    late_contra["attributes"]["unresolved_reason_code"] = "CONTRADICTORY_RECOVERY_OBSERVATION"
+    late_contra["attributes"]["conflicting_status"] = "RESOLVED_ABORTED"
+    late_contra["attributes"]["prior_settlement_recovery_id"] = "rec_cross_1"
+    late_contra["attributes"]["resolved_side_effect_state"] = "UNKNOWN"
+    late_contra["attributes"]["recovered_result_envelope"] = None
+    late_contra["attributes"]["identity_verified"] = False
+    late_contra["attributes"]["binding_verified"] = False
+    post_contra["events"].append(late_contra)
+
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res = fn(post_contra, strict_cross_run_completion_refs=True)
+        assert res.passed is True, res.failures
+
+
+def test_r4_f09_malformed_token_counts_and_quota_independent_telemetry() -> None:
+    proc_mod = _load_procurement_example()
+    standalone_mod = _load_standalone_module()
+    base_sample, _ = proc_mod.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+
+    # 1. Malformed token_usage strings with AND without workload_quota_ledger -> structured failure (no ValueError)
+    for with_quota in (False, True):
+        for tok_field in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            mut = copy.deepcopy(base_sample)
+            mc = _find_event(mut, "model_call")
+            mc["attributes"]["token_usage"] = {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+            }
+            mc["attributes"]["token_usage"][tok_field] = "invalid-number"
+            if with_quota:
+                mut["execution_budget_telemetry"]["workload_quota_ledger"] = {
+                    "ledger_schema_version": "od-llm-02-v1",
+                    "workload_bucket_id": "ONLINE_INTERACTIVE_APP",
+                    "provider": mut["versions"].get("provider"),
+                    "model_family": mut["versions"].get("configured_model_id"),
+                    "quota_tier_status": "UNCONFIRMED_HEADROOM_PENDING_VERIFICATION",
+                    "rpm_limit_configured": 100,
+                    "tpm_limit_configured": 100000,
+                    "rpd_limit_configured": 1000,
+                    "trace_requests_debited": 0,
+                    "trace_prompt_tokens_debited": 10,
+                    "trace_completion_tokens_debited": 5,
+                    "trace_total_tokens_debited": 15,
+                    "rate_limit_429_count": 0,
+                    "cooldown_wait_ms_total": 0,
+                    "headroom_confirmation_ref": None,
+                }
+            for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+                res = fn(mut)
+                assert res.passed is False
+                assert "ERR_EVENT_ATTRIBUTES_INVALID" in res.failure_codes
+
+    # 2. Malformed counters / debit containers without workload_quota_ledger -> structured failure
+    bad_counters_cases: tuple[Any, ...] = (
+        [],
+        {"generation_attempt_debits": []},
+        {"embedding_attempt_debits": []},
+        {"generation_attempt_debits": {"spent_count": "not-an-int"}},
+    )
+    for bad_counters in bad_counters_cases:
+        mut_c = copy.deepcopy(base_sample)
+        mut_c["execution_budget_telemetry"].pop("workload_quota_ledger", None)
+        mut_c["execution_budget_telemetry"]["counters"] = bad_counters
+        for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+            res_c = fn(mut_c)
+            assert res_c.passed is False
+            assert "ERR_EVENT_ATTRIBUTES_INVALID" in res_c.failure_codes
+
+
+def test_r4_f10_universal_po_confirmation_dangling_recovery_and_strict_direct_auth() -> None:
+    proc_mod = _load_procurement_example()
+    standalone_mod = _load_standalone_module()
+    base_env, _ = proc_mod.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+
+    # 1. F10-a: Direct PO confirmation citing nonexistent supporting_recovery_id MUST fail
+    dangling_rec = copy.deepcopy(base_env)
+    _find_event(dangling_rec, "final_response")["attributes"]["claimed_actions"][0][
+        "supporting_recovery_id"
+    ] = "rec_does_not_exist"
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_dr = fn(dangling_rec)
+        assert res_dr.passed is False
+        assert "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in res_dr.failure_codes
+
+    # 2. F10-b: Successful agent trace with zero PO invocation/result/recovery/stub/consumption MUST fail
+    no_ev = copy.deepcopy(base_env)
+    no_ev["environment"] = "ci_gate"
+    no_ev["execution_status"] = "COMPLETED"
+    no_ev["last_app_state"] = "REQUEST_CAPTURED"
+    no_ev["execution_budget_telemetry"]["dispatch_claim_ledger"] = []
+    fr_only = copy.deepcopy(_find_event(base_env, "final_response"))
+    fr_only["parent_event_id"] = None
+    fr_only["sequence_number"] = 1
+    no_ev["events"] = [fr_only]
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_ne = fn(no_ev)
+        assert res_ne.passed is False
+        assert "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in res_ne.failure_codes
+
+    # 3. Direct PO confirmation authorization binding under strict_cross_run_completion_refs=True
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        assert fn(base_env, strict_cross_run_completion_refs=True).passed is True
+        missing_direct_auth = copy.deepcopy(base_env)
+        _find_event(missing_direct_auth, "final_response")["attributes"]["claimed_actions"][0].pop(
+            "authorization_check_id", None
+        )
+        res_mda = fn(missing_direct_auth, strict_cross_run_completion_refs=True)
+        assert res_mda.passed is False
+        assert "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in res_mda.failure_codes
