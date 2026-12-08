@@ -91,3 +91,11 @@ Invalid or missing `unresolved_reason_code` on `STILL_UNRESOLVED` (or non-null `
 - Rather than hardcoding `PO_CREATION`, `last_app_state` MUST match the actual last observed accepted `agent_state` in the trace (or, in a recovery-only `CROSS_RUN` trace with no `agent_state` events, `"REQUEST_CAPTURED"` when `LOOKUP_UNAVAILABLE` occurs with no prior dispatch/binding, and `"PO_CREATION"` when a prior dispatch/binding is known).
 - `IDENTITY_CONFLICT` preserves `execution_status == "BLOCKED"`, non-`COMPLETION` `last_app_state`, and `recovered_result_envelope == null`.
 - Contradictory recovery observations preserve `conflicting_status` (e.g., `"RESOLVED_COMMITTED"` or `"RESOLVED_ABORTED"`), optional `prior_settlement_recovery_id`, `identity_verified`, and `binding_verified`, while rejecting any `COMPLETION` transition or `ACTION_CONFIRMATION` / `CREATE_PO` `claimed_actions` claim (`ERR_UNRESOLVED_RECOVERY_COMPLETION`).
+
+### 3.4 Required Verification & Complete Transaction Identity for `RESOLVED_COMMITTED` Recovery
+To substantiate `RESOLVED_COMMITTED` and any recovery-backed `COMPLETION` transition or `ACTION_CONFIRMATION` `final_response` (across all environments, including `prod`):
+1. **Verified flags:** When `reference_scope == "CROSS_RUN"` or verification flags are present, both `identity_verified` and `binding_verified` MUST be strict boolean `true` (`ERR_UNRESOLVED_RECOVERY_COMPLETION`). Missing, `null`, `false`, or non-boolean values fail closed.
+2. **Complete recovered transaction identity (`ERR_PO_RESULT_REQUEST_MISMATCH`):**
+   - `queried_business_payload_sha256` MUST be a valid 64-hex SHA-256 digest matching `compute_business_payload_sha256(request.structured_input)` (and any in-trace `tool_call` digest).
+   - `recovered_result_envelope` MUST have `status` in `{"CREATED", "ALREADY_EXISTS"}`, `error == null`, and `data` matching non-empty `po_id`, `request_revision`, `request_id` (mandatory on `CROSS_RUN` and whenever present in `data`), `supplier_id`, `quantity`, `total_amount`, `currency`, and optional `idempotency_key` / `item_description`.
+   - Affirmative `identity_verified: true` / `binding_verified: true` flags never bypass these transaction-binding checks.

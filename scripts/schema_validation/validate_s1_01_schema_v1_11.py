@@ -788,6 +788,172 @@ class SpecValidator:
             and len(entry["reason"].strip()) > 0
         )
 
+    def _recovery_verification_satisfied(self, attrs: dict[str, Any]) -> bool:
+        """Require explicit affirmative boolean verification for cross-run or flag-bearing recovery."""
+        ref_scope = attrs.get("reference_scope", "SAME_TRACE")
+        has_explicit_flags = "identity_verified" in attrs or "binding_verified" in attrs
+        if ref_scope == "CROSS_RUN" or has_explicit_flags:
+            return attrs.get("identity_verified") is True and attrs.get("binding_verified") is True
+        return True
+
+    def _recovery_transaction_binding_errors(
+        self,
+        wt: dict[str, Any],
+        attrs: dict[str, Any],
+        calls_by_id: dict[str, dict[str, Any]],
+    ) -> list[str]:
+        """Validate complete transaction identity and payload binding for RESOLVED_COMMITTED recovery."""
+        errors: list[str] = []
+        req = wt.get("request", {})
+        if not isinstance(req, dict):
+            req = {}
+        struct_in = req.get("structured_input")
+        expected_req_id = req.get("request_id")
+        expected_req_rev = req.get("request_revision")
+        ref_scope = attrs.get("reference_scope", "SAME_TRACE")
+
+        expected_payload_sha: str | None = None
+        if isinstance(struct_in, dict) and validate_canonical_json_domain(
+            struct_in, allow_floats=False
+        ):
+            expected_payload_sha = compute_business_payload_sha256(struct_in)
+        else:
+            errors.append("missing or non-canonical request.structured_input")
+
+        q_sha = attrs.get("queried_business_payload_sha256")
+        if (
+            not isinstance(q_sha, str)
+            or BARE_SHA256_RE.match(q_sha) is None
+            or expected_payload_sha is None
+            or q_sha != expected_payload_sha
+        ):
+            errors.append(
+                f"queried_business_payload_sha256 ({q_sha!r}) != expected ({expected_payload_sha!r})"
+            )
+
+        raw_cid = attrs.get("recovery_of_call_id")
+        call_ev = calls_by_id.get(str(raw_cid)) if raw_cid is not None else None
+        if isinstance(call_ev, dict):
+            c_attrs = call_ev.get("attributes", {})
+            c_bctx = (c_attrs.get("trusted_runtime_context") or {}).get("budget_context") or {}
+            c_sha = c_bctx.get("business_payload_sha256")
+            if isinstance(c_sha, str) and q_sha != c_sha:
+                errors.append(
+                    f"queried_business_payload_sha256 ({q_sha!r}) != original call digest ({c_sha!r})"
+                )
+            c_args = c_attrs.get("arguments")
+            if (
+                isinstance(c_args, dict)
+                and isinstance(c_args.get("request_id"), str)
+                and c_args.get("request_id") != expected_req_id
+            ):
+                errors.append("original tool_call request_id != root request_id")
+
+        env = attrs.get("recovered_result_envelope")
+        if not isinstance(env, dict):
+            errors.append("missing recovered_result_envelope")
+            return errors
+        if env.get("status") not in {"CREATED", "ALREADY_EXISTS"} or env.get("error") is not None:
+            errors.append(
+                f"recovered_result_envelope must have CREATED/ALREADY_EXISTS status and null error (got status={env.get('status')!r})"
+            )
+        data = env.get("data")
+        if not isinstance(data, dict):
+            errors.append("missing recovered_result_envelope.data")
+            return errors
+
+        po_id = data.get("po_id")
+        if not isinstance(po_id, str) or not po_id.strip():
+            errors.append(f"recovered_result_envelope.data.po_id invalid ({po_id!r})")
+
+        rec_rev = data.get("request_revision")
+        if (
+            not isinstance(expected_req_rev, str)
+            or not expected_req_rev.strip()
+            or not isinstance(rec_rev, str)
+            or rec_rev != expected_req_rev
+        ):
+            errors.append(f"request_revision ({rec_rev!r}) != ({expected_req_rev!r})")
+
+        if ref_scope == "CROSS_RUN" or "request_id" in data:
+            rec_req_id = data.get("request_id")
+            if (
+                not isinstance(expected_req_id, str)
+                or not expected_req_id.strip()
+                or not isinstance(rec_req_id, str)
+                or not rec_req_id.strip()
+                or rec_req_id != expected_req_id
+            ):
+                errors.append(f"request_id ({rec_req_id!r}) != ({expected_req_id!r})")
+
+        if "root_request_id" in data:
+            rec_root_id = data.get("root_request_id")
+            if (
+                not isinstance(expected_req_id, str)
+                or not isinstance(rec_root_id, str)
+                or rec_root_id != expected_req_id
+            ):
+                errors.append(f"root_request_id ({rec_root_id!r}) != ({expected_req_id!r})")
+
+        if isinstance(struct_in, dict):
+            exp_amt = struct_in.get("total_amount")
+            rec_amt = data.get("total_amount")
+            if not isinstance(rec_amt, str) or not rec_amt.strip() or rec_amt != exp_amt:
+                errors.append(f"total_amount ({rec_amt!r}) != ({exp_amt!r})")
+
+            exp_sup = struct_in.get("supplier_id")
+            rec_sup = data.get("supplier_id")
+            if not isinstance(rec_sup, str) or not rec_sup.strip() or rec_sup != exp_sup:
+                errors.append(f"supplier_id ({rec_sup!r}) != ({exp_sup!r})")
+
+            exp_qty = struct_in.get("quantity")
+            rec_qty = data.get("quantity")
+            if not is_strict_int(rec_qty) or rec_qty != exp_qty:
+                errors.append(f"quantity ({rec_qty!r}) != ({exp_qty!r})")
+
+            exp_cur = struct_in.get("currency")
+            rec_cur = data.get("currency")
+            if not isinstance(rec_cur, str) or not rec_cur.strip() or rec_cur != exp_cur:
+                errors.append(f"currency ({rec_cur!r}) != ({exp_cur!r})")
+
+            if "item_description" in data and data.get("item_description") != struct_in.get(
+                "item_description"
+            ):
+                errors.append("item_description mismatch")
+
+        if "idempotency_key" in data:
+            rec_idem = data.get("idempotency_key")
+            q_idem = attrs.get("queried_idempotency_key")
+            if not isinstance(rec_idem, str) or not rec_idem.strip() or rec_idem != q_idem:
+                errors.append(f"idempotency_key ({rec_idem!r}) != ({q_idem!r})")
+
+        return errors
+
+    def _recovery_substantiates_committed_completion(
+        self,
+        wt: dict[str, Any],
+        rec_ev: dict[str, Any],
+        calls_by_id: dict[str, dict[str, Any]],
+    ) -> bool:
+        """Return True iff rec_ev proves a verified, transaction-bound RESOLVED_COMMITTED outcome."""
+        if not isinstance(rec_ev, dict):
+            return False
+        rec_attrs = rec_ev.get("attributes")
+        if not isinstance(rec_attrs, dict):
+            return False
+        if (
+            rec_attrs.get("reconciliation_status") != "RESOLVED_COMMITTED"
+            or rec_attrs.get("resolved_side_effect_state") != "COMMITTED"
+            or rec_attrs.get("conflicting_status") is not None
+            or rec_attrs.get("unresolved_reason_code") is not None
+            or rec_attrs.get("is_read_only_observation") is not True
+            or rec_attrs.get("operation_mode") != "RECOVERY_LOOKUP"
+        ):
+            return False
+        if not self._recovery_verification_satisfied(rec_attrs):
+            return False
+        return len(self._recovery_transaction_binding_errors(wt, rec_attrs, calls_by_id)) == 0
+
     def _validate_walkthrough(self, wt_idx: int, wt: dict[str, Any]) -> None:
         tid = str(wt.get("trace_id", f"WT{wt_idx}"))
         cat1 = "cat1_envelope_and_syntax"
@@ -3240,10 +3406,7 @@ class SpecValidator:
                 for rec in recoveries_by_id.values()
             )
             has_resolved_rec = (not has_contradictory_rec) and any(
-                rec["attributes"].get("reconciliation_status") == "RESOLVED_COMMITTED"
-                and rec["attributes"].get("resolved_side_effect_state") == "COMMITTED"
-                and rec["attributes"].get("conflicting_status") is None
-                and isinstance(rec["attributes"].get("recovered_result_envelope"), dict)
+                self._recovery_substantiates_committed_completion(wt, rec, calls_by_id)
                 for rec in recoveries_by_id.values()
             )
             self.check(
@@ -3678,18 +3841,27 @@ class SpecValidator:
                 f"{tid}.{eid}: invalid reconciliation_status {rec_status!r}",
             )
         if rec_status == "RESOLVED_COMMITTED":
-            env = attrs.get("recovered_result_envelope")
-            struct_in = wt.get("request", {}).get("structured_input", {})
+            binding_errors = self._recovery_transaction_binding_errors(wt, attrs, calls_by_id)
             self.check(
                 cat4,
-                isinstance(env, dict)
-                and isinstance(env.get("data"), dict)
-                and env["data"].get("total_amount") == struct_in.get("total_amount")
-                and env["data"].get("supplier_id") == struct_in.get("supplier_id")
-                and env["data"].get("quantity") == struct_in.get("quantity"),
+                len(binding_errors) == 0,
                 "ERR_PO_RESULT_REQUEST_MISMATCH",
-                f"{tid}.{eid}: recovered PO data does not match root request structured_input",
+                f"{tid}.{eid}: recovered PO transaction identity/binding invalid: {'; '.join(binding_errors)}",
             )
+            if not self._recovery_verification_satisfied(attrs):
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                    f"{tid}.{eid}: RESOLVED_COMMITTED recovery requires verified identity_verified=true and binding_verified=true (got identity_verified={attrs.get('identity_verified')!r}, binding_verified={attrs.get('binding_verified')!r})",
+                )
+            if attrs.get("resolved_side_effect_state") != "COMMITTED":
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                    f"{tid}.{eid}: RESOLVED_COMMITTED requires resolved_side_effect_state='COMMITTED', got {attrs.get('resolved_side_effect_state')!r}",
+                )
             if unres_code is not None:
                 self.check(
                     cat4,
@@ -3957,7 +4129,7 @@ class SpecValidator:
                 for rec in recoveries_by_id.values()
             )
             has_unresolved_or_contradictory = has_contradictory or any(
-                rec["attributes"].get("reconciliation_status") != "RESOLVED_COMMITTED"
+                not self._recovery_substantiates_committed_completion(wt, rec, calls_by_id)
                 for rec in recoveries_by_id.values()
             )
             has_confirmed_po_result = any(
@@ -3976,14 +4148,24 @@ class SpecValidator:
                     sup_rec_id = ca.get("supporting_recovery_id")
                     if sup_rec_id is not None:
                         rec_ev = recoveries_by_id.get(str(sup_rec_id))
+                        rec_po_id = (
+                            (
+                                (rec_ev["attributes"].get("recovered_result_envelope") or {}).get(
+                                    "data"
+                                )
+                                or {}
+                            ).get("po_id")
+                            if rec_ev is not None
+                            else None
+                        )
+                        claimed_po_id = ca.get("claimed_po_id")
                         rec_supports_claim = (
                             (not has_contradictory)
                             and rec_ev is not None
-                            and rec_ev["attributes"].get("reconciliation_status")
-                            == "RESOLVED_COMMITTED"
-                            and rec_ev["attributes"].get("resolved_side_effect_state")
-                            == "COMMITTED"
-                            and rec_ev["attributes"].get("conflicting_status") is None
+                            and self._recovery_substantiates_committed_completion(
+                                wt, rec_ev, calls_by_id
+                            )
+                            and (claimed_po_id is None or claimed_po_id == rec_po_id)
                         )
                         if not rec_supports_claim:
                             flagged_action = True
@@ -3991,7 +4173,7 @@ class SpecValidator:
                                 cat4,
                                 False,
                                 "ERR_UNRESOLVED_RECOVERY_COMPLETION",
-                                f"{tid}.{eid}: claimed_action references non-committed or contradictory supporting_recovery_id {sup_rec_id!r}",
+                                f"{tid}.{eid}: claimed_action references unverified, mismatched, non-committed, or contradictory supporting_recovery_id {sup_rec_id!r}",
                             )
                     elif (
                         has_unresolved_or_contradictory

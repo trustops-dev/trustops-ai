@@ -777,11 +777,13 @@ def build_cross_run_recovery_procurement_envelope(
                         "status": "CREATED",
                         "data": {
                             "po_id": "PO-MOCK-CROSS-001",
+                            "request_id": "req_proc_cross_run_1",
                             "request_revision": "rev_1",
                             "supplier_id": "SUP-088",
                             "quantity": 5,
                             "total_amount": "2500.00",
                             "currency": "USD",
+                            "idempotency_key": "idem_cross_1",  # gitleaks:allow
                             "mock": True,
                         },
                         "error": None,

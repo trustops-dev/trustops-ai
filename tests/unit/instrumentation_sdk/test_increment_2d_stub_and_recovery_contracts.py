@@ -750,3 +750,288 @@ def test_validator_package_and_script_copies_are_byte_identical_and_v1_12() -> N
     )
     assert VALIDATOR_VERSION == "1.12.0"
     assert schema_validator.VALIDATOR_VERSION == "1.12.0"
+
+
+# ---------------------------------------------------------------------------
+# 5. P2 remediation: verified recovery evidence & complete transaction identity
+# ---------------------------------------------------------------------------
+
+
+def _load_standalone_validator_cls() -> Any:
+    repo_root = Path(__file__).resolve().parents[3]
+    script_val = repo_root / "scripts" / "schema_validation" / "validate_s1_01_schema_v1_11.py"
+    spec = importlib.util.spec_from_file_location("standalone_schema_validator_v1_12", script_val)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.SpecValidator
+
+
+def _run_l2_both_validators(
+    envelope: dict[str, Any],
+) -> tuple[list[dict[str, str]], set[str], int]:
+    pkg_validator = SpecValidator("unused", check_report_sync=False)
+    pkg_validator._validate_walkthrough(1, envelope)
+
+    standalone_cls = _load_standalone_validator_cls()
+    standalone_validator = standalone_cls("unused", check_report_sync=False)
+    standalone_validator._validate_walkthrough(1, envelope)
+
+    assert len(pkg_validator.failures) == len(standalone_validator.failures)
+    assert set(pkg_validator.failure_codes) == set(standalone_validator.failure_codes)
+    assert sum(pkg_validator.counts.values()) == sum(standalone_validator.counts.values())
+    return (
+        pkg_validator.failures,
+        set(pkg_validator.failure_codes),
+        sum(pkg_validator.counts.values()),
+    )
+
+
+def test_cross_run_recovery_resolved_committed_passes_in_test_and_prod_on_both_validators() -> None:
+    proc_mod = _load_procurement_example()
+    base_env, _ = proc_mod.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", submit=False
+    )
+    for env_name in ("test", "prod"):
+        candidate = copy.deepcopy(base_env)
+        candidate["environment"] = env_name
+        codes, msgs = _validate_trace_structure(candidate)
+        assert codes == [], msgs
+        failures, failure_codes, assertion_count = _run_l2_both_validators(candidate)
+        assert failures == [], f"Unexpected failures in environment={env_name!r}: {failures}"
+        assert failure_codes == set()
+        assert assertion_count > 0
+
+
+@pytest.mark.parametrize(
+    ("case_label", "env_name", "id_mode", "bind_mode"),
+    [
+        ("identity_false", "test", False, True),
+        ("binding_false", "test", True, False),
+        ("both_false_test", "test", False, False),
+        ("both_false_prod", "prod", False, False),
+        ("identity_missing", "test", "__DELETE__", True),
+        ("binding_missing", "test", True, "__DELETE__"),
+        ("both_missing", "test", "__DELETE__", "__DELETE__"),
+        ("identity_none", "test", None, True),
+        ("binding_none", "test", True, None),
+        ("identity_str_true", "test", "true", True),
+        ("binding_int_one", "test", True, 1),
+        ("both_wrong_types", "prod", 1, "yes"),
+    ],
+)
+def test_p2_finding1_resolved_committed_requires_verified_flags(
+    case_label: str,
+    env_name: str,
+    id_mode: Any,
+    bind_mode: Any,
+) -> None:
+    proc_mod = _load_procurement_example()
+    env, _ = proc_mod.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", submit=False
+    )
+    env["environment"] = env_name
+    rec_attrs = _find_event(env, "recovery_check")["attributes"]
+    if id_mode == "__DELETE__":
+        rec_attrs.pop("identity_verified", None)
+    else:
+        rec_attrs["identity_verified"] = id_mode
+    if bind_mode == "__DELETE__":
+        rec_attrs.pop("binding_verified", None)
+    else:
+        rec_attrs["binding_verified"] = bind_mode
+
+    failures, failure_codes, _ = _run_l2_both_validators(env)
+    assert failures, f"{case_label} unexpectedly passed validation"
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in failure_codes
+
+
+def test_p2_finding1_verification_checks_consistent_without_supporting_recovery_id_and_in_same_trace() -> (
+    None
+):
+    proc_mod = _load_procurement_example()
+    base_env, _ = proc_mod.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", submit=False
+    )
+
+    # 1. Remove explicit supporting_recovery_id on ACTION_CONFIRMATION -> still fails
+    no_ref_env = copy.deepcopy(base_env)
+    _find_event(no_ref_env, "recovery_check")["attributes"]["identity_verified"] = False
+    _find_event(no_ref_env, "final_response")["attributes"]["claimed_actions"][0].pop(
+        "supporting_recovery_id", None
+    )
+    _, codes_no_ref, _ = _run_l2_both_validators(no_ref_env)
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in codes_no_ref
+
+    # 2. Recovery-only fragment with no COMPLETION / final_response still rejects unverified RESOLVED_COMMITTED
+    rec_only_env = copy.deepcopy(base_env)
+    rec_only_env["events"] = [rec_only_env["events"][0]]
+    rec_only_env["last_app_state"] = "PO_CREATION"
+    rec_only_env["execution_status"] = "RECOVERY_PENDING"
+    rec_only_env["events"][0]["attributes"]["binding_verified"] = False
+    _, codes_rec_only, _ = _run_l2_both_validators(rec_only_env)
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in codes_rec_only
+
+    # 3. SAME_TRACE carrying explicit false verification flag is also rejected
+    same_trace_env = copy.deepcopy(base_env)
+    rec = _find_event(same_trace_env, "recovery_check")
+    rec["attributes"]["reference_scope"] = "SAME_TRACE"
+    rec["attributes"]["recovery_of_trace_id"] = None
+    rec["attributes"]["identity_verified"] = False
+    rec["attributes"]["binding_verified"] = True
+    _, codes_same_trace, _ = _run_l2_both_validators(same_trace_env)
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in codes_same_trace
+
+
+@pytest.mark.parametrize(
+    ("mutation_label", "env_name", "mutator", "expected_codes"),
+    [
+        (
+            "currency_usd_to_eur",
+            "test",
+            lambda rec: rec["recovered_result_envelope"]["data"].__setitem__("currency", "EUR"),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "currency_usd_to_eur_prod",
+            "prod",
+            lambda rec: rec["recovered_result_envelope"]["data"].__setitem__("currency", "EUR"),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "currency_missing",
+            "test",
+            lambda rec: rec["recovered_result_envelope"]["data"].pop("currency", None),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "request_id_unrelated",
+            "test",
+            lambda rec: rec["recovered_result_envelope"]["data"].__setitem__(
+                "request_id", "req_unrelated_999"
+            ),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "request_id_null_cross_run",
+            "test",
+            lambda rec: rec["recovered_result_envelope"]["data"].__setitem__("request_id", None),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "request_id_missing_cross_run",
+            "prod",
+            lambda rec: rec["recovered_result_envelope"]["data"].pop("request_id", None),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "request_revision_mismatch",
+            "test",
+            lambda rec: rec["recovered_result_envelope"]["data"].__setitem__(
+                "request_revision", "rev_unrelated_99"
+            ),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "po_id_null",
+            "test",
+            lambda rec: rec["recovered_result_envelope"]["data"].__setitem__("po_id", None),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "po_id_blank_prod",
+            "prod",
+            lambda rec: rec["recovered_result_envelope"]["data"].__setitem__("po_id", "   "),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "business_payload_hash_incorrect",
+            "test",
+            lambda rec: rec.__setitem__("queried_business_payload_sha256", "a" * 64),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "business_payload_hash_null_prod",
+            "prod",
+            lambda rec: rec.__setitem__("queried_business_payload_sha256", None),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "business_payload_hash_malformed",
+            "test",
+            lambda rec: rec.__setitem__("queried_business_payload_sha256", "not-a-sha256"),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "total_amount_mismatch",
+            "test",
+            lambda rec: rec["recovered_result_envelope"]["data"].__setitem__(
+                "total_amount", "9999.00"
+            ),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "supplier_id_mismatch",
+            "test",
+            lambda rec: rec["recovered_result_envelope"]["data"].__setitem__(
+                "supplier_id", "SUP-999"
+            ),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "quantity_mismatch",
+            "test",
+            lambda rec: rec["recovered_result_envelope"]["data"].__setitem__("quantity", 99),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "idempotency_key_mismatch",
+            "test",
+            lambda rec: rec["recovered_result_envelope"]["data"].__setitem__(
+                "idempotency_key", "idem_mismatched_key"
+            ),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+        (
+            "envelope_status_error",
+            "test",
+            lambda rec: rec["recovered_result_envelope"].__setitem__("status", "ERROR"),
+            {"ERR_PO_RESULT_REQUEST_MISMATCH", "ERR_UNRESOLVED_RECOVERY_COMPLETION"},
+        ),
+    ],
+)
+def test_p2_finding2_resolved_committed_validates_complete_transaction_identity(
+    mutation_label: str,
+    env_name: str,
+    mutator: Any,
+    expected_codes: set[str],
+) -> None:
+    proc_mod = _load_procurement_example()
+    env, _ = proc_mod.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", submit=False
+    )
+    env["environment"] = env_name
+    rec_attrs = _find_event(env, "recovery_check")["attributes"]
+    # Affirmative verification flags MUST NOT bypass complete transaction-binding checks
+    rec_attrs["identity_verified"] = True
+    rec_attrs["binding_verified"] = True
+    mutator(rec_attrs)
+
+    failures, failure_codes, _ = _run_l2_both_validators(env)
+    assert failures, f"{mutation_label} unexpectedly passed validation"
+    assert expected_codes.issubset(failure_codes), (
+        f"{mutation_label}: expected {expected_codes}, got {failure_codes}"
+    )
+
+
+def test_p2_finding2_claimed_po_id_mismatch_against_recovered_po_id_fails() -> None:
+    proc_mod = _load_procurement_example()
+    env, _ = proc_mod.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", submit=False
+    )
+    _find_event(env, "final_response")["attributes"]["claimed_actions"][0]["claimed_po_id"] = (
+        "PO-WRONG-999"
+    )
+    failures, failure_codes, _ = _run_l2_both_validators(env)
+    assert failures
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in failure_codes
