@@ -162,6 +162,15 @@ class TrustOpsClient:
         policy_kb_version: str | None = None,
     ) -> dict[str, Any]:
         """Call `/v1/policy/check` with explicit environment and policy binding verification."""
+        if self.config.environment in {"prod", "staging"}:
+            raise PolicyBindingMismatchError(
+                f"ERR_POLICY_CHECK_MODE_INVALID: STUB_CONTRACT_TEST pre-tool policy check "
+                f"is forbidden in environment={self.config.environment!r}."
+            )
+        if simulate_verdict not in {"ALLOW", "BLOCK"}:
+            raise ValueError(
+                f"simulate_verdict must be 'ALLOW' or 'BLOCK', got {simulate_verdict!r}."
+            )
         resolved_bundle = policy_bundle_version or self.config.versions.get("policy_bundle_version")
         resolved_kb = policy_kb_version or self.config.versions.get("policy_kb_version")
         payload: dict[str, Any] = {
@@ -180,6 +189,23 @@ class TrustOpsClient:
         if result.get("check_mode") != "STUB_CONTRACT_TEST":
             raise PolicyBindingMismatchError(
                 f"Expected check_mode='STUB_CONTRACT_TEST', got {result.get('check_mode')!r}."
+            )
+        if result.get("check_id") != check_id:
+            raise PolicyBindingMismatchError(
+                f"Requested check_id={check_id!r}, got {result.get('check_id')!r}."
+            )
+        if result.get("action_verdict") not in {"ALLOW", "BLOCK"}:
+            raise PolicyBindingMismatchError(
+                f"Expected action_verdict in {{'ALLOW', 'BLOCK'}}, got {result.get('action_verdict')!r}."
+            )
+        if (
+            "target_proposal_id" in result
+            and "proposal_id" in authorization_snapshot
+            and result.get("target_proposal_id") != authorization_snapshot.get("proposal_id")
+        ):
+            raise PolicyBindingMismatchError(
+                f"Requested target_proposal_id={authorization_snapshot.get('proposal_id')!r}, "
+                f"got {result.get('target_proposal_id')!r}."
             )
         if resolved_bundle is not None and result.get("policy_bundle_version") != resolved_bundle:
             raise PolicyBindingMismatchError(

@@ -59,6 +59,8 @@ def redact_sensitive_fields(obj: Any) -> Any:
         return out
     if isinstance(obj, list):
         return [redact_sensitive_fields(x) for x in obj]
+    if isinstance(obj, tuple):
+        return tuple(redact_sensitive_fields(x) for x in obj)
     return obj
 
 

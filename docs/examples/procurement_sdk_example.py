@@ -147,7 +147,6 @@ def build_sample_procurement_envelope(
             execution_budget_telemetry={
                 "step_count": 7,
                 "fencing_token": 1,
-                "dispatch_claim_ledger": [dispatch_consumption],
             },
         ) as ctx:
             emitter = ProcurementRuntimeEmitter(ctx)
@@ -206,7 +205,6 @@ def build_sample_procurement_envelope(
                 policy_stage_at_proposal="APPROVED",
                 is_risky_action=True,
                 extra_attributes={
-                    "raw_arguments_serialized": json.dumps(po_args),
                     "trusted_runtime_context": {
                         "domain_context": {"dispatch_claim_id": "dclaim_req_proc_example_1"},
                     },

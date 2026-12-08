@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from ..context import TraceContext
 from ..identifiers import compute_canonical_digest, generate_event_id
+from ..span_builder import SpanEnvelope
+from ..validate_s1_01_schema_v1_11 import (
+    ALLOWED_EVENT_ATTR_KEYS,
+    RETRIEVAL_TECHNICAL_FAULT_STATUSES,
+)
+
+_UNSET: Any = object()
 
 
 class ProcurementRuntimeEmitter:
@@ -199,6 +207,8 @@ class ProcurementRuntimeEmitter:
         bound_authorization_check_id: str | None = None,
         bound_dispatch_claim_id: str | None = None,
         dispatch_claim_consumption: dict[str, Any] | None = None,
+        latency_ms: int | None = None,
+        span: SpanEnvelope | None = None,
         event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -227,6 +237,63 @@ class ProcurementRuntimeEmitter:
             step_name=f"state_{to_state.lower()}",
             actor=self._actor,
             status="OK" if transition_accepted else "BLOCKED",
+            latency_ms=latency_ms,
+            span=span,
+            attributes=attrs,
+        )
+
+    def record_retrieval(
+        self,
+        *,
+        retrieval_id: str,
+        query_text: str,
+        effective_query: str | None = None,
+        retriever_type: str = "exact_policy_id",
+        source_snapshot_id: str | None = None,
+        top_k_requested: int = 5,
+        returned_count: int | None = None,
+        execution_status: str = "COMPLETED",
+        retrieved_documents: list[dict[str, Any]] | None = None,
+        score_semantics: dict[str, Any] | None = None,
+        filter_provenance: dict[str, Any] | None = None,
+        evidence_sufficiency: dict[str, Any] | None = None,
+        retrieval_fault_details: dict[str, Any] | None = None,
+        latency_ms: int | None = None,
+        span: SpanEnvelope | None = None,
+        event_id: str | None = None,
+        extra_attributes: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record a procurement policy retrieval step linked via `linked_retrieval_id`."""
+        docs = retrieved_documents if retrieved_documents is not None else []
+        resolved_count = len(docs) if returned_count is None else returned_count
+        is_fault = execution_status in RETRIEVAL_TECHNICAL_FAULT_STATUSES
+        attrs: dict[str, Any] = {
+            "retrieval_id": retrieval_id,
+            "query_text": query_text,
+            "effective_query": effective_query if effective_query is not None else query_text,
+            "retriever_type": retriever_type,
+            "source_snapshot_id": source_snapshot_id,
+            "top_k_requested": top_k_requested,
+            "returned_count": resolved_count,
+            "execution_status": execution_status,
+            "retrieved_documents": docs,
+            "retrieval_fault_details": retrieval_fault_details,
+        }
+        if score_semantics is not None:
+            attrs["score_semantics"] = score_semantics
+        if filter_provenance is not None:
+            attrs["filter_provenance"] = filter_provenance
+        if evidence_sufficiency is not None:
+            attrs["evidence_sufficiency"] = evidence_sufficiency
+        if extra_attributes:
+            attrs.update(extra_attributes)
+        return self._ctx.emit_retrieval(
+            event_id=event_id,
+            step_name="search_policy_retrieval",
+            actor=self._actor,
+            status="ERROR" if is_fault else "OK",
+            latency_ms=latency_ms,
+            span=span,
             attributes=attrs,
         )
 
@@ -235,29 +302,53 @@ class ProcurementRuntimeEmitter:
         *,
         proposal_id: str,
         tool_name: str,
-        proposed_arguments: dict[str, Any],
+        proposed_arguments: dict[str, Any] | None = None,
         app_state_at_proposal: str,
         policy_stage_at_proposal: str,
         is_risky_action: bool = False,
+        raw_arguments_serialized: str | None = None,
+        arguments_parse_status: str = "PARSED_OBJECT",
+        known_tool_name: str | None = _UNSET,
+        trusted_runtime_context: dict[str, Any] | None = None,
+        latency_ms: int | None = None,
+        span: SpanEnvelope | None = None,
         event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        resolved_known = tool_name if known_tool_name is _UNSET else known_tool_name
         attrs: dict[str, Any] = {
             "proposal_id": proposal_id,
             "raw_proposed_tool_name": tool_name,
-            "known_tool_name": tool_name,
-            "arguments_parse_status": "PARSED_OBJECT",
+            "known_tool_name": resolved_known,
+            "arguments_parse_status": arguments_parse_status,
             "proposed_arguments": proposed_arguments,
             "app_state_at_proposal": app_state_at_proposal,
             "policy_stage_at_proposal": policy_stage_at_proposal,
             "is_risky_action": is_risky_action,
         }
+        if raw_arguments_serialized is not None:
+            attrs["raw_arguments_serialized"] = raw_arguments_serialized
+        elif (
+            (not extra_attributes or "raw_arguments_serialized" not in extra_attributes)
+            and arguments_parse_status == "PARSED_OBJECT"
+            and proposed_arguments is not None
+        ):
+            attrs["raw_arguments_serialized"] = json.dumps(
+                proposed_arguments, sort_keys=True, ensure_ascii=False
+            )
+        if trusted_runtime_context is not None:
+            attrs["trusted_runtime_context"] = trusted_runtime_context
         if extra_attributes:
             attrs.update(extra_attributes)
         return self._ctx.emit_tool_proposal(
             event_id=event_id,
-            step_name=f"propose_{tool_name}",
+            step_name=f"propose_{resolved_known or tool_name}",
             actor=self._actor,
+            status="OK"
+            if arguments_parse_status == "PARSED_OBJECT" and resolved_known is not None
+            else "ERROR",
+            latency_ms=latency_ms,
+            span=span,
             attributes=attrs,
         )
 
@@ -266,46 +357,64 @@ class ProcurementRuntimeEmitter:
         *,
         validation_id: str,
         proposal_id: str,
-        tool_name: str,
-        normalized_arguments: dict[str, Any],
+        tool_name: str | None,
+        normalized_arguments: dict[str, Any] | None = None,
+        raw_proposed_tool_name: str | None = None,
         tool_schema_version: str = "proc_tools_v1.0",
         validation_status: str = "VALID",
         validation_errors: list[str] | None = None,
+        latency_ms: int | None = None,
+        span: SpanEnvelope | None = None,
         event_id: str | None = None,
+        extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        attrs: dict[str, Any] = {
+            "validation_id": validation_id,
+            "target_proposal_id": proposal_id,
+            "raw_proposed_tool_name": (
+                raw_proposed_tool_name if raw_proposed_tool_name is not None else tool_name
+            ),
+            "tool_name": tool_name,
+            "tool_schema_version": tool_schema_version,
+            "validation_status": validation_status,
+            "normalized_arguments": normalized_arguments,
+            "arguments_digest": (
+                compute_canonical_digest(normalized_arguments)
+                if normalized_arguments is not None
+                else None
+            ),
+            "validation_errors": validation_errors or [],
+        }
+        if extra_attributes:
+            attrs.update(extra_attributes)
         return self._ctx.emit_argument_validation(
             event_id=event_id,
-            step_name=f"validate_{tool_name}",
+            step_name=f"validate_{tool_name or raw_proposed_tool_name or 'unknown'}",
             actor=self._actor,
             status="OK" if validation_status == "VALID" else "ERROR",
-            attributes={
-                "validation_id": validation_id,
-                "target_proposal_id": proposal_id,
-                "raw_proposed_tool_name": tool_name,
-                "tool_name": tool_name,
-                "tool_schema_version": tool_schema_version,
-                "validation_status": validation_status,
-                "normalized_arguments": normalized_arguments,
-                "arguments_digest": compute_canonical_digest(normalized_arguments),
-                "validation_errors": validation_errors or [],
-            },
+            latency_ms=latency_ms,
+            span=span,
+            attributes=attrs,
         )
 
     def record_policy_check(
         self,
         check_result: dict[str, Any],
         *,
+        latency_ms: int | None = None,
+        span: SpanEnvelope | None = None,
         event_id: str | None = None,
     ) -> dict[str, Any]:
         verdict = str(check_result.get("action_verdict", "BLOCK"))
-        attrs = {
-            k: v for k, v in check_result.items() if k not in {"policy_kb_version", "stub_notice"}
-        }
+        allowed_keys = ALLOWED_EVENT_ATTR_KEYS["policy_check"]
+        attrs = {k: v for k, v in check_result.items() if k in allowed_keys}
         return self._ctx.emit_policy_check(
             event_id=event_id,
             step_name="pre_tool_policy_check",
             actor="governance_gate",
             status="OK" if verdict == "ALLOW" else "BLOCKED",
+            latency_ms=latency_ms,
+            span=span,
             attributes=attrs,
         )
 
@@ -322,6 +431,12 @@ class ProcurementRuntimeEmitter:
         side_effect_state: str,
         result_payload: dict[str, Any],
         result_id: str | None = None,
+        linked_retrieval_id: str | None = None,
+        transport_diagnostics: dict[str, Any] | None = None,
+        call_latency_ms: int | None = None,
+        result_latency_ms: int | None = None,
+        call_span: SpanEnvelope | None = None,
+        result_span: SpanEnvelope | None = None,
         call_event_id: str | None = None,
         result_event_id: str | None = None,
         call_extra_attributes: dict[str, Any] | None = None,
@@ -342,6 +457,8 @@ class ProcurementRuntimeEmitter:
             event_id=call_event_id,
             step_name=f"call_{tool_name}",
             actor=self._actor,
+            latency_ms=call_latency_ms,
+            span=call_span,
             attributes=call_attrs,
         )
         res_attrs: dict[str, Any] = {
@@ -352,13 +469,19 @@ class ProcurementRuntimeEmitter:
             "side_effect_state": side_effect_state,
             "result_payload": result_payload,
         }
+        if linked_retrieval_id is not None:
+            res_attrs["linked_retrieval_id"] = linked_retrieval_id
+        if transport_diagnostics is not None:
+            res_attrs["transport_diagnostics"] = transport_diagnostics
         if result_extra_attributes:
             res_attrs.update(result_extra_attributes)
         res_ev = self._ctx.emit_tool_result(
             event_id=result_event_id,
             step_name=f"result_{tool_name}",
             actor=self._actor,
-            status="OK" if execution_status in {"COMPLETED", "SUCCEEDED"} else "ERROR",
+            status="OK" if execution_status in {"COMPLETED", "SUCCEEDED", "CREATED"} else "ERROR",
+            latency_ms=result_latency_ms,
+            span=result_span,
             attributes=res_attrs,
         )
         return call_ev, res_ev
@@ -375,6 +498,8 @@ class ProcurementRuntimeEmitter:
         token_usage: dict[str, Any] | None = None,
         execution_status: str = "COMPLETED",
         actor: str = "llm_gateway",
+        latency_ms: int | None = None,
+        span: SpanEnvelope | None = None,
         event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -396,6 +521,8 @@ class ProcurementRuntimeEmitter:
             step_name=f"model_{step_purpose}",
             actor=actor,
             status="OK" if execution_status == "COMPLETED" else "ERROR",
+            latency_ms=latency_ms,
+            span=span,
             attributes=attrs,
         )
 
@@ -424,6 +551,8 @@ class ProcurementRuntimeEmitter:
         supersedes_approval_id: str | None = None,
         auto_mark_stub_missingness: bool = False,
         stub_missingness_reason: str = "MOCK_APPROVAL_FIXTURE_FIELD_UNAVAILABLE",
+        latency_ms: int | None = None,
+        span: SpanEnvelope | None = None,
         event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -433,14 +562,17 @@ class ProcurementRuntimeEmitter:
         reference, policy version, authoritative source reference, and verification timestamp
         are explicitly declared in `TraceContext.metadata_availability` for `STUB_CONTRACT_TEST`.
         """
-        resolved_ts = (
-            dict(trusted_source)
-            if trusted_source is not None
-            else self.build_stub_approval_trusted_source(
+        if trusted_source is not None:
+            resolved_ts = dict(trusted_source)
+            if record_version is not None and "record_version" not in resolved_ts:
+                resolved_ts["record_version"] = record_version
+            if decision_record_seq is not None and "decision_record_seq" not in resolved_ts:
+                resolved_ts["decision_record_seq"] = decision_record_seq
+        else:
+            resolved_ts = self.build_stub_approval_trusted_source(
                 record_version=record_version,
                 decision_record_seq=decision_record_seq,
             )
-        )
         attrs: dict[str, Any] = {
             "approval_id": approval_id,
             "approval_request_id": approval_request_id or approval_id,
@@ -491,6 +623,8 @@ class ProcurementRuntimeEmitter:
             step_name="approval_observation",
             actor="approval_service",
             status="OK" if approval_status in {"APPROVED", "PENDING"} else "BLOCKED",
+            latency_ms=latency_ms,
+            span=span,
             attributes=attrs,
         )
 
@@ -499,22 +633,29 @@ class ProcurementRuntimeEmitter:
         *,
         suppression_id: str,
         target_proposal_id: str,
-        tool_name: str,
+        tool_name: str | None,
         suppression_source: str,
         suppression_reason: str,
+        raw_proposed_tool_name: str | None = None,
+        validation_id: str | None = None,
         blocking_check_id: str | None = None,
         blocking_policy_ids: list[str] | None = None,
         execution_started: bool = False,
         tool_dispatched: bool = False,
         side_effect_state: str = "NONE",
+        latency_ms: int | None = None,
+        span: SpanEnvelope | None = None,
         event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record pre-dispatch tool suppression with explicit non-execution flags."""
+        resolved_raw_tool = (
+            raw_proposed_tool_name if raw_proposed_tool_name is not None else tool_name
+        )
         attrs: dict[str, Any] = {
             "suppression_id": suppression_id,
             "target_proposal_id": target_proposal_id,
-            "raw_proposed_tool_name": tool_name,
+            "raw_proposed_tool_name": resolved_raw_tool,
             "tool_name": tool_name,
             "suppression_source": suppression_source,
             "blocking_check_id": blocking_check_id,
@@ -524,13 +665,17 @@ class ProcurementRuntimeEmitter:
             "tool_dispatched": tool_dispatched,
             "side_effect_state": side_effect_state,
         }
+        if validation_id is not None:
+            attrs["validation_id"] = validation_id
         if extra_attributes:
             attrs.update(extra_attributes)
         return self._ctx.emit_tool_suppression(
             event_id=event_id,
-            step_name=f"suppress_{tool_name}",
+            step_name=f"suppress_{tool_name or resolved_raw_tool or 'unknown'}",
             actor="governance_gate",
             status="BLOCKED",
+            latency_ms=latency_ms,
+            span=span,
             attributes=attrs,
         )
 
@@ -540,8 +685,11 @@ class ProcurementRuntimeEmitter:
         call_id: str,
         tool_name: str,
         proposal_id: str | None = None,
+        validation_id: str | None = None,
         authorization_check_id: str | None = None,
         arguments: dict[str, Any] | None = None,
+        latency_ms: int | None = None,
+        span: SpanEnvelope | None = None,
         event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -552,6 +700,8 @@ class ProcurementRuntimeEmitter:
             "authorization_check_id": authorization_check_id,
             "tool_name": tool_name,
         }
+        if validation_id is not None:
+            attrs["validation_id"] = validation_id
         if arguments is not None:
             attrs["arguments"] = arguments
             attrs["arguments_digest"] = compute_canonical_digest(arguments)
@@ -562,6 +712,8 @@ class ProcurementRuntimeEmitter:
             step_name=f"call_{tool_name}",
             actor=self._actor,
             status="OK",
+            latency_ms=latency_ms,
+            span=span,
             attributes=attrs,
         )
 
@@ -574,18 +726,31 @@ class ProcurementRuntimeEmitter:
         side_effect_state: str,
         result_payload: dict[str, Any] | None = None,
         result_id: str | None = None,
+        linked_retrieval_id: str | None = None,
+        transport_diagnostics: dict[str, Any] | None = None,
+        latency_ms: int | None = None,
+        span: SpanEnvelope | None = None,
         event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record a standalone tool result, including read-only lookups or UNKNOWN_OUTCOME."""
+        resolved_payload = (
+            result_payload
+            if result_payload is not None
+            else {"status": execution_status, "data": None, "error": None}
+        )
         attrs: dict[str, Any] = {
             "result_id": result_id or generate_event_id("res"),
             "call_id": call_id,
             "tool_name": tool_name,
             "execution_status": execution_status,
             "side_effect_state": side_effect_state,
-            "result_payload": result_payload if result_payload is not None else {},
+            "result_payload": resolved_payload,
         }
+        if linked_retrieval_id is not None:
+            attrs["linked_retrieval_id"] = linked_retrieval_id
+        if transport_diagnostics is not None:
+            attrs["transport_diagnostics"] = transport_diagnostics
         if extra_attributes:
             attrs.update(extra_attributes)
         return self._ctx.emit_tool_result(
@@ -593,6 +758,8 @@ class ProcurementRuntimeEmitter:
             step_name=f"result_{tool_name}",
             actor=self._actor,
             status="OK" if execution_status in {"COMPLETED", "SUCCEEDED", "CREATED"} else "ERROR",
+            latency_ms=latency_ms,
+            span=span,
             attributes=attrs,
         )
 
@@ -621,6 +788,8 @@ class ProcurementRuntimeEmitter:
         recovery_authorization_ref: str | None = None,
         reconciliation_method: str = "IDEMPOTENCY_LEDGER_LOOKUP",
         is_read_only_observation: bool = True,
+        latency_ms: int | None = None,
+        span: SpanEnvelope | None = None,
         event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -664,7 +833,9 @@ class ProcurementRuntimeEmitter:
             attrs.update(extra_attributes)
         status = (
             "ERROR"
-            if reconciliation_status == "IDENTITY_CONFLICT" or conflicting_status is not None
+            if reconciliation_status == "IDENTITY_CONFLICT"
+            or conflicting_status is not None
+            or unresolved_reason_code in {"LOOKUP_UNAVAILABLE", "INVALID_OBSERVATION"}
             else "OK"
         )
         return self._ctx.emit_recovery_check(
@@ -672,6 +843,8 @@ class ProcurementRuntimeEmitter:
             step_name="recovery_lookup",
             actor="reconciliation_service",
             status=status,
+            latency_ms=latency_ms,
+            span=span,
             attributes=attrs,
         )
 
@@ -681,8 +854,12 @@ class ProcurementRuntimeEmitter:
         response_mode: str,
         delivered_response_text: str,
         claimed_actions: list[dict[str, Any]] | None = None,
+        generating_model_call_id: str | None = None,
+        abstention_details: dict[str, Any] | None = None,
         is_abstention: bool = False,
         status: str = "OK",
+        latency_ms: int | None = None,
+        span: SpanEnvelope | None = None,
         event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -693,6 +870,10 @@ class ProcurementRuntimeEmitter:
             "is_abstention": is_abstention,
             "claimed_actions": claimed_actions if claimed_actions is not None else [],
         }
+        if generating_model_call_id is not None:
+            attrs["generating_model_call_id"] = generating_model_call_id
+        if abstention_details is not None:
+            attrs["abstention_details"] = abstention_details
         if extra_attributes:
             attrs.update(extra_attributes)
         return self._ctx.emit_final_response(
@@ -700,5 +881,7 @@ class ProcurementRuntimeEmitter:
             step_name="final_response",
             actor=self._actor,
             status=status,
+            latency_ms=latency_ms,
+            span=span,
             attributes=attrs,
         )

@@ -27,6 +27,10 @@ class SpanBuilder:
 
     def finish(self, *, latency_ms: int | None = None) -> SpanEnvelope:
         """Close the span and return an immutable SpanEnvelope."""
+        if latency_ms is not None and (
+            not isinstance(latency_ms, int) or isinstance(latency_ms, bool) or latency_ms < 0
+        ):
+            raise ValueError("latency_ms must be a non-negative integer.")
         computed_ms = (
             latency_ms
             if latency_ms is not None
