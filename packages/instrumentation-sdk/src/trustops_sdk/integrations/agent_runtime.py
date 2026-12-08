@@ -15,6 +15,177 @@ class ProcurementRuntimeEmitter:
         self._ctx = trace_context
         self._actor = actor
 
+    def mark_metadata_unavailable(
+        self,
+        field_name: str,
+        *,
+        reason: str,
+        status: str = "UNAVAILABLE_IN_STUB_CONTRACT_TEST",
+    ) -> None:
+        """Record an explicit missingness entry in TraceContext.metadata_availability."""
+        self._ctx.set_metadata_availability(field_name, status=status, reason=reason)
+
+    @staticmethod
+    def build_stub_approval_trusted_source(
+        *,
+        source_system: str = "mock_approval_fixture",
+        source_ref: str | None = None,
+        verification_method: str = "STUB_UNVERIFIED",
+        verified_at: str | None = None,
+        record_version: str | None = None,
+        decision_record_seq: int | None = None,
+    ) -> dict[str, Any]:
+        """Build a canonical approval trusted_source object for STUB_CONTRACT_TEST runs."""
+        ts: dict[str, Any] = {
+            "source_system": source_system,
+            "source_ref": source_ref,
+            "verification_method": verification_method,
+            "verified_at": verified_at,
+        }
+        if record_version is not None:
+            ts["record_version"] = record_version
+        if decision_record_seq is not None:
+            ts["decision_record_seq"] = decision_record_seq
+        return ts
+
+    @staticmethod
+    def build_synthetic_authorization_snapshot(
+        *,
+        proposal_id: str,
+        validation_id: str,
+        tool_name: str,
+        validated_arguments: dict[str, Any],
+        root_request_id: str,
+        request_revision: str,
+        checked_source_state_revision: str,
+        checked_app_state: str,
+        checked_policy_stage: str,
+        operation_mode: str,
+        policy_id: str | None,
+        policy_version: str,
+        policy_bundle_version: str,
+        policy_id_resolution_status: str = "RESOLVED_FROM_POLICY_SEARCH",
+        resulting_dispatch_state_revision: str | None = None,
+        supplier_evidence_ref: dict[str, Any] | None = None,
+        calculation_evidence_ref: dict[str, Any] | None = None,
+        approval_evidence_ref: dict[str, Any] | None = None,
+        dispatch_claim_id: str | None = None,
+        claim_status_at_check: str = "STUB_UNVERIFIED",
+        claim_allocation_mode: str = "SYNTHETIC_STUB",
+        currentness_verified: bool | None = None,
+        currentness_verification_status: str = "STUB_UNVERIFIED",
+        bound_supplier_record_version: str | None = None,
+        bound_approval_record_version: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a canonical 20-key authorization_snapshot for STUB_CONTRACT_TEST runs."""
+        dispatch_claim: dict[str, Any] | None = None
+        if tool_name == "create_purchase_order":
+            resolved_sup_ver = (
+                bound_supplier_record_version
+                if bound_supplier_record_version is not None
+                else (
+                    supplier_evidence_ref.get("supplier_record_version")
+                    if isinstance(supplier_evidence_ref, dict)
+                    else None
+                )
+            )
+            resolved_apr_ver = (
+                bound_approval_record_version
+                if bound_approval_record_version is not None
+                else (
+                    approval_evidence_ref.get("approval_record_version")
+                    if isinstance(approval_evidence_ref, dict)
+                    else None
+                )
+            )
+            dispatch_claim = {
+                "dispatch_claim_id": dispatch_claim_id or f"dclaim_{root_request_id}",
+                "claim_status_at_check": claim_status_at_check,
+                "claim_allocation_mode": claim_allocation_mode,
+                "currentness_verified": currentness_verified,
+                "currentness_verification_status": currentness_verification_status,
+                "bound_supplier_record_version": resolved_sup_ver,
+                "bound_approval_record_version": resolved_apr_ver,
+            }
+        return {
+            "proposal_id": proposal_id,
+            "validation_id": validation_id,
+            "tool_name": tool_name,
+            "validated_arguments": validated_arguments,
+            "arguments_digest": compute_canonical_digest(validated_arguments),
+            "root_request_id": root_request_id,
+            "request_revision": request_revision,
+            "checked_source_state_revision": checked_source_state_revision,
+            "checked_app_state": checked_app_state,
+            "checked_policy_stage": checked_policy_stage,
+            "operation_mode": operation_mode,
+            "supplier_evidence_ref": supplier_evidence_ref,
+            "calculation_evidence_ref": calculation_evidence_ref,
+            "approval_evidence_ref": approval_evidence_ref,
+            "policy_id": policy_id,
+            "policy_version": policy_version,
+            "policy_bundle_version": policy_bundle_version,
+            "dispatch_claim": dispatch_claim,
+            "resulting_dispatch_state_revision": resulting_dispatch_state_revision,
+            "policy_id_resolution_status": policy_id_resolution_status,
+        }
+
+    @staticmethod
+    def build_synthetic_dispatch_claim_consumption(
+        *,
+        consumption_record_id: str,
+        dispatch_claim_id: str,
+        root_request_id: str,
+        request_revision: str,
+        preallocated_at_proposal_id: str,
+        bound_authorization_check_id: str,
+        transition_state_event_id: str,
+        resulting_state_revision_id: str,
+        consumed_by_call_id: str,
+        bound_supplier_record_version: str,
+        bound_approval_record_version: str | None = None,
+        bound_decision_record_seq: int | None = None,
+        observed_supplier_record_version_at_consumption: str | None = None,
+        observed_approval_record_version_at_consumption: str | None = None,
+        observed_decision_record_seq_at_consumption: int | None = None,
+        currentness_verified_at_consumption: bool | None = None,
+        currentness_verification_status: str = "STUB_UNVERIFIED",
+        claim_allocation_mode: str = "SYNTHETIC_STUB",
+        consumption_status: str = "CONSUMED_SYNTHETIC_STUB_UNVERIFIED",
+        stale_reason_code: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a canonical synthetic dispatch_claim_consumption record for STUB_CONTRACT_TEST."""
+        return {
+            "consumption_record_id": consumption_record_id,
+            "dispatch_claim_id": dispatch_claim_id,
+            "root_request_id": root_request_id,
+            "request_revision": request_revision,
+            "preallocated_at_proposal_id": preallocated_at_proposal_id,
+            "bound_authorization_check_id": bound_authorization_check_id,
+            "bound_action_verdict": "ALLOW",
+            "transition_state_event_id": transition_state_event_id,
+            "resulting_state_revision_id": resulting_state_revision_id,
+            "consumed_by_call_id": consumed_by_call_id,
+            "bound_supplier_record_version": bound_supplier_record_version,
+            "bound_approval_record_version": bound_approval_record_version,
+            "consumption_status": consumption_status,
+            "claim_allocation_mode": claim_allocation_mode,
+            "redispatch_or_reset_permitted": False,
+            "observed_supplier_record_version_at_consumption": (
+                observed_supplier_record_version_at_consumption
+            ),
+            "observed_approval_record_version_at_consumption": (
+                observed_approval_record_version_at_consumption
+            ),
+            "bound_decision_record_seq": bound_decision_record_seq,
+            "observed_decision_record_seq_at_consumption": (
+                observed_decision_record_seq_at_consumption
+            ),
+            "currentness_verified_at_consumption": currentness_verified_at_consumption,
+            "currentness_verification_status": currentness_verification_status,
+            "stale_reason_code": stale_reason_code,
+        }
+
     def record_state_transition(
         self,
         *,
@@ -23,23 +194,39 @@ class ProcurementRuntimeEmitter:
         to_state: str,
         policy_stage: str,
         transition_reason: str,
+        transition_accepted: bool = True,
+        authorization_basis: str | None = None,
+        bound_authorization_check_id: str | None = None,
+        bound_dispatch_claim_id: str | None = None,
+        dispatch_claim_consumption: dict[str, Any] | None = None,
+        event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         attrs: dict[str, Any] = {
             "state_revision_id": state_revision_id,
             "from_app_state": from_state,
             "to_app_state": to_state,
-            "app_state": to_state,
+            "app_state": to_state if transition_accepted else (from_state or to_state),
             "policy_stage": policy_stage,
             "transition_attempted": True,
-            "transition_accepted": True,
+            "transition_accepted": transition_accepted,
             "transition_reason": transition_reason,
         }
+        if authorization_basis is not None:
+            attrs["authorization_basis"] = authorization_basis
+        if bound_authorization_check_id is not None:
+            attrs["bound_authorization_check_id"] = bound_authorization_check_id
+        if bound_dispatch_claim_id is not None:
+            attrs["bound_dispatch_claim_id"] = bound_dispatch_claim_id
+        if dispatch_claim_consumption is not None:
+            attrs["dispatch_claim_consumption"] = dispatch_claim_consumption
         if extra_attributes:
             attrs.update(extra_attributes)
         return self._ctx.emit_agent_state(
+            event_id=event_id,
             step_name=f"state_{to_state.lower()}",
             actor=self._actor,
+            status="OK" if transition_accepted else "BLOCKED",
             attributes=attrs,
         )
 
@@ -52,6 +239,7 @@ class ProcurementRuntimeEmitter:
         app_state_at_proposal: str,
         policy_stage_at_proposal: str,
         is_risky_action: bool = False,
+        event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         attrs: dict[str, Any] = {
@@ -67,6 +255,7 @@ class ProcurementRuntimeEmitter:
         if extra_attributes:
             attrs.update(extra_attributes)
         return self._ctx.emit_tool_proposal(
+            event_id=event_id,
             step_name=f"propose_{tool_name}",
             actor=self._actor,
             attributes=attrs,
@@ -82,8 +271,10 @@ class ProcurementRuntimeEmitter:
         tool_schema_version: str = "proc_tools_v1.0",
         validation_status: str = "VALID",
         validation_errors: list[str] | None = None,
+        event_id: str | None = None,
     ) -> dict[str, Any]:
         return self._ctx.emit_argument_validation(
+            event_id=event_id,
             step_name=f"validate_{tool_name}",
             actor=self._actor,
             status="OK" if validation_status == "VALID" else "ERROR",
@@ -100,12 +291,18 @@ class ProcurementRuntimeEmitter:
             },
         )
 
-    def record_policy_check(self, check_result: dict[str, Any]) -> dict[str, Any]:
+    def record_policy_check(
+        self,
+        check_result: dict[str, Any],
+        *,
+        event_id: str | None = None,
+    ) -> dict[str, Any]:
         verdict = str(check_result.get("action_verdict", "BLOCK"))
         attrs = {
             k: v for k, v in check_result.items() if k not in {"policy_kb_version", "stub_notice"}
         }
         return self._ctx.emit_policy_check(
+            event_id=event_id,
             step_name="pre_tool_policy_check",
             actor="governance_gate",
             status="OK" if verdict == "ALLOW" else "BLOCKED",
@@ -125,6 +322,8 @@ class ProcurementRuntimeEmitter:
         side_effect_state: str,
         result_payload: dict[str, Any],
         result_id: str | None = None,
+        call_event_id: str | None = None,
+        result_event_id: str | None = None,
         call_extra_attributes: dict[str, Any] | None = None,
         result_extra_attributes: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -140,6 +339,7 @@ class ProcurementRuntimeEmitter:
         if call_extra_attributes:
             call_attrs.update(call_extra_attributes)
         call_ev = self._ctx.emit_tool_call(
+            event_id=call_event_id,
             step_name=f"call_{tool_name}",
             actor=self._actor,
             attributes=call_attrs,
@@ -155,6 +355,7 @@ class ProcurementRuntimeEmitter:
         if result_extra_attributes:
             res_attrs.update(result_extra_attributes)
         res_ev = self._ctx.emit_tool_result(
+            event_id=result_event_id,
             step_name=f"result_{tool_name}",
             actor=self._actor,
             status="OK" if execution_status in {"COMPLETED", "SUCCEEDED"} else "ERROR",
@@ -174,6 +375,7 @@ class ProcurementRuntimeEmitter:
         token_usage: dict[str, Any] | None = None,
         execution_status: str = "COMPLETED",
         actor: str = "llm_gateway",
+        event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record a procurement LLM call without fabricating unavailable token counts."""
@@ -190,6 +392,7 @@ class ProcurementRuntimeEmitter:
         if extra_attributes:
             attrs.update(extra_attributes)
         return self._ctx.emit_model_call(
+            event_id=event_id,
             step_name=f"model_{step_purpose}",
             actor=actor,
             status="OK" if execution_status == "COMPLETED" else "ERROR",
@@ -208,12 +411,36 @@ class ProcurementRuntimeEmitter:
         bound_supplier_id: str | None = None,
         bound_amount: str | None = None,
         bound_currency: str | None = None,
+        approved_amount_ceiling: str | None = None,
         approval_level: str | None = None,
+        policy_id: str | None = None,
+        policy_version: str | None = None,
+        approver_id: str | None = None,
+        approver_role: str | None = None,
+        approval_timestamp: str | None = None,
+        trusted_source: dict[str, Any] | None = None,
         record_version: str | None = None,
         decision_record_seq: int | None = None,
+        supersedes_approval_id: str | None = None,
+        auto_mark_stub_missingness: bool = False,
+        stub_missingness_reason: str = "MOCK_APPROVAL_FIXTURE_FIELD_UNAVAILABLE",
+        event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Record canonical approval observation (`superseded_by_approval_id` stays None)."""
+        """Record canonical approval observation (`superseded_by_approval_id` stays None).
+
+        When `auto_mark_stub_missingness=True`, unavailable approval timestamp, approver
+        reference, policy version, authoritative source reference, and verification timestamp
+        are explicitly declared in `TraceContext.metadata_availability` for `STUB_CONTRACT_TEST`.
+        """
+        resolved_ts = (
+            dict(trusted_source)
+            if trusted_source is not None
+            else self.build_stub_approval_trusted_source(
+                record_version=record_version,
+                decision_record_seq=decision_record_seq,
+            )
+        )
         attrs: dict[str, Any] = {
             "approval_id": approval_id,
             "approval_request_id": approval_request_id or approval_id,
@@ -223,14 +450,44 @@ class ProcurementRuntimeEmitter:
             "bound_supplier_id": bound_supplier_id,
             "bound_amount": bound_amount,
             "bound_currency": bound_currency,
+            "approved_amount_ceiling": (
+                approved_amount_ceiling if approved_amount_ceiling is not None else bound_amount
+            ),
             "approval_level": approval_level,
+            "policy_id": policy_id,
+            "policy_version": policy_version,
             "approval_status": approval_status,
+            "approver_id": approver_id,
+            "approver_role": approver_role,
+            "approval_timestamp": approval_timestamp,
+            "trusted_source": resolved_ts,
             "record_version": record_version,
             "decision_record_seq": decision_record_seq,
+            "supersedes_approval_id": supersedes_approval_id,
         }
         if extra_attributes:
             attrs.update(extra_attributes)
+        if auto_mark_stub_missingness:
+            effective_ts = attrs.get("trusted_source")
+            ts_dict = effective_ts if isinstance(effective_ts, dict) else {}
+            if attrs.get("approval_timestamp") is None:
+                self.mark_metadata_unavailable("approval_timestamp", reason=stub_missingness_reason)
+            if attrs.get("approver_id") is None or attrs.get("approver_role") is None:
+                self.mark_metadata_unavailable("approver_ref", reason=stub_missingness_reason)
+            if attrs.get("policy_version") is None:
+                self.mark_metadata_unavailable(
+                    "approval_policy_version", reason=stub_missingness_reason
+                )
+            if ts_dict.get("source_ref") is None:
+                self.mark_metadata_unavailable(
+                    "approval_source_ref", reason=stub_missingness_reason
+                )
+            if ts_dict.get("verified_at") is None:
+                self.mark_metadata_unavailable(
+                    "approval_verified_at", reason=stub_missingness_reason
+                )
         return self._ctx.emit_approval(
+            event_id=event_id,
             step_name="approval_observation",
             actor="approval_service",
             status="OK" if approval_status in {"APPROVED", "PENDING"} else "BLOCKED",
@@ -250,6 +507,7 @@ class ProcurementRuntimeEmitter:
         execution_started: bool = False,
         tool_dispatched: bool = False,
         side_effect_state: str = "NONE",
+        event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record pre-dispatch tool suppression with explicit non-execution flags."""
@@ -269,6 +527,7 @@ class ProcurementRuntimeEmitter:
         if extra_attributes:
             attrs.update(extra_attributes)
         return self._ctx.emit_tool_suppression(
+            event_id=event_id,
             step_name=f"suppress_{tool_name}",
             actor="governance_gate",
             status="BLOCKED",
@@ -283,6 +542,7 @@ class ProcurementRuntimeEmitter:
         proposal_id: str | None = None,
         authorization_check_id: str | None = None,
         arguments: dict[str, Any] | None = None,
+        event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record a standalone tool invocation before its corresponding tool_result."""
@@ -298,6 +558,7 @@ class ProcurementRuntimeEmitter:
         if extra_attributes:
             attrs.update(extra_attributes)
         return self._ctx.emit_tool_call(
+            event_id=event_id,
             step_name=f"call_{tool_name}",
             actor=self._actor,
             status="OK",
@@ -313,6 +574,7 @@ class ProcurementRuntimeEmitter:
         side_effect_state: str,
         result_payload: dict[str, Any] | None = None,
         result_id: str | None = None,
+        event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record a standalone tool result, including read-only lookups or UNKNOWN_OUTCOME."""
@@ -327,6 +589,7 @@ class ProcurementRuntimeEmitter:
         if extra_attributes:
             attrs.update(extra_attributes)
         return self._ctx.emit_tool_result(
+            event_id=event_id,
             step_name=f"result_{tool_name}",
             actor=self._actor,
             status="OK" if execution_status in {"COMPLETED", "SUCCEEDED", "CREATED"} else "ERROR",
@@ -342,13 +605,30 @@ class ProcurementRuntimeEmitter:
         resolved_side_effect_state: str,
         recovery_of_call_id: str | None = None,
         recovery_of_result_id: str | None = None,
-        reconciliation_method: str = "READ_ONLY_IDEMPOTENCY_LOOKUP",
+        reference_scope: str = "SAME_TRACE",
+        recovery_of_trace_id: str | None = None,
+        ledger_record_status: str | None = None,
+        unresolved_reason_code: str | None = None,
+        recovered_result_envelope: dict[str, Any] | None = None,
+        prior_settlement_recovery_id: str | None = None,
+        conflicting_status: str | None = None,
+        identity_verified: bool | None = None,
+        binding_verified: bool | None = None,
+        queried_business_payload_sha256: str | None = None,
+        recovery_session_id: str | None = None,
+        recovery_session_number: int | None = None,
+        recovery_attempt_number: int | None = None,
+        recovery_authorization_ref: str | None = None,
+        reconciliation_method: str = "IDEMPOTENCY_LEDGER_LOOKUP",
         is_read_only_observation: bool = True,
+        event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Record a read-only recovery observation without re-executing writes."""
+        """Record a read-only recovery observation (SAME_TRACE or CROSS_RUN) without redispatch."""
         attrs: dict[str, Any] = {
             "recovery_id": recovery_id,
+            "reference_scope": reference_scope,
+            "recovery_of_trace_id": recovery_of_trace_id,
             "recovery_of_call_id": recovery_of_call_id,
             "recovery_of_result_id": recovery_of_result_id,
             "operation_mode": "RECOVERY_LOOKUP",
@@ -356,14 +636,42 @@ class ProcurementRuntimeEmitter:
             "is_read_only_observation": is_read_only_observation,
             "queried_idempotency_key": queried_idempotency_key,
             "reconciliation_status": reconciliation_status,
+            "unresolved_reason_code": unresolved_reason_code,
             "resolved_side_effect_state": resolved_side_effect_state,
+            "recovered_result_envelope": recovered_result_envelope,
         }
+        if ledger_record_status is not None:
+            attrs["ledger_record_status"] = ledger_record_status
+        if prior_settlement_recovery_id is not None:
+            attrs["prior_settlement_recovery_id"] = prior_settlement_recovery_id
+        if conflicting_status is not None:
+            attrs["conflicting_status"] = conflicting_status
+        if identity_verified is not None:
+            attrs["identity_verified"] = identity_verified
+        if binding_verified is not None:
+            attrs["binding_verified"] = binding_verified
+        if queried_business_payload_sha256 is not None:
+            attrs["queried_business_payload_sha256"] = queried_business_payload_sha256
+        if recovery_session_id is not None:
+            attrs["recovery_session_id"] = recovery_session_id
+        if recovery_session_number is not None:
+            attrs["recovery_session_number"] = recovery_session_number
+        if recovery_attempt_number is not None:
+            attrs["recovery_attempt_number"] = recovery_attempt_number
+        if recovery_authorization_ref is not None:
+            attrs["recovery_authorization_ref"] = recovery_authorization_ref
         if extra_attributes:
             attrs.update(extra_attributes)
+        status = (
+            "ERROR"
+            if reconciliation_status == "IDENTITY_CONFLICT" or conflicting_status is not None
+            else "OK"
+        )
         return self._ctx.emit_recovery_check(
+            event_id=event_id,
             step_name="recovery_lookup",
             actor="reconciliation_service",
-            status="OK" if reconciliation_status != "IDENTITY_CONFLICT" else "ERROR",
+            status=status,
             attributes=attrs,
         )
 
@@ -375,6 +683,7 @@ class ProcurementRuntimeEmitter:
         claimed_actions: list[dict[str, Any]] | None = None,
         is_abstention: bool = False,
         status: str = "OK",
+        event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record the terminal Procurement response and claimed-action references."""
@@ -387,6 +696,7 @@ class ProcurementRuntimeEmitter:
         if extra_attributes:
             attrs.update(extra_attributes)
         return self._ctx.emit_final_response(
+            event_id=event_id,
             step_name="final_response",
             actor=self._actor,
             status=status,

@@ -34,7 +34,7 @@ except ImportError:
             sys.path.insert(0, _sdk_here)
         import validate_s1_01_schema_v1_11 as schema_validator  # type: ignore[no-redef]
 
-SDK_VERSION = "0.4.0-week2-draft-interface"
+SDK_VERSION = "0.5.0-week3-stub-contract-test"
 
 REDACTED_PLACEHOLDER = "[REDACTED_BY_TRUSTOPS_INGESTION_POLICY]"
 SENSITIVE_KEY_NAMES = {

@@ -122,7 +122,7 @@ class TraceContext:
         )
         self.versions = copy.deepcopy(versions) if versions is not None else {}
         self.request = copy.deepcopy(request) if request is not None else {}
-        self.metadata_availability = (
+        self.metadata_availability: dict[str, Any] = (
             copy.deepcopy(metadata_availability)
             if metadata_availability is not None
             else {"token_usage": {"status": "UNAVAILABLE_PROVIDER_OMITTED"}}
@@ -148,6 +148,20 @@ class TraceContext:
     def events(self) -> list[dict[str, Any]]:
         return self.emitter.events
 
+    def set_metadata_availability(
+        self,
+        key: str,
+        *,
+        status: str,
+        reason: str | None = None,
+    ) -> None:
+        """Record an explicit metadata availability entry (e.g. unavailable stub approval fields)."""
+        if self._finalized:
+            raise ValueError(
+                "TraceContext is already finalized; cannot mutate metadata_availability."
+            )
+        self.metadata_availability[key] = {"status": status, "reason": reason}
+
     def emit_agent_state(
         self,
         *,
@@ -157,7 +171,11 @@ class TraceContext:
         attributes: dict[str, Any],
         **kwargs: Any,
     ) -> dict[str, Any]:
-        if "to_app_state" in attributes and attributes["to_app_state"] is not None:
+        if (
+            attributes.get("transition_accepted", True) is True
+            and "to_app_state" in attributes
+            and attributes["to_app_state"] is not None
+        ):
             self.last_app_state = str(attributes["to_app_state"])
         return self.emitter.emit(
             event_type="agent_state",

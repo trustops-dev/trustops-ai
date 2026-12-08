@@ -300,3 +300,31 @@ Validation of the S2-02 vertical slice is explicitly separated into **three dist
 | Real `ONLINE_PRE_TOOL` governance engine & S2-04 bypass integration | Mohamed | `PENDING OWNER DECISION` | Schedule & Week-4 vs Week-6 scope pending `OD-06` disposition |
 | RBAC / API authentication (`POST /v1/auth/login`) | Mohamed / Mohab | `PENDING / EXCLUDED FROM PR #51` | Explicitly excluded from PR #51; endpoints remain open in current revision |
 | Live cross-process durable claim wiring in Procurement runtime | Mohab / Nour / Mohamed | `PENDING OWNER DECISION` | DB function ready & tested; runtime wiring & budget limits tracked under `OD-04` / `OD-12` |
+
+---
+
+## 13. Increment 2D Follow-Up Addendum (Week 3 `STUB_CONTRACT_TEST` & Cross-Run Recovery)
+
+- **Branch:** `week-3/sdk-init` (stacked on `cc08c1f`)
+- **Wire `schema_version`:** `"1.18.0-draft"` (backward-compatible with PostgreSQL 17 `001_core.sql` / `002_approval_not_required_and_status_alignment.sql`; specification amendment `v1.18.1-draft` in [schema_v1_18_1_stub_contract_test_amendment.md](../architecture/schemas/schema_v1_18_1_stub_contract_test_amendment.md))
+- **Validator Version:** `1.12.0` (`packages/instrumentation-sdk/src/trustops_sdk/validate_s1_01_schema_v1_11.py` and `scripts/schema_validation/validate_s1_01_schema_v1_11.py`, byte-identical)
+- **SDK Version:** `0.5.0-week3-stub-contract-test`
+
+### Delivered Scope (Strictly Week 3 `STUB_CONTRACT_TEST`)
+1. **Synthetic evidence & claim representation:**
+   - Added `STUB_UNVERIFIED` / `SYNTHETIC_PREALLOCATED_UNVERIFIED` claim status, `SYNTHETIC_STUB` claim allocation mode, `CONSUMED_SYNTHETIC_STUB_UNVERIFIED` / `STUB_UNVERIFIED` consumption status, and explicitly unverified currentness fields (`currentness_verification_status="STUB_UNVERIFIED"` with `is_current_at_check=None`, `currentness_verified=None`, `currentness_verified_at_consumption=None`) strictly scoped to non-`prod`/non-`staging` `STUB_CONTRACT_TEST`.
+   - All operative `ONLINE_PRE_TOOL` validation rules remain intact and reject synthetic/unverified shortcuts; `redispatch_or_reset_permitted=False` and observed staleness checks remain enforced in both modes.
+2. **Scoped L2 approval evidence validation:**
+   - Under `STUB_CONTRACT_TEST`, `approval_timestamp`, `approver_id`/`approver_role`, `policy_version`, `trusted_source.source_ref`, and `trusted_source.verified_at` may be `null` only when explicitly declared in `metadata_availability` (`approval_timestamp`, `approver_ref`, `approval_policy_version`, `approval_source_ref`, `approval_verified_at` with an unavailable status and non-empty `reason`). Missing declarations fail closed with `ERR_METADATA_AVAILABILITY_MISSING`.
+   - Under `ONLINE_PRE_TOOL`, all five fields remain strictly required regardless of `metadata_availability`.
+3. **Cross-run recovery (`SAME_TRACE` & `CROSS_RUN`):**
+   - Added `reference_scope` (`"SAME_TRACE"` | `"CROSS_RUN"`), nullable historical `recovery_of_trace_id`, `recovery_of_call_id`, `recovery_of_result_id` in `CROSS_RUN`, and nullable `final_response.claimed_actions[]` call/result/check refs when supported by a committed `supporting_recovery_id`.
+   - Added the four agreed Week 3 Procurement unresolved recovery reason codes (`LOOKUP_UNAVAILABLE`, `PRIOR_DISPATCH_NOT_FOUND`, `INVALID_OBSERVATION`, `CONTRADICTORY_RECOVERY_OBSERVATION`) alongside the retained v1.18 codes.
+   - Replaced hardcoded `PO_CREATION` on `STILL_UNRESOLVED` with preservation of the actual last observed non-`COMPLETION` application state (including `REQUEST_CAPTURED` on pre-binding `LOOKUP_UNAVAILABLE`), and preserved contradictory recovery observations (`conflicting_status`, `prior_settlement_recovery_id`) while rejecting unsupported `COMPLETION` / `ACTION_CONFIRMATION` claims.
+4. **Updated SDK Interfaces & Examples:**
+   - `TraceContext`: added `set_metadata_availability(...)`; fixed `emit_agent_state(...)` so rejected transitions (`transition_accepted=False`) do not overwrite `last_app_state`.
+   - `ProcurementRuntimeEmitter`: added `mark_metadata_unavailable(...)`, `build_stub_approval_trusted_source(...)`, `build_synthetic_authorization_snapshot(...)`, `build_synthetic_dispatch_claim_consumption(...)`, and extended `record_state_transition(...)`, `record_approval(...)` (with `auto_mark_stub_missingness`), and `record_recovery_check(...)` (with `reference_scope`, `recovery_of_trace_id`, `unresolved_reason_code`, `prior_settlement_recovery_id`, `conflicting_status`, `identity_verified`, `binding_verified`).
+   - Updated [procurement_sdk_example.py](../examples/procurement_sdk_example.py) with runnable below-threshold stub, approval-required stub missingness, and `CROSS_RUN` recovery builders, verified by [test_increment_2d_stub_and_recovery_contracts.py](../../tests/unit/instrumentation_sdk/test_increment_2d_stub_and_recovery_contracts.py).
+
+### Remaining Limitations & Exclusions (Unchanged)
+- Durable cross-process claim consumption (`OD-04` / `OD-12`), real `ONLINE_PRE_TOOL` governance activation (`OD-06`), API authentication/RBAC, and Week 4 requirements remain excluded from this Week 3 synthetic contract-test follow-up.
