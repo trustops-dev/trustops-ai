@@ -51,7 +51,8 @@ The `approval` evidence block also needs `decided`, `event_agrees_with_record` a
 | Mohab | Accept the block and its names, or amend them? Who supplies `latest_observed_*` and `already_consumed`? |
 | Mohab | The approval record needs `policy_version`. Will it carry the approval rule version? |
 | Mohab | The schema text says the snapshot has 19 keys; the validator requires 20 (`policy_id_resolution_status` is the extra one). Which is right? |
-| Nour | Can Increment 2D pass the values marked "No" to the gate hook? |
+| Nour | Which increment after 2D can pass the values marked "No" to the gate hook? The agreed Week 3 scope of 2D excludes operative governance, and this does not change it |
+| Nour | Can a request revision ever get a new `request_id`? The engine requires the order's `request_id` to equal the root request id |
 | Nour | The workflow labels its checks `STUB_CONTRACT_TEST`. It needs `ONLINE_PRE_TOOL` when the real engine is the gate |
 
 ## Tests
