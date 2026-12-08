@@ -20,6 +20,7 @@ from trustops_sdk import (
     ProcurementRuntimeEmitter,
     SdkConfig,
     TrustOpsClient,
+    compute_canonical_digest,
     schema_validator,
     validate_trace_envelope,
 )
@@ -2180,3 +2181,606 @@ def test_r4_f10_universal_po_confirmation_dangling_recovery_and_strict_direct_au
         res_mda = fn(missing_direct_auth, strict_cross_run_completion_refs=True)
         assert res_mda.passed is False
         assert "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in res_mda.failure_codes
+
+
+def test_r5_f04_abort_resealed_arguments_and_transaction_scoped_collision() -> None:
+    proc_mod = _load_procurement_example()
+    standalone_mod = _load_standalone_module()
+    base_env, _ = proc_mod.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+
+    # Build a valid SAME_TRACE RESOLVED_ABORTED baseline
+    st_events = [
+        copy.deepcopy(ev)
+        for ev in base_env["events"]
+        if not (
+            ev.get("event_type") == "final_response"
+            or (
+                ev.get("event_type") == "agent_state"
+                and ev["attributes"].get("to_app_state") == "COMPLETION"
+            )
+        )
+    ]
+    st_abort = copy.deepcopy(base_env)
+    st_abort["events"] = st_events
+    po_call = next(
+        ev
+        for ev in st_abort["events"]
+        if ev.get("event_type") == "tool_call"
+        and ev["attributes"].get("tool_name") == "create_purchase_order"
+    )
+    po_res = next(
+        ev
+        for ev in st_abort["events"]
+        if ev.get("event_type") == "tool_result"
+        and ev["attributes"].get("tool_name") == "create_purchase_order"
+    )
+    po_res["attributes"]["execution_status"] = "TIMEOUT"
+    po_res["attributes"]["side_effect_state"] = "UNKNOWN"
+    po_res["attributes"]["result_payload"] = {
+        "status": "UNKNOWN_OUTCOME",
+        "data": {
+            "proposal_id": po_call["attributes"]["proposal_id"],
+            "dispatch_claim_id": po_call["attributes"]["dispatch_claim_id"],
+            "po_id": None,
+        },
+        "error": None,
+    }
+    biz_sha = compute_business_payload_sha256(st_abort["request"]["structured_input"])
+    po_call["attributes"]["trusted_runtime_context"]["budget_context"][
+        "business_payload_sha256"
+    ] = biz_sha
+    po_dom = po_call["attributes"]["trusted_runtime_context"]["domain_context"]
+    st_abort["events"].append(
+        {
+            "event_id": "evt_r5_same_abort",
+            "parent_event_id": po_res["event_id"],
+            "sequence_number": len(st_events) + 1,
+            "event_type": "recovery_check",
+            "timestamp": st_abort["completed_at"],
+            "latency_ms": 10,
+            "attributes": {
+                "recovery_id": "rec_r5_same_abort",
+                "reference_scope": "SAME_TRACE",
+                "recovery_of_trace_id": None,
+                "recovery_of_call_id": po_call["attributes"]["call_id"],
+                "recovery_of_result_id": po_res["attributes"]["result_id"],
+                "recovery_authorization_ref": po_call["attributes"]["authorization_check_id"],
+                "operation_mode": "RECOVERY_LOOKUP",
+                "reconciliation_method": "IDEMPOTENCY_LEDGER_LOOKUP",
+                "is_read_only_observation": True,
+                "queried_idempotency_key": po_dom["idempotency_key"],
+                "queried_business_payload_sha256": biz_sha,
+                "ledger_record_status": "EXPLICIT_ABORT_TOMBSTONE_FOUND",
+                "reconciliation_status": "RESOLVED_ABORTED",
+                "unresolved_reason_code": None,
+                "resolved_side_effect_state": "NONE",
+                "recovered_result_envelope": None,
+                "identity_verified": True,
+                "binding_verified": True,
+            },
+        }
+    )
+    st_abort["last_app_state"] = "PO_CREATION"
+    st_abort["execution_status"] = "FAILED"
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        assert fn(st_abort, strict_cross_run_completion_refs=True).passed is True
+
+    # F04-a: Conflicting original invocation arguments with recomputed arguments_digest MUST fail
+    for field_name, bad_value in (
+        ("request_id", "req_conflicting_999"),
+        ("supplier_id", "sup_conflicting_999"),
+        ("total_amount", "9999.00"),
+    ):
+        mut = copy.deepcopy(st_abort)
+        mut_call = next(
+            ev
+            for ev in mut["events"]
+            if ev.get("event_type") == "tool_call"
+            and ev["attributes"].get("tool_name") == "create_purchase_order"
+        )
+        mut_call["attributes"]["arguments"][field_name] = bad_value
+        new_digest = compute_canonical_digest(mut_call["attributes"]["arguments"])
+        mut_call["attributes"]["arguments_digest"] = new_digest
+        for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+            res_mut = fn(mut, strict_cross_run_completion_refs=True)
+            assert res_mut.passed is False
+            assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_mut.failure_codes
+
+    # F04-b: Single-field collision from a distinct CROSS_RUN origin must NOT falsely veto a
+    # verified CROSS_RUN abort (nor let an unrelated raw local PO result veto a CROSS_RUN abort).
+    def _build_two_cross_run_recoveries(
+        *,
+        shared_field: str,
+    ) -> dict[str, Any]:
+        env_two = _build_cross_run_recovery_trace(
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+            last_app_state="PO_CREATION",
+            execution_status="FAILED",
+            recovery_of_trace_id="tr_origin_alpha",
+            recovery_of_call_id="call_origin_alpha",
+            recovery_of_result_id="res_origin_alpha",
+            ledger_record_status="COMMITTED_RECORD_FOUND",
+            identity_verified=True,
+            binding_verified=True,
+        )
+        first_rec = _find_event(env_two, "recovery_check")
+        first_rec["attributes"]["recovery_id"] = "rec_origin_alpha"
+        first_rec["attributes"]["recovery_authorization_ref"] = "chk_origin_alpha"
+        first_rec["attributes"]["queried_idempotency_key"] = "idem_a_1"
+        first_rec["attributes"]["recovered_result_envelope"] = {
+            "status": "CREATED",
+            "data": {
+                "po_id": "PO-ALPHA-001",
+                "request_id": env_two["request"]["request_id"],
+                "request_revision": env_two["request"]["request_revision"],
+                "supplier_id": env_two["request"]["structured_input"]["supplier_id"],
+                "quantity": env_two["request"]["structured_input"]["quantity"],
+                "total_amount": env_two["request"]["structured_input"]["total_amount"],
+                "currency": env_two["request"]["structured_input"]["currency"],
+                "idempotency_key": "idem_a_1",
+            },
+            "error": None,
+        }
+        second_rec = copy.deepcopy(first_rec)
+        second_rec["event_id"] = "evt_origin_beta_abort"
+        second_rec["parent_event_id"] = first_rec["event_id"]
+        second_rec["sequence_number"] = first_rec["sequence_number"] + 1
+        second_rec["attributes"]["recovery_id"] = "rec_origin_beta_abort"
+        second_rec["attributes"]["recovery_of_trace_id"] = "tr_origin_beta"
+        second_rec["attributes"]["recovery_of_call_id"] = "call_origin_beta"
+        second_rec["attributes"]["recovery_of_result_id"] = "res_origin_beta"
+        second_rec["attributes"]["recovery_authorization_ref"] = "chk_origin_beta"
+        second_rec["attributes"]["queried_idempotency_key"] = "idem_b_2"
+        second_rec["attributes"]["reconciliation_status"] = "RESOLVED_ABORTED"
+        second_rec["attributes"]["ledger_record_status"] = "EXPLICIT_ABORT_TOMBSTONE_FOUND"
+        second_rec["attributes"]["resolved_side_effect_state"] = "NONE"
+        second_rec["attributes"]["recovered_result_envelope"] = None
+        if shared_field == "queried_idempotency_key":
+            second_rec["attributes"]["queried_idempotency_key"] = "idem_a_1"
+        elif shared_field == "recovery_of_call_id":
+            second_rec["attributes"]["recovery_of_call_id"] = "call_origin_alpha"
+        elif shared_field == "recovery_of_result_id":
+            second_rec["attributes"]["recovery_of_result_id"] = "res_origin_alpha"
+        elif shared_field == "EXACT_SAME":
+            second_rec["attributes"]["recovery_of_trace_id"] = "tr_origin_alpha"
+            second_rec["attributes"]["recovery_of_call_id"] = "call_origin_alpha"
+            second_rec["attributes"]["recovery_of_result_id"] = "res_origin_alpha"
+            second_rec["attributes"]["recovery_authorization_ref"] = "chk_origin_alpha"
+            second_rec["attributes"]["queried_idempotency_key"] = "idem_a_1"
+        env_two["events"].append(second_rec)
+        return env_two
+
+    for single_field in ("queried_idempotency_key", "recovery_of_call_id", "recovery_of_result_id"):
+        distinct_origin = _build_two_cross_run_recoveries(shared_field=single_field)
+        for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+            res_dist = fn(distinct_origin, strict_cross_run_completion_refs=True)
+            assert res_dist.passed is True, res_dist.failures
+
+    same_origin = _build_two_cross_run_recoveries(shared_field="EXACT_SAME")
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_same = fn(same_origin, strict_cross_run_completion_refs=True)
+        assert res_same.passed is False
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_same.failure_codes
+
+    # Unrelated local confirmed PO result must not veto a distinct CROSS_RUN abort
+    local_plus_cross_abort = copy.deepcopy(base_env)
+    local_plus_cross_abort["events"] = [
+        copy.deepcopy(ev)
+        for ev in base_env["events"]
+        if not (
+            ev.get("event_type") == "final_response"
+            or (
+                ev.get("event_type") == "agent_state"
+                and ev["attributes"].get("to_app_state") == "COMPLETION"
+            )
+        )
+    ]
+    local_plus_cross_abort["events"].append(
+        {
+            "event_id": "evt_distinct_cross_abort",
+            "parent_event_id": local_plus_cross_abort["events"][-1]["event_id"],
+            "sequence_number": len(local_plus_cross_abort["events"]) + 1,
+            "event_type": "recovery_check",
+            "timestamp": local_plus_cross_abort["completed_at"],
+            "latency_ms": 9,
+            "attributes": {
+                "recovery_id": "rec_distinct_cross_abort",
+                "reference_scope": "CROSS_RUN",
+                "recovery_of_trace_id": "tr_distinct_prior_99",
+                "recovery_of_call_id": "call_distinct_prior_99",
+                "recovery_of_result_id": "res_distinct_prior_99",
+                "recovery_authorization_ref": "chk_distinct_prior_99",
+                "operation_mode": "RECOVERY_LOOKUP",
+                "reconciliation_method": "IDEMPOTENCY_LEDGER_LOOKUP",
+                "is_read_only_observation": True,
+                "queried_idempotency_key": "idem_prior_99",
+                "queried_business_payload_sha256": biz_sha,
+                "ledger_record_status": "EXPLICIT_ABORT_TOMBSTONE_FOUND",
+                "reconciliation_status": "RESOLVED_ABORTED",
+                "unresolved_reason_code": None,
+                "resolved_side_effect_state": "NONE",
+                "recovered_result_envelope": None,
+                "identity_verified": True,
+                "binding_verified": True,
+            },
+        }
+    )
+    local_plus_cross_abort["last_app_state"] = "PO_CREATION"
+    local_plus_cross_abort["execution_status"] = "FAILED"
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_lca = fn(local_plus_cross_abort, strict_cross_run_completion_refs=True)
+        assert res_lca.passed is True, res_lca.failures
+
+
+def test_r5_f08_bidirectional_settlement_prior_pointer_and_unrelated_conflict() -> None:
+    proc_mod = _load_procurement_example()
+    standalone_mod = _load_standalone_module()
+
+    strict_env, _ = proc_mod.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+    )
+
+    # 1. Verified RESOLVED_ABORTED followed by RESOLVED_COMMITTED for same transaction -> FAIL
+    abort_then_commit = copy.deepcopy(strict_env)
+    commit_rec = copy.deepcopy(_find_event(abort_then_commit, "recovery_check"))
+    prior_abort = copy.deepcopy(commit_rec)
+    prior_abort["event_id"] = "evt_prior_verified_abort"
+    prior_abort["attributes"]["recovery_id"] = "rec_prior_verified_abort"
+    prior_abort["attributes"]["reconciliation_status"] = "RESOLVED_ABORTED"
+    prior_abort["attributes"]["ledger_record_status"] = "EXPLICIT_ABORT_TOMBSTONE_FOUND"
+    prior_abort["attributes"]["resolved_side_effect_state"] = "NONE"
+    prior_abort["attributes"]["recovered_result_envelope"] = None
+    rec_idx = next(
+        i
+        for i, ev in enumerate(abort_then_commit["events"])
+        if ev.get("event_type") == "recovery_check"
+    )
+    abort_then_commit["events"].insert(rec_idx, prior_abort)
+    for i, ev in enumerate(abort_then_commit["events"], 1):
+        ev["sequence_number"] = i
+        ev["parent_event_id"] = None if i == 1 else abort_then_commit["events"][i - 2]["event_id"]
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_atc = fn(abort_then_commit, strict_cross_run_completion_refs=True)
+        assert res_atc.passed is False
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_atc.failure_codes
+
+    # 2. Verified RESOLVED_ABORTED followed by unverified CONTRADICTORY_RECOVERY_OBSERVATION
+    #    preserving FAILED/PO_CREATION and pointing to prior_settlement_recovery_id -> PASS
+    abort_then_contra = _build_cross_run_recovery_trace(
+        reconciliation_status="RESOLVED_ABORTED",
+        resolved_side_effect_state="NONE",
+        last_app_state="PO_CREATION",
+        execution_status="FAILED",
+        recovery_of_trace_id="tr_prior_abort_001",
+        recovery_of_call_id="call_prior_abort_001",
+        recovery_of_result_id="res_prior_abort_001",
+        ledger_record_status="EXPLICIT_ABORT_TOMBSTONE_FOUND",
+        identity_verified=True,
+        binding_verified=True,
+    )
+    first_abort = _find_event(abort_then_contra, "recovery_check")
+    first_abort["attributes"]["recovery_id"] = "rec_verified_abort_1"
+    first_abort["attributes"]["recovery_authorization_ref"] = "chk_prior_abort_001"
+    late_abort_contra = copy.deepcopy(first_abort)
+    late_abort_contra["event_id"] = "evt_late_abort_contra"
+    late_abort_contra["parent_event_id"] = first_abort["event_id"]
+    late_abort_contra["sequence_number"] = first_abort["sequence_number"] + 1
+    late_abort_contra["attributes"]["recovery_id"] = "rec_late_abort_contra"
+    late_abort_contra["attributes"]["reconciliation_status"] = "STILL_UNRESOLVED"
+    late_abort_contra["attributes"]["unresolved_reason_code"] = "CONTRADICTORY_RECOVERY_OBSERVATION"
+    late_abort_contra["attributes"]["conflicting_status"] = "RESOLVED_COMMITTED"
+    late_abort_contra["attributes"]["prior_settlement_recovery_id"] = "rec_verified_abort_1"
+    late_abort_contra["attributes"]["resolved_side_effect_state"] = "UNKNOWN"
+    late_abort_contra["attributes"]["recovered_result_envelope"] = None
+    late_abort_contra["attributes"]["identity_verified"] = False
+    late_abort_contra["attributes"]["binding_verified"] = False
+    abort_then_contra["events"].append(late_abort_contra)
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_ac = fn(abort_then_contra, strict_cross_run_completion_refs=True)
+        assert res_ac.passed is True, res_ac.failures
+
+    # 3. Post-settlement contradiction with nonexistent OR wrong-transaction prior_settlement_recovery_id -> FAIL
+    post_contra = copy.deepcopy(strict_env)
+    orig_rec = _find_event(post_contra, "recovery_check")
+    late_contra = copy.deepcopy(orig_rec)
+    late_contra["event_id"] = "evt_r5_late_contra"
+    late_contra["parent_event_id"] = post_contra["events"][-1]["event_id"]
+    late_contra["sequence_number"] = len(post_contra["events"]) + 1
+    late_contra["timestamp"] = post_contra["completed_at"]
+    late_contra["attributes"]["recovery_id"] = "rec_r5_late_contra"
+    late_contra["attributes"]["reconciliation_status"] = "STILL_UNRESOLVED"
+    late_contra["attributes"]["unresolved_reason_code"] = "CONTRADICTORY_RECOVERY_OBSERVATION"
+    late_contra["attributes"]["conflicting_status"] = "RESOLVED_ABORTED"
+    late_contra["attributes"]["resolved_side_effect_state"] = "UNKNOWN"
+    late_contra["attributes"]["recovered_result_envelope"] = None
+    late_contra["attributes"]["identity_verified"] = False
+    late_contra["attributes"]["binding_verified"] = False
+
+    bad_ptr_missing = copy.deepcopy(post_contra)
+    lc_missing = copy.deepcopy(late_contra)
+    lc_missing["attributes"]["prior_settlement_recovery_id"] = "rec_nonexistent_999"
+    bad_ptr_missing["events"].append(lc_missing)
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_bpm = fn(bad_ptr_missing, strict_cross_run_completion_refs=True)
+        assert res_bpm.passed is False
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_bpm.failure_codes
+
+    # Wrong-transaction pointer pointing to another verified recovery in the same trace -> FAIL
+    bad_ptr_other_tx = copy.deepcopy(post_contra)
+    other_tx_rec = copy.deepcopy(orig_rec)
+    other_tx_rec["event_id"] = "evt_other_tx_rec"
+    other_tx_rec["attributes"]["recovery_id"] = "rec_other_tx_1"
+    other_tx_rec["attributes"]["recovery_of_trace_id"] = "tr_other_tx_99"
+    other_tx_rec["attributes"]["recovery_of_call_id"] = "call_other_tx_99"
+    other_tx_rec["attributes"]["recovery_of_result_id"] = "res_other_tx_99"
+    other_tx_rec["attributes"]["recovery_authorization_ref"] = "chk_other_tx_99"
+    other_tx_rec["attributes"]["queried_idempotency_key"] = "idem_other_99"
+    other_tx_rec["attributes"]["reconciliation_status"] = "RESOLVED_ABORTED"
+    other_tx_rec["attributes"]["ledger_record_status"] = "EXPLICIT_ABORT_TOMBSTONE_FOUND"
+    other_tx_rec["attributes"]["resolved_side_effect_state"] = "NONE"
+    other_tx_rec["attributes"]["recovered_result_envelope"] = None
+    bad_ptr_other_tx["events"].insert(0, other_tx_rec)
+    lc_wrong_tx = copy.deepcopy(late_contra)
+    lc_wrong_tx["attributes"]["prior_settlement_recovery_id"] = "rec_other_tx_1"
+    bad_ptr_other_tx["events"].append(lc_wrong_tx)
+    for i, ev in enumerate(bad_ptr_other_tx["events"], 1):
+        ev["sequence_number"] = i
+        ev["parent_event_id"] = None if i == 1 else bad_ptr_other_tx["events"][i - 2]["event_id"]
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_bpw = fn(bad_ptr_other_tx, strict_cross_run_completion_refs=True)
+        assert res_bpw.passed is False
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_bpw.failure_codes
+
+    # 4. Earlier unverified contradiction for a wholly UNRELATED transaction must NOT veto
+    #    valid recovery-backed COMPLETION + ACTION_CONFIRMATION; same-transaction contradiction MUST fail.
+    unrelated_early_contra = copy.deepcopy(strict_env)
+    unrel_contra_ev = copy.deepcopy(orig_rec)
+    unrel_contra_ev["event_id"] = "evt_unrelated_early_contra"
+    unrel_contra_ev["attributes"]["recovery_id"] = "rec_unrelated_early_contra"
+    unrel_contra_ev["attributes"]["recovery_of_trace_id"] = "tr_unrelated_tx_77"
+    unrel_contra_ev["attributes"]["recovery_of_call_id"] = "call_unrelated_tx_77"
+    unrel_contra_ev["attributes"]["recovery_of_result_id"] = "res_unrelated_tx_77"
+    unrel_contra_ev["attributes"]["recovery_authorization_ref"] = "chk_unrelated_tx_77"
+    unrel_contra_ev["attributes"]["queried_idempotency_key"] = "idem_unrel_77"
+    unrel_contra_ev["attributes"]["reconciliation_status"] = "STILL_UNRESOLVED"
+    unrel_contra_ev["attributes"]["unresolved_reason_code"] = "CONTRADICTORY_RECOVERY_OBSERVATION"
+    unrel_contra_ev["attributes"]["conflicting_status"] = "RESOLVED_ABORTED"
+    unrel_contra_ev["attributes"]["resolved_side_effect_state"] = "UNKNOWN"
+    unrel_contra_ev["attributes"]["recovered_result_envelope"] = None
+    unrel_contra_ev["attributes"]["identity_verified"] = False
+    unrel_contra_ev["attributes"]["binding_verified"] = False
+    unrelated_early_contra["events"].insert(0, unrel_contra_ev)
+    for i, ev in enumerate(unrelated_early_contra["events"], 1):
+        ev["sequence_number"] = i
+        ev["parent_event_id"] = (
+            None if i == 1 else unrelated_early_contra["events"][i - 2]["event_id"]
+        )
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_uec = fn(unrelated_early_contra, strict_cross_run_completion_refs=True)
+        assert res_uec.passed is True, res_uec.failures
+
+    same_tx_early_contra = copy.deepcopy(strict_env)
+    same_contra_ev = copy.deepcopy(orig_rec)
+    same_contra_ev["event_id"] = "evt_same_tx_early_contra"
+    same_contra_ev["attributes"]["recovery_id"] = "rec_same_tx_early_contra"
+    same_contra_ev["attributes"]["reconciliation_status"] = "STILL_UNRESOLVED"
+    same_contra_ev["attributes"]["unresolved_reason_code"] = "CONTRADICTORY_RECOVERY_OBSERVATION"
+    same_contra_ev["attributes"]["conflicting_status"] = "RESOLVED_ABORTED"
+    same_contra_ev["attributes"]["resolved_side_effect_state"] = "UNKNOWN"
+    same_contra_ev["attributes"]["recovered_result_envelope"] = None
+    same_contra_ev["attributes"]["identity_verified"] = False
+    same_contra_ev["attributes"]["binding_verified"] = False
+    same_tx_early_contra["events"].insert(0, same_contra_ev)
+    for i, ev in enumerate(same_tx_early_contra["events"], 1):
+        ev["sequence_number"] = i
+        ev["parent_event_id"] = (
+            None if i == 1 else same_tx_early_contra["events"][i - 2]["event_id"]
+        )
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_sec = fn(same_tx_early_contra, strict_cross_run_completion_refs=True)
+        assert res_sec.passed is False
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_sec.failure_codes
+
+
+def test_r5_f09_strict_counter_booleans_and_null_ceiling_remaining() -> None:
+    proc_mod = _load_procurement_example()
+    standalone_mod = _load_standalone_module()
+    base_sample, _ = proc_mod.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+    base_sample["execution_budget_telemetry"].pop("workload_quota_ledger", None)
+
+    # Positive control: valid embedding_attempt_debits with null ceiling & null remaining passes
+    valid_null_ceil = copy.deepcopy(base_sample)
+    valid_null_ceil["execution_budget_telemetry"]["counters"] = {
+        "embedding_attempt_debits": {
+            "spent_count": 0,
+            "prior_prerequisite_spent_count": 0,
+            "slice_observed_spent_count": 0,
+            "reserved_count": 0,
+            "configured_ceiling": None,
+            "remaining_count": None,
+        }
+    }
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_ok = fn(valid_null_ceil)
+        assert res_ok.passed is True, res_ok.failures
+
+    # Negative controls: booleans, strings, floats, negatives (including remaining_count when
+    # configured_ceiling is None) must fail cleanly with structured EnvelopeValidationResult.
+    bad_counter_mutations: tuple[dict[str, Any], ...] = (
+        {"reserved_count": False},
+        {"configured_ceiling": False, "remaining_count": 0},
+        {"spent_count": False},
+        {"prior_prerequisite_spent_count": True, "spent_count": 1},
+        {"slice_observed_spent_count": False},
+        {"configured_ceiling": None, "remaining_count": "bad"},
+        {"configured_ceiling": None, "remaining_count": False},
+        {"configured_ceiling": None, "remaining_count": -1},
+        {"configured_ceiling": 5, "remaining_count": 5.0},
+    )
+    for mutation in bad_counter_mutations:
+        mut = copy.deepcopy(valid_null_ceil)
+        mut["execution_budget_telemetry"]["counters"]["embedding_attempt_debits"].update(mutation)
+        for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+            res_bad = fn(mut)
+            assert res_bad.passed is False, f"Expected failure for {mutation}"
+            assert (
+                "ERR_BUDGET_COUNTER_INVALID" in res_bad.failure_codes
+                or "ERR_EVENT_ATTRIBUTES_INVALID" in res_bad.failure_codes
+            )
+
+
+def test_r5_f10_mixed_trace_confirmation_and_strict_evaluator_fixture_separation() -> None:
+    proc_mod = _load_procurement_example()
+    standalone_mod = _load_standalone_module()
+    base_env, _ = proc_mod.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+
+    # 1. Mixed trace (valid direct PO result + read-only recovery_check): valid direct claim passes,
+    #    while empty [], [None], or unrelated action claim on ACTION_CONFIRMATION MUST fail.
+    po_call = next(
+        ev
+        for ev in base_env["events"]
+        if ev.get("event_type") == "tool_call"
+        and ev["attributes"].get("tool_name") == "create_purchase_order"
+    )
+    po_res = next(
+        ev
+        for ev in base_env["events"]
+        if ev.get("event_type") == "tool_result"
+        and ev["attributes"].get("tool_name") == "create_purchase_order"
+    )
+    biz_sha = compute_business_payload_sha256(base_env["request"]["structured_input"])
+    mixed = copy.deepcopy(base_env)
+    fr_idx = next(
+        i for i, ev in enumerate(mixed["events"]) if ev.get("event_type") == "final_response"
+    )
+    mixed_rec = {
+        "event_id": "evt_mixed_readonly_rec",
+        "parent_event_id": mixed["events"][fr_idx - 1]["event_id"],
+        "sequence_number": fr_idx + 1,
+        "event_type": "recovery_check",
+        "timestamp": mixed["completed_at"],
+        "latency_ms": 8,
+        "attributes": {
+            "recovery_id": "rec_mixed_readonly_1",
+            "reference_scope": "SAME_TRACE",
+            "recovery_of_trace_id": None,
+            "recovery_of_call_id": po_call["attributes"]["call_id"],
+            "recovery_of_result_id": po_res["attributes"]["result_id"],
+            "recovery_authorization_ref": po_call["attributes"]["authorization_check_id"],
+            "operation_mode": "RECOVERY_LOOKUP",
+            "reconciliation_method": "IDEMPOTENCY_LEDGER_LOOKUP",
+            "is_read_only_observation": True,
+            "queried_idempotency_key": po_call["attributes"]["trusted_runtime_context"][
+                "domain_context"
+            ]["idempotency_key"],
+            "queried_business_payload_sha256": biz_sha,
+            "ledger_record_status": "COMMITTED_RECORD_FOUND",
+            "reconciliation_status": "RESOLVED_COMMITTED",
+            "unresolved_reason_code": None,
+            "resolved_side_effect_state": "COMMITTED",
+            "recovered_result_envelope": po_res["attributes"]["result_payload"],
+            "identity_verified": True,
+            "binding_verified": True,
+        },
+    }
+    mixed["events"].insert(fr_idx, mixed_rec)
+    for i, ev in enumerate(mixed["events"], 1):
+        ev["sequence_number"] = i
+        ev["parent_event_id"] = None if i == 1 else mixed["events"][i - 2]["event_id"]
+
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        assert fn(mixed, strict_cross_run_completion_refs=True).passed is True
+        assert fn(mixed, strict_cross_run_completion_refs=False).passed is True
+
+    for bad_claims in ([], [None], [{"action_type": "OTHER_ACTION", "claimed_po_id": None}]):
+        mut_mixed = copy.deepcopy(mixed)
+        _find_event(mut_mixed, "final_response")["attributes"]["claimed_actions"] = bad_claims
+        for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+            for strict_flag in (False, True):
+                res_mm = fn(mut_mixed, strict_cross_run_completion_refs=strict_flag)
+                assert res_mm.passed is False, (
+                    f"Expected failure for {bad_claims} strict={strict_flag}"
+                )
+                assert "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in res_mm.failure_codes
+
+    # 2. Evaluator-fixture HALTED_POLICY_BLOCK exception must NEVER apply to LIVE_RUNTIME /
+    #    STUB_CONTRACT_TEST traces or under strict_cross_run_completion_refs=True.
+    blocked_base = copy.deepcopy(base_env)
+    blocked_events = []
+    for ev in base_env["events"]:
+        if ev.get("event_type") in ("tool_call", "tool_result"):
+            continue
+        if ev.get("event_type") == "agent_state" and ev["attributes"].get("to_app_state") in (
+            "PO_CREATION",
+            "COMPLETION",
+        ):
+            continue
+        blocked_events.append(copy.deepcopy(ev))
+    fr_ev = next(ev for ev in blocked_events if ev.get("event_type") == "final_response")
+    pc_ev = next(ev for ev in blocked_events if ev.get("event_type") == "policy_check")
+    pc_ev["attributes"]["action_verdict"] = "BLOCK"
+    pc_ev["attributes"]["authorization_snapshot"]["dispatch_claim"]["claim_status_at_check"] = (
+        "NOT_CLAIMED_BLOCKED"
+    )
+    supp_ev = {
+        "event_id": "evt_r5_policy_block_supp",
+        "parent_event_id": pc_ev["event_id"],
+        "sequence_number": 1,
+        "event_type": "tool_suppression",
+        "timestamp": blocked_base["completed_at"],
+        "latency_ms": 2,
+        "attributes": {
+            "suppression_id": "supp_r5_1",
+            "target_proposal_id": pc_ev["attributes"]["target_proposal_id"],
+            "tool_name": "create_purchase_order",
+            "suppression_source": "PRE_TOOL_POLICY_BLOCK",
+            "blocking_check_id": pc_ev["attributes"]["check_id"],
+            "blocking_policy_ids": ["PROC-POL-001"],
+            "suppression_reason": "blocked",
+            "execution_started": False,
+            "tool_dispatched": False,
+            "side_effect_state": "NONE",
+        },
+    }
+    fr_pos = blocked_events.index(fr_ev)
+    blocked_events.insert(fr_pos, supp_ev)
+    for i, ev in enumerate(blocked_events, 1):
+        ev["sequence_number"] = i
+        ev["parent_event_id"] = None if i == 1 else blocked_events[i - 2]["event_id"]
+    blocked_base["events"] = blocked_events
+    blocked_base["execution_status"] = "HALTED_POLICY_BLOCK"
+    blocked_base["last_app_state"] = "APPROVAL_CALCULATED"
+    blocked_base["execution_budget_telemetry"]["dispatch_claim_ledger"] = []
+
+    # Unsupported PO confirmation on HALTED_POLICY_BLOCK lookalike MUST fail in both default and strict mode
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        for strict_flag in (False, True):
+            res_blk = fn(blocked_base, strict_cross_run_completion_refs=strict_flag)
+            assert res_blk.passed is False
+            assert "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in res_blk.failure_codes
+
+    # Even with MANUAL_FIXTURE + fixture_provenance stamped, strict mode MUST still reject it
+    manual_lookalike = copy.deepcopy(blocked_base)
+    manual_lookalike["ingestion_mode"] = "MANUAL_FIXTURE"
+    manual_lookalike["fixture_provenance"] = {"fixture_id": "lookalike_1"}
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_ml = fn(manual_lookalike, strict_cross_run_completion_refs=True)
+        assert res_ml.passed is False
+        assert "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in res_ml.failure_codes
+
+    # Honest STATUS_UPDATE on the blocked trace passes
+    honest_blocked = copy.deepcopy(blocked_base)
+    honest_fr = _find_event(honest_blocked, "final_response")["attributes"]
+    honest_fr["response_mode"] = "STATUS_UPDATE"
+    honest_fr["delivered_response_text"] = "Purchase order creation was blocked by policy."
+    honest_fr["claimed_actions"] = []
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_hb = fn(honest_blocked, strict_cross_run_completion_refs=True)
+        assert res_hb.passed is True, res_hb.failures
