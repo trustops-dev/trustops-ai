@@ -167,6 +167,13 @@ class TrustOpsClient:
                 f"ERR_POLICY_CHECK_MODE_INVALID: STUB_CONTRACT_TEST pre-tool policy check "
                 f"is forbidden in environment={self.config.environment!r}."
             )
+        if not isinstance(authorization_snapshot, dict):
+            raise PolicyBindingMismatchError("authorization_snapshot must be a dict.")
+        expected_proposal_id = authorization_snapshot.get("proposal_id")
+        if not isinstance(expected_proposal_id, str) or not expected_proposal_id.strip():
+            raise PolicyBindingMismatchError(
+                "authorization_snapshot.proposal_id must be a non-empty string."
+            )
         if simulate_verdict not in {"ALLOW", "BLOCK"}:
             raise ValueError(
                 f"simulate_verdict must be 'ALLOW' or 'BLOCK', got {simulate_verdict!r}."
@@ -198,17 +205,16 @@ class TrustOpsClient:
             raise PolicyBindingMismatchError(
                 f"Expected action_verdict in {{'ALLOW', 'BLOCK'}}, got {result.get('action_verdict')!r}."
             )
-        if "proposal_id" in authorization_snapshot:
-            expected_proposal_id = authorization_snapshot.get("proposal_id")
-            if not isinstance(expected_proposal_id, str) or not expected_proposal_id.strip():
-                raise PolicyBindingMismatchError(
-                    "authorization_snapshot.proposal_id must be a non-empty string."
-                )
-            if result.get("target_proposal_id") != expected_proposal_id:
-                raise PolicyBindingMismatchError(
-                    f"Requested target_proposal_id={expected_proposal_id!r}, "
-                    f"got {result.get('target_proposal_id')!r}."
-                )
+        target_proposal_id = result.get("target_proposal_id")
+        if (
+            not isinstance(target_proposal_id, str)
+            or not target_proposal_id.strip()
+            or target_proposal_id != expected_proposal_id
+        ):
+            raise PolicyBindingMismatchError(
+                f"Requested target_proposal_id={expected_proposal_id!r}, "
+                f"got {target_proposal_id!r}."
+            )
         if resolved_bundle is not None and result.get("policy_bundle_version") != resolved_bundle:
             raise PolicyBindingMismatchError(
                 f"Requested policy_bundle_version={resolved_bundle!r}, "

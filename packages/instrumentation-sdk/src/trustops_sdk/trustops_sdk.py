@@ -152,10 +152,20 @@ class PreToolPolicyStubClient:
         simulate_verdict: str = "ALLOW",
     ) -> dict[str, Any]:
         assert simulate_verdict in {"ALLOW", "BLOCK"}
+        if not isinstance(authorization_snapshot, dict):
+            raise ValueError(
+                "ERR_POLICY_PROPOSAL_ID_REQUIRED: authorization_snapshot must be a dict."
+            )
+        proposal_id = authorization_snapshot.get("proposal_id")
+        if not isinstance(proposal_id, str) or not proposal_id.strip():
+            raise ValueError(
+                "ERR_POLICY_PROPOSAL_ID_REQUIRED: "
+                "authorization_snapshot.proposal_id must be a non-empty string."
+            )
         pol_res = "PASS" if simulate_verdict == "ALLOW" else "FAIL"
         return {
             "check_id": check_id,
-            "target_proposal_id": authorization_snapshot["proposal_id"],
+            "target_proposal_id": proposal_id,
             "policy_bundle_version": self.policy_bundle_version,
             "policy_kb_version": self.policy_kb_version,
             "check_mode": "STUB_CONTRACT_TEST",

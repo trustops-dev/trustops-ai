@@ -56,8 +56,10 @@ def pre_tool_policy_check(
                 ),
             },
         )
+    proposal_id = body.authorization_snapshot.get("proposal_id")
     if (
-        "proposal_id" not in body.authorization_snapshot
+        not isinstance(proposal_id, str)
+        or not proposal_id.strip()
         or "tool_name" not in body.authorization_snapshot
         or "checked_policy_stage" not in body.authorization_snapshot
     ):
@@ -66,7 +68,8 @@ def pre_tool_policy_check(
             content={
                 "code": "ERR_INVALID_REQUEST",
                 "detail": (
-                    "authorization_snapshot must include proposal_id, tool_name, and checked_policy_stage."
+                    "authorization_snapshot must include a non-empty string proposal_id, "
+                    "tool_name, and checked_policy_stage."
                 ),
             },
         )

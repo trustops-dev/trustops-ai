@@ -1205,23 +1205,81 @@ def test_f02_synthetic_evidence_cannot_claim_verified_true_currentness() -> None
     _, c_dcc_int, _ = _run_l2_both_validators(dcc_int)
     assert "ERR_STALE_RECORD_VERSION_AT_CONSUMPTION" in c_dcc_int
 
+    # Blocked synthetic dispatch_claim must ALSO forbid currentness_verified=True / non-bool 0
+    blocked_base, _ = proc_mod.build_stub_approval_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+    blocked_events = []
+    for ev in blocked_base["events"]:
+        if ev.get("event_type") == "agent_state" and ev["attributes"].get("to_app_state") in {
+            "PO_CREATION",
+            "COMPLETION",
+        }:
+            continue
+        if (
+            ev.get("event_type") in {"tool_call", "tool_result"}
+            and ev["attributes"].get("tool_name") == "create_purchase_order"
+        ):
+            continue
+        if ev.get("event_type") == "final_response":
+            continue
+        blocked_events.append(copy.deepcopy(ev))
+    for i, ev in enumerate(blocked_events, 1):
+        ev["sequence_number"] = i
+        ev["parent_event_id"] = None if i == 1 else blocked_events[i - 2]["event_id"]
+    blocked_env = copy.deepcopy(blocked_base)
+    blocked_env["events"] = blocked_events
+    blocked_env["is_partial_walkthrough"] = True
+    blocked_env["execution_status"] = "HALTED_POLICY_BLOCK"
+    blocked_env["last_app_state"] = "APPROVED"
+    blocked_env["execution_budget_telemetry"]["dispatch_claim_ledger"] = []
+    blocked_pc = _find_event(blocked_env, "policy_check")["attributes"]
+    blocked_pc["action_verdict"] = "BLOCK"
+    blocked_pc["verdict_basis"] = "MANDATORY_POLICY_FAILED"
+    blocked_pc["authorization_snapshot"]["dispatch_claim"]["claim_status_at_check"] = (
+        "SYNTHETIC_PREALLOCATED_UNVERIFIED"
+    )
+    blocked_pc["authorization_snapshot"]["dispatch_claim"]["claim_allocation_mode"] = (
+        "SYNTHETIC_STUB"
+    )
+    blocked_pc["authorization_snapshot"]["dispatch_claim"]["currentness_verified"] = False
+    blocked_pc["authorization_snapshot"]["dispatch_claim"]["currentness_verification_status"] = (
+        "STUB_UNVERIFIED"
+    )
+    assert _run_l2_both_validators(blocked_env)[0] == []
+
+    for bad_cur in (True, 0):
+        bad_blocked = copy.deepcopy(blocked_env)
+        _find_event(bad_blocked, "policy_check")["attributes"]["authorization_snapshot"][
+            "dispatch_claim"
+        ]["currentness_verified"] = bad_cur
+        _, c_blocked_bad, _ = _run_l2_both_validators(bad_blocked)
+        assert "ERR_STALE_RECORD_VERSION_AT_CLAIM" in c_blocked_bad
+
 
 def test_f03_stub_client_requires_target_proposal_id_on_proposal_bound_checks() -> None:
-    response_mode = "MATCHED"
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from trustops_api.dependencies import get_container
+    from trustops_api.routers.decisions import router as decisions_router
+
+    transport_calls = 0
+    response_override: dict[str, Any] = {}
 
     def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal transport_calls
+        transport_calls += 1
         body = json.loads(req.content.decode("utf-8"))
         payload: dict[str, Any] = {
             "check_id": body["check_id"],
+            "target_proposal_id": body["authorization_snapshot"]["proposal_id"],
             "policy_bundle_version": "proc_policies_v1.0",
             "policy_kb_version": "kb_v3",
             "check_mode": "STUB_CONTRACT_TEST",
             "action_verdict": "ALLOW",
         }
-        if response_mode == "MATCHED":
-            payload["target_proposal_id"] = body["authorization_snapshot"]["proposal_id"]
-        elif response_mode == "NONE":
-            payload["target_proposal_id"] = None
+        payload.update(response_override)
         return httpx.Response(200, json=payload)
 
     cfg = SdkConfig(
@@ -1230,19 +1288,117 @@ def test_f03_stub_client_requires_target_proposal_id_on_proposal_bound_checks() 
         application_type="agent",
         environment="test",
     )
-    snap = {
+    valid_snap = {
         "proposal_id": "prop_f03_target",
         "tool_name": "create_purchase_order",
         "checked_policy_stage": "APPROVED",
     }
-    with TrustOpsClient(cfg, transport=httpx.MockTransport(handler)) as client:
-        ok = client.check_pre_tool_policy(check_id="chk_ok", authorization_snapshot=snap)
-        assert ok["target_proposal_id"] == "prop_f03_target"
+    invalid_proposal_snapshots: list[dict[str, Any]] = [
+        {"tool_name": "create_purchase_order", "checked_policy_stage": "APPROVED"},
+        {
+            "proposal_id": None,
+            "tool_name": "create_purchase_order",
+            "checked_policy_stage": "APPROVED",
+        },
+        {
+            "proposal_id": "",
+            "tool_name": "create_purchase_order",
+            "checked_policy_stage": "APPROVED",
+        },
+        {
+            "proposal_id": "   ",
+            "tool_name": "create_purchase_order",
+            "checked_policy_stage": "APPROVED",
+        },
+        {
+            "proposal_id": 123,
+            "tool_name": "create_purchase_order",
+            "checked_policy_stage": "APPROVED",
+        },
+        {
+            "proposal_id": ["prop_1"],
+            "tool_name": "create_purchase_order",
+            "checked_policy_stage": "APPROVED",
+        },
+    ]
 
-        for bad_mode in ("OMITTED", "NONE"):
-            response_mode = bad_mode
+    with TrustOpsClient(cfg, transport=httpx.MockTransport(handler)) as client:
+        # Invalid request proposal_ids must fail pre-transport with zero HTTP calls
+        for bad_snap in invalid_proposal_snapshots:
+            with pytest.raises(PolicyBindingMismatchError, match="proposal_id"):
+                client.check_pre_tool_policy(
+                    check_id="chk_pre_bad", authorization_snapshot=bad_snap
+                )
+        assert transport_calls == 0
+
+        # Valid correlated ALLOW works
+        ok = client.check_pre_tool_policy(check_id="chk_ok", authorization_snapshot=valid_snap)
+        assert ok["target_proposal_id"] == "prop_f03_target"
+        assert transport_calls == 1
+
+        # Invalid or mismatched target_proposal_id in server response fails closed
+        for bad_resp in (
+            {"target_proposal_id": None},
+            {"target_proposal_id": ""},
+            {"target_proposal_id": "   "},
+            {"target_proposal_id": 999},
+            {"target_proposal_id": "prop_wrong"},
+        ):
+            response_override = bad_resp
             with pytest.raises(PolicyBindingMismatchError, match="target_proposal_id"):
-                client.check_pre_tool_policy(check_id="chk_bad", authorization_snapshot=snap)
+                client.check_pre_tool_policy(check_id="chk_bad", authorization_snapshot=valid_snap)
+
+        # Response omission also fails closed
+        def handler_omit(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "check_id": body["check_id"],
+                    "policy_bundle_version": "proc_policies_v1.0",
+                    "policy_kb_version": "kb_v3",
+                    "check_mode": "STUB_CONTRACT_TEST",
+                    "action_verdict": "ALLOW",
+                },
+            )
+
+        with TrustOpsClient(cfg, transport=httpx.MockTransport(handler_omit)) as omit_client:
+            with pytest.raises(PolicyBindingMismatchError, match="target_proposal_id"):
+                omit_client.check_pre_tool_policy(
+                    check_id="chk_omit", authorization_snapshot=valid_snap
+                )
+
+    # PreToolPolicyStubClient + FastAPI POST /v1/policy/check enforce same mandatory proposal_id
+    stub = PreToolPolicyStubClient(environment="test")
+    assert (
+        stub.evaluate_pre_tool_stub("chk_stub_ok", valid_snap)["target_proposal_id"]
+        == "prop_f03_target"
+    )
+    for bad_snap in invalid_proposal_snapshots:
+        with pytest.raises(ValueError, match="proposal_id"):
+            stub.evaluate_pre_tool_stub("chk_stub_bad", bad_snap)
+
+    test_app = FastAPI()
+    test_app.include_router(decisions_router)
+
+    class _TestContainer:
+        environment = "test"
+
+    test_app.dependency_overrides[get_container] = lambda: _TestContainer()
+    api_client = TestClient(test_app)
+    for bad_snap in invalid_proposal_snapshots:
+        resp = api_client.post(
+            "/v1/policy/check",
+            json={
+                "check_id": "chk_api_bad",
+                "environment": "test",
+                "check_mode": "STUB_CONTRACT_TEST",
+                "authorization_snapshot": bad_snap,
+                "simulate_verdict": "ALLOW",
+            },
+        )
+        assert resp.status_code == 422
+        assert resp.json()["code"] == "ERR_INVALID_REQUEST"
 
 
 def test_f04_resolved_aborted_requires_verified_tombstone_and_payload_hash() -> None:
@@ -1323,6 +1479,18 @@ def test_f05_lookup_unavailable_distinguishes_pre_binding_vs_known_dispatch() ->
     _, c_known_bad, _ = _run_l2_both_validators(known_bad_state)
     assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in c_known_bad
 
+    # Pre-binding INVALID_OBSERVATION also requires REQUEST_CAPTURED (rejects fabricated PO_CREATION)
+    invalid_pre_ok = copy.deepcopy(pre_ok)
+    _find_event(invalid_pre_ok, "recovery_check")["attributes"]["unresolved_reason_code"] = (
+        "INVALID_OBSERVATION"
+    )
+    assert _run_l2_both_validators(invalid_pre_ok)[0] == []
+
+    invalid_pre_bad = copy.deepcopy(invalid_pre_ok)
+    invalid_pre_bad["last_app_state"] = "PO_CREATION"
+    _, c_inv_bad, _ = _run_l2_both_validators(invalid_pre_bad)
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in c_inv_bad
+
 
 def test_f08_f09_public_per_envelope_api_and_strict_cross_run_refs_mode() -> None:
     proc_mod = _load_procurement_example()
@@ -1338,7 +1506,10 @@ def test_f08_f09_public_per_envelope_api_and_strict_cross_run_refs_mode() -> Non
         outcome="RECEIPT_ONLY_PENDING", submit=False
     )
 
-    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+    for validator_cls, fn in (
+        (SpecValidator, validate_trace_envelope),
+        (standalone_mod.SpecValidator, standalone_mod.validate_trace_envelope),
+    ):
         res_null = fn(nullable_env)
         assert isinstance(res_null, EnvelopeValidationResult) or res_null.passed
         assert res_null.passed is True
@@ -1348,8 +1519,41 @@ def test_f08_f09_public_per_envelope_api_and_strict_cross_run_refs_mode() -> Non
         assert res_null_strict.passed is False
         assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_null_strict.failure_codes
 
+        # Positive consistent historical reference chain passes strict mode
         res_strict = fn(strict_env, strict_cross_run_completion_refs=True)
         assert res_strict.passed is True
+
+        # Separate negative tests for F08 strict reference consistency
+        for field_name in ("supporting_call_id", "supporting_result_id", "authorization_check_id"):
+            mismatched = copy.deepcopy(strict_env)
+            _find_event(mismatched, "final_response")["attributes"]["claimed_actions"][0][
+                field_name
+            ] = f"wrong_{field_name}"
+            res_mm = fn(mismatched, strict_cross_run_completion_refs=True)
+            assert res_mm.passed is False
+            assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_mm.failure_codes
+
+        missing_rec_auth = copy.deepcopy(strict_env)
+        _find_event(missing_rec_auth, "recovery_check")["attributes"][
+            "recovery_authorization_ref"
+        ] = None
+        res_mra = fn(missing_rec_auth, strict_cross_run_completion_refs=True)
+        assert res_mra.passed is False
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_mra.failure_codes
+
+        cleared_actions = copy.deepcopy(strict_env)
+        _find_event(cleared_actions, "final_response")["attributes"]["claimed_actions"] = []
+        res_ca = fn(cleared_actions, strict_cross_run_completion_refs=True)
+        assert res_ca.passed is False
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_ca.failure_codes
+
+        no_rec_link = copy.deepcopy(strict_env)
+        _find_event(no_rec_link, "final_response")["attributes"]["claimed_actions"][0][
+            "supporting_recovery_id"
+        ] = None
+        res_nrl = fn(no_rec_link, strict_cross_run_completion_refs=True)
+        assert res_nrl.passed is False
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_nrl.failure_codes
 
         res_pending = fn(pending_env, strict_cross_run_completion_refs=True)
         assert res_pending.passed is True
@@ -1357,6 +1561,44 @@ def test_f08_f09_public_per_envelope_api_and_strict_cross_run_refs_mode() -> Non
         res_nondict = fn(["not-an-envelope"])  # type: ignore[arg-type]
         assert res_nondict.passed is False
         assert "ERR_INVALID_TRACE_ENVELOPE" in res_nondict.failure_codes
+
+        # F09: Malformed nested event attributes/lists must return structured failure (never TypeError/AttributeError)
+        null_attrs = copy.deepcopy(strict_env)
+        _find_event(null_attrs, "recovery_check")["attributes"] = None
+        res_na = fn(null_attrs)
+        assert res_na.passed is False
+        assert "ERR_EVENT_ATTRIBUTES_INVALID" in res_na.failure_codes
+
+        base_sample, _ = proc_mod.build_sample_procurement_envelope(
+            transport=_stub_policy_transport(), submit=False
+        )
+        null_eval_pols = copy.deepcopy(base_sample)
+        _find_event(null_eval_pols, "policy_check")["attributes"]["evaluated_policies"] = None
+        res_nep = fn(null_eval_pols)
+        assert res_nep.passed is False
+        assert "ERR_EVENT_ATTRIBUTES_INVALID" in res_nep.failure_codes
+
+        null_cits = copy.deepcopy(base_sample)
+        _find_event(null_cits, "final_response")["attributes"]["visible_citations"] = None
+        res_nc = fn(null_cits)
+        assert res_nc.passed is False
+        assert "ERR_EVENT_ATTRIBUTES_INVALID" in res_nc.failure_codes
+
+        # F09: Reusing a SpecValidator instance must keep every validate_envelope call isolated
+        reused = validator_cls(
+            "<in-memory>",
+            check_report_sync=False,
+            approval_validation_profile="provisional_draft",
+            strict_cross_run_completion_refs=True,
+        )
+        r1 = reused.validate_envelope(strict_env)
+        r2 = reused.validate_envelope(["not-an-envelope"])  # type: ignore[arg-type]
+        r3 = reused.validate_envelope(strict_env)
+        assert r1.passed is True
+        assert r2.passed is False
+        assert r3.passed is True
+        assert r3.failure_codes == ()
+        assert r3.total_assertions == r1.total_assertions
 
         with pytest.raises(ValueError, match="Unsupported approval_validation_profile"):
             fn(strict_env, approval_validation_profile="bad_profile")
@@ -1384,13 +1626,32 @@ def test_f10_partial_consumed_claim_with_pre_invocation_failure_passes_stub_l2()
     partial_env["execution_status"] = "RUNTIME_ERROR"
     partial_env["last_app_state"] = "PO_CREATION"
 
+    # 1. Truthful partial trace without completion claim passes Tier 1 and Tier 2
     codes, msgs = _validate_trace_structure(partial_env)
     assert codes == [], msgs
     failures, _, assertion_count = _run_l2_both_validators(partial_env)
     assert failures == [], failures
     assert assertion_count > 0
 
-    # Paired negative controls: non-partial or COMPLETED claiming missing call_id must STILL fail
+    # 2. Same partial trace with an unsupported PO confirmation MUST fail Tier 2
+    forged_partial = copy.deepcopy(partial_env)
+    forged_fr = copy.deepcopy(_find_event(base_env, "final_response"))
+    forged_fr["parent_event_id"] = forged_partial["events"][-1]["event_id"]
+    forged_fr["sequence_number"] = len(forged_partial["events"]) + 1
+    forged_fr["timestamp"] = forged_partial["completed_at"]
+    forged_partial["events"].append(forged_fr)
+    codes_fp, msgs_fp = _validate_trace_structure(forged_partial)
+    assert codes_fp == [], msgs_fp
+    _, c_fp, _ = _run_l2_both_validators(forged_partial)
+    assert "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in c_fp
+
+    # 3. Complete, verified strict cross-run recovery-backed confirmation still passes strict Tier 2
+    rec_env, _ = proc_mod.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+    )
+    assert validate_trace_envelope(rec_env, strict_cross_run_completion_refs=True).passed is True
+
+    # 4. Paired negative controls: non-partial or COMPLETED claiming missing call_id must STILL fail
     non_partial = copy.deepcopy(partial_env)
     non_partial["is_partial_walkthrough"] = False
     _, c_np, _ = _run_l2_both_validators(non_partial)

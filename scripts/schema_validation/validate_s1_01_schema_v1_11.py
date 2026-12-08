@@ -721,25 +721,31 @@ class SpecValidator:
         return cond
 
     def validate_envelope(self, envelope: dict[str, Any]) -> EnvelopeValidationResult:
-        """Validate a single canonical trace envelope under the configured L2 profile."""
+        """Validate a single canonical trace envelope cleanly without mutating self."""
+        runner = SpecValidator(
+            self.spec_path,
+            check_report_sync=self.check_report_sync,
+            approval_validation_profile=self.approval_validation_profile,
+            strict_cross_run_completion_refs=self.strict_cross_run_completion_refs,
+        )
         if not isinstance(envelope, dict):
-            self.check(
+            runner.check(
                 "cat1_envelope_and_syntax",
                 False,
                 "ERR_INVALID_TRACE_ENVELOPE",
                 "Trace envelope must be a JSON object.",
             )
         else:
-            self._validate_walkthrough(1, envelope)
+            runner._validate_walkthrough(1, envelope)
         return EnvelopeValidationResult(
-            passed=len(self.failures) == 0,
+            passed=len(runner.failures) == 0,
             validator_version=VALIDATOR_VERSION,
-            approval_validation_profile=self.approval_validation_profile,
-            strict_cross_run_completion_refs=self.strict_cross_run_completion_refs,
-            failure_codes=tuple(sorted(self.failure_codes)),
-            failures=tuple(self.failures),
-            assertion_counts=dict(self.counts),
-            total_assertions=sum(self.counts.values()),
+            approval_validation_profile=runner.approval_validation_profile,
+            strict_cross_run_completion_refs=runner.strict_cross_run_completion_refs,
+            failure_codes=tuple(sorted(runner.failure_codes)),
+            failures=tuple(runner.failures),
+            assertion_counts=dict(runner.counts),
+            total_assertions=sum(runner.counts.values()),
         )
 
     def validate(self) -> tuple[bool, list[str], dict[str, int]]:
@@ -793,7 +799,9 @@ class SpecValidator:
         policy_modes = [
             ev.get("attributes", {}).get("check_mode")
             for ev in events
-            if isinstance(ev, dict) and ev.get("event_type") == "policy_check"
+            if isinstance(ev, dict)
+            and ev.get("event_type") == "policy_check"
+            and isinstance(ev.get("attributes"), dict)
         ]
         if any(mode == "ONLINE_PRE_TOOL" for mode in policy_modes):
             return False
@@ -1002,7 +1010,12 @@ class SpecValidator:
         ):
             if any(
                 not isinstance(rec_attrs.get(k), str) or not str(rec_attrs.get(k)).strip()
-                for k in ("recovery_of_trace_id", "recovery_of_call_id", "recovery_of_result_id")
+                for k in (
+                    "recovery_of_trace_id",
+                    "recovery_of_call_id",
+                    "recovery_of_result_id",
+                    "recovery_authorization_ref",
+                )
             ):
                 return False
         return len(self._recovery_transaction_binding_errors(wt, rec_attrs, calls_by_id)) == 0
@@ -1116,7 +1129,16 @@ class SpecValidator:
         used_auth_checks: set[str] = set()
         po_dispatch_claims_used: list[str] = []
 
-        for idx, ev in enumerate(events, 1):
+        valid_events: list[dict[str, Any]] = []
+        for idx, ev in enumerate(events if isinstance(events, list) else [], 1):
+            if not isinstance(ev, dict):
+                self.check(
+                    cat1,
+                    False,
+                    "ERR_INVALID_TRACE_ENVELOPE",
+                    f"{tid}.idx_{idx}: event entry must be a JSON object",
+                )
+                continue
             eid = str(ev.get("event_id", f"idx_{idx}"))
             extra_ev = set(ev.keys()) - ALLOWED_EVENT_ENVELOPE_KEYS
             self.check(
@@ -1185,14 +1207,23 @@ class SpecValidator:
                 )
 
             et = ev.get("event_type")
-            attrs = ev.get("attributes", {})
+            raw_attrs = ev.get("attributes")
+            attrs_is_dict = isinstance(raw_attrs, dict)
+            attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
+            if not attrs_is_dict:
+                self.check(
+                    cat1,
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: event.attributes must be a JSON object",
+                )
             self.check(
                 cat1,
-                et in ALLOWED_EVENT_ATTR_KEYS and isinstance(attrs, dict),
+                et in ALLOWED_EVENT_ATTR_KEYS and attrs_is_dict,
                 "ERR_EVENT_TYPE_INVALID",
                 f"{tid}.{eid}: invalid event_type {et}",
             )
-            if et in ALLOWED_EVENT_ATTR_KEYS and isinstance(attrs, dict):
+            if et in ALLOWED_EVENT_ATTR_KEYS and attrs_is_dict:
                 extra_attr = set(attrs.keys()) - ALLOWED_EVENT_ATTR_KEYS[et]
                 self.check(
                     cat1,
@@ -1216,6 +1247,9 @@ class SpecValidator:
                 )
             event_by_id[eid] = ev
             seq_by_id[eid] = idx if is_strict_int(seq) else idx
+            if not attrs_is_dict:
+                continue
+            valid_events.append(ev)
 
             if et == "tool_proposal":
                 proposals_by_id[str(attrs.get("proposal_id"))] = ev
@@ -1259,15 +1293,17 @@ class SpecValidator:
                 f"{tid}: call_id {cid} has {len(rids)} terminal tool_results: {rids}",
             )
 
-        for ev in events:
-            eid = ev["event_id"]
-            et = ev["event_type"]
+        for ev in valid_events:
+            eid = str(ev.get("event_id", ""))
+            et = ev.get("event_type")
             attrs = ev["attributes"]
 
             if et == "retrieval":
                 self._validate_retrieval_event(tid, eid, wt, attrs, calls_by_id, results_by_id)
             elif et == "model_call":
-                self._validate_model_call_event(tid, eid, ev, wt, attrs, retrievals_by_id, events)
+                self._validate_model_call_event(
+                    tid, eid, ev, wt, attrs, retrievals_by_id, valid_events
+                )
             elif et == "tool_proposal":
                 self._validate_tool_proposal_event(tid, eid, wt, attrs)
             elif et == "argument_validation":
@@ -1352,7 +1388,7 @@ class SpecValidator:
                     recoveries_by_id,
                 )
 
-        self._validate_budget_telemetry(tid, wt, events, po_transition_events)
+        self._validate_budget_telemetry(tid, wt, valid_events, po_transition_events)
         self._validate_ground_truth_isolation(tid, wt, retrievals_by_id)
 
     def _validate_security_metadata(self, tid: str, scen: dict[str, Any]) -> None:
@@ -1725,6 +1761,7 @@ class SpecValidator:
         results_by_id: dict[str, dict[str, Any]],
     ) -> None:
         cat1 = "cat1_envelope_and_syntax"
+        cat1 = "cat1_envelope_and_syntax"
         cat3 = "cat3_digests_hashes_spans"
         cat4 = "cat4_contracts_snapshots_bindings"
 
@@ -1946,6 +1983,14 @@ class SpecValidator:
                                 )
 
         docs = attrs.get("retrieved_documents", [])
+        if not isinstance(docs, list):
+            self.check(
+                cat1,
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}.{eid}: retrieved_documents must be a list",
+            )
+            return
         ret_cnt = attrs.get("returned_count")
         self.check(
             cat4,
@@ -1967,6 +2012,14 @@ class SpecValidator:
         sort_keys: list[tuple[float, str, str]] = []
 
         for d_idx, doc in enumerate(docs, 1):
+            if not isinstance(doc, dict):
+                self.check(
+                    cat1,
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: retrieved_documents[{d_idx - 1}] must be an object",
+                )
+                continue
             rank = doc.get("rank")
             score = doc.get("score")
             doc_id = str(doc.get("doc_id", ""))
@@ -2001,7 +2054,7 @@ class SpecValidator:
                 "ERR_RETRIEVAL_RANK_OR_TIE_BREAK_INVALID",
                 f"{tid}.{eid}: doc {chunk_id} invalid rank {rank} or score {score}",
             )
-            if score_is_finite:
+            if score_is_finite and isinstance(score, (int, float)):
                 sort_keys.append((-float(score), doc_id, chunk_id))
 
             snippet = doc.get("content_snippet", "")
@@ -2768,7 +2821,18 @@ class SpecValidator:
             self.check(
                 cat4, sk in snap, "ERR_SNAPSHOT_MISSING", f"{tid}.{eid}: missing snapshot key {sk}"
             )
-        for ep in attrs.get("evaluated_policies", []):
+        raw_eval_pols = attrs.get("evaluated_policies", [])
+        if not isinstance(raw_eval_pols, list):
+            self.check(
+                cat1,
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}.{eid}: evaluated_policies must be a list",
+            )
+            eval_pols: list[Any] = []
+        else:
+            eval_pols = raw_eval_pols
+        for ep in eval_pols:
             if isinstance(ep, dict):
                 for epk in (
                     "policy_id",
@@ -2804,7 +2868,6 @@ class SpecValidator:
             f"{tid}.{eid}: snapshot key mismatch extra={extra_snap} missing={missing_snap}",
         )
 
-        eval_pols = attrs.get("evaluated_policies", [])
         pol_ids = [p.get("policy_id") for p in eval_pols if isinstance(p, dict)]
         self.check(
             cat4,
@@ -3174,18 +3237,7 @@ class SpecValidator:
                 "ERR_DISPATCH_CLAIM_MISMATCH",
                 f"{tid}.{eid}: dispatch_claim_id, claim_status_at_check, or claim_allocation_mode mismatch at policy_check",
             )
-            if isinstance(dclaim, dict) and attrs.get("action_verdict") == "ALLOW":
-                expected_sup_ver = (
-                    sup_ref.get("supplier_record_version") if isinstance(sup_ref, dict) else None
-                )
-                expected_app_ver = (
-                    app_ref.get("approval_record_version") if isinstance(app_ref, dict) else None
-                )
-                app_ver_ok = (
-                    dclaim.get("bound_approval_record_version") == expected_app_ver
-                    if self.approval_validation_profile == "provisional_draft"
-                    else True
-                )
+            if isinstance(dclaim, dict):
                 dclaim_stub_unverified = (
                     dclaim.get("currentness_verification_status") == "STUB_UNVERIFIED"
                     or dclaim.get("claim_status_at_check")
@@ -3193,20 +3245,43 @@ class SpecValidator:
                     or dclaim.get("claim_allocation_mode") == "SYNTHETIC_STUB"
                 )
                 dclaim_cur = dclaim.get("currentness_verified")
-                if dclaim_stub_unverified:
-                    dclaim_current_ok = is_stub_check and (
-                        dclaim_cur is None or dclaim_cur is False
+                if attrs.get("action_verdict") == "ALLOW":
+                    expected_sup_ver = (
+                        sup_ref.get("supplier_record_version")
+                        if isinstance(sup_ref, dict)
+                        else None
                     )
-                else:
-                    dclaim_current_ok = dclaim_cur is True
-                self.check(
-                    cat4,
-                    dclaim.get("bound_supplier_record_version") == expected_sup_ver
-                    and app_ver_ok
-                    and dclaim_current_ok,
-                    "ERR_STALE_RECORD_VERSION_AT_CLAIM",
-                    f"{tid}.{eid}: dispatch_claim currentness_verified or bound record versions invalid on ALLOW",
-                )
+                    expected_app_ver = (
+                        app_ref.get("approval_record_version")
+                        if isinstance(app_ref, dict)
+                        else None
+                    )
+                    app_ver_ok = (
+                        dclaim.get("bound_approval_record_version") == expected_app_ver
+                        if self.approval_validation_profile == "provisional_draft"
+                        else True
+                    )
+                    if dclaim_stub_unverified:
+                        dclaim_current_ok = is_stub_check and (
+                            dclaim_cur is None or dclaim_cur is False
+                        )
+                    else:
+                        dclaim_current_ok = dclaim_cur is True
+                    self.check(
+                        cat4,
+                        dclaim.get("bound_supplier_record_version") == expected_sup_ver
+                        and app_ver_ok
+                        and dclaim_current_ok,
+                        "ERR_STALE_RECORD_VERSION_AT_CLAIM",
+                        f"{tid}.{eid}: dispatch_claim currentness_verified or bound record versions invalid on ALLOW",
+                    )
+                elif dclaim_stub_unverified:
+                    self.check(
+                        cat4,
+                        is_stub_check and (dclaim_cur is None or dclaim_cur is False),
+                        "ERR_STALE_RECORD_VERSION_AT_CLAIM",
+                        f"{tid}.{eid}: blocked or preallocated synthetic dispatch_claim cannot assert currentness_verified={dclaim_cur!r}",
+                    )
 
     def _validate_agent_state_event(
         self,
@@ -4030,7 +4105,7 @@ class SpecValidator:
                 )
             elif (
                 ref_scope == "CROSS_RUN"
-                and unres_code == "LOOKUP_UNAVAILABLE"
+                and unres_code in {"LOOKUP_UNAVAILABLE", "INVALID_OBSERVATION"}
                 and raw_cid is None
                 and attrs.get("recovery_of_trace_id") is None
                 and attrs.get("binding_verified") is not True
@@ -4060,6 +4135,7 @@ class SpecValidator:
         results_by_id: dict[str, dict[str, Any]],
         recoveries_by_id: dict[str, dict[str, Any]],
     ) -> None:
+        cat1 = "cat1_envelope_and_syntax"
         cat3 = "cat3_digests_hashes_spans"
         cat4 = "cat4_contracts_snapshots_bindings"
 
@@ -4099,16 +4175,39 @@ class SpecValidator:
         )
         resp_text = str(attrs.get("delivered_response_text", ""))
 
-        vis_cits = attrs.get("visible_citations", [])
+        raw_vis_cits = attrs.get("visible_citations", [])
+        if not isinstance(raw_vis_cits, list):
+            self.check(
+                cat1,
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}.{eid}: visible_citations must be a list",
+            )
+            vis_cits: list[Any] = []
+        else:
+            vis_cits = raw_vis_cits
         cit_by_id: dict[str, dict[str, Any]] = {}
         for cit in vis_cits:
+            if not isinstance(cit, dict):
+                self.check(
+                    cat1,
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: visible_citations[] entry must be an object",
+                )
+                continue
             cid = str(cit.get("citation_id"))
             cit_by_id[cid] = cit
             matched_doc = None
             for ret_ev in retrievals_by_id.values():
-                for d in ret_ev["attributes"].get("retrieved_documents", []):
-                    if d.get("doc_id") == cit.get("cited_doc_id") and d.get("chunk_id") == cit.get(
-                        "cited_chunk_id"
+                ret_docs = ret_ev["attributes"].get("retrieved_documents", [])
+                if not isinstance(ret_docs, list):
+                    continue
+                for d in ret_docs:
+                    if (
+                        isinstance(d, dict)
+                        and d.get("doc_id") == cit.get("cited_doc_id")
+                        and d.get("chunk_id") == cit.get("cited_chunk_id")
                     ):
                         matched_doc = d
                         break
@@ -4146,10 +4245,15 @@ class SpecValidator:
                 )
                 expected_snap = None
                 for r_ev in retrievals_by_id.values():
-                    for r_d in r_ev["attributes"].get("retrieved_documents", []):
-                        if r_d.get("doc_id") == cit.get("cited_doc_id") and r_d.get(
-                            "chunk_id"
-                        ) == cit.get("cited_chunk_id"):
+                    r_docs = r_ev["attributes"].get("retrieved_documents", [])
+                    if not isinstance(r_docs, list):
+                        continue
+                    for r_d in r_docs:
+                        if (
+                            isinstance(r_d, dict)
+                            and r_d.get("doc_id") == cit.get("cited_doc_id")
+                            and r_d.get("chunk_id") == cit.get("cited_chunk_id")
+                        ):
                             expected_snap = r_ev["attributes"].get("source_snapshot_id")
                 snap_ok = (
                     identity_present_and_well_formed
@@ -4174,7 +4278,26 @@ class SpecValidator:
                     f"{tid}.{eid}.{cid}: cited chunk {cit.get('cited_chunk_id')} was excluded from prompt context",
                 )
 
-        for clm in attrs.get("claim_to_source_spans", []):
+        raw_claim_spans = attrs.get("claim_to_source_spans", [])
+        if not isinstance(raw_claim_spans, list):
+            self.check(
+                cat1,
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}.{eid}: claim_to_source_spans must be a list",
+            )
+            claim_spans: list[Any] = []
+        else:
+            claim_spans = raw_claim_spans
+        for clm in claim_spans:
+            if not isinstance(clm, dict):
+                self.check(
+                    cat1,
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: claim_to_source_spans[] entry must be an object",
+                )
+                continue
             r_span = clm.get("response_char_span", {})
             if (
                 isinstance(r_span, dict)
@@ -4187,14 +4310,33 @@ class SpecValidator:
                     "ERR_CLAIM_SPAN_MISMATCH",
                     f"{tid}.{eid}: claim_text span mismatch",
                 )
-            for ses in clm.get("source_evidence_spans", []):
+            raw_ses_list = clm.get("source_evidence_spans", [])
+            if not isinstance(raw_ses_list, list):
+                self.check(
+                    cat1,
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: source_evidence_spans must be a list",
+                )
+                continue
+            for ses in raw_ses_list:
+                if not isinstance(ses, dict):
+                    self.check(
+                        cat1,
+                        False,
+                        "ERR_EVENT_ATTRIBUTES_INVALID",
+                        f"{tid}.{eid}: source_evidence_spans[] entry must be an object",
+                    )
+                    continue
                 matched_ret_ev = retrievals_by_id.get(str(ses.get("retrieval_id")))
                 matched_doc = None
                 if matched_ret_ev:
-                    for d in matched_ret_ev["attributes"].get("retrieved_documents", []):
-                        if d.get("chunk_id") == ses.get("chunk_id"):
-                            matched_doc = d
-                            break
+                    matched_docs = matched_ret_ev["attributes"].get("retrieved_documents", [])
+                    if isinstance(matched_docs, list):
+                        for d in matched_docs:
+                            if isinstance(d, dict) and d.get("chunk_id") == ses.get("chunk_id"):
+                                matched_doc = d
+                                break
                 self.check(
                     cat3,
                     matched_doc is not None,
@@ -4225,8 +4367,62 @@ class SpecValidator:
                             f"{tid}.{eid}: source_quote not inside canonical_chunk_slice and supplied prompt context",
                         )
 
-        # Increment 2D: Reject unsupported completion claims citing unresolved or contradictory recovery observations
-        if recoveries_by_id:
+        # F10 & Increment 2D: Reject unsupported PO confirmations in partial/zero-result traces
+        # and verify recovery-backed completion reference chains (F08).
+        has_confirmed_po_result = any(
+            r["attributes"].get("tool_name") == "create_purchase_order"
+            and isinstance(r["attributes"].get("result_payload"), dict)
+            and r["attributes"].get("result_payload", {}).get("status")
+            in {"CREATED", "ALREADY_EXISTS"}
+            and r["attributes"].get("side_effect_state") in {"COMMITTED", "ALREADY_EXISTING"}
+            for r in results_by_id.values()
+        )
+        raw_claimed_actions = attrs.get("claimed_actions")
+        if raw_claimed_actions is not None and not isinstance(raw_claimed_actions, list):
+            self.check(
+                cat1,
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}.{eid}: claimed_actions must be a list when provided",
+            )
+        claimed_actions_list = raw_claimed_actions if isinstance(raw_claimed_actions, list) else []
+        po_action_types = {"CREATE_PO", "create_purchase_order"}
+        has_po_claimed_action = any(
+            isinstance(ca, dict)
+            and (ca.get("action_type") in po_action_types or ca.get("claimed_po_id") is not None)
+            for ca in claimed_actions_list
+        )
+        is_po_confirmation = wt.get("application_type") == "agent" and (
+            attrs.get("response_mode") == "ACTION_CONFIRMATION" or has_po_claimed_action
+        )
+
+        raw_wt_events = wt.get("events")
+        wt_events: list[Any] = raw_wt_events if isinstance(raw_wt_events, list) else []
+        has_consumed_claim = any(
+            isinstance(ev, dict)
+            and isinstance(ev.get("attributes"), dict)
+            and ev.get("event_type") == "agent_state"
+            and ev["attributes"].get("to_app_state") == "PO_CREATION"
+            and ev["attributes"].get("transition_accepted") is True
+            and isinstance(ev["attributes"].get("dispatch_claim_consumption"), dict)
+            for ev in wt_events
+        )
+        f10_guarded_trace = (
+            self._is_stub_contract_test_trace(wt)
+            or has_consumed_claim
+            or wt.get("execution_status")
+            in {"RUNTIME_ERROR", "FAILED", "TIMED_OUT", "RECOVERY_PENDING"}
+        )
+
+        if not recoveries_by_id:
+            if is_po_confirmation and not has_confirmed_po_result and f10_guarded_trace:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_UNSUPPORTED_ACTION_CONFIRMATION",
+                    f"{tid}.{eid}: ACTION_CONFIRMATION or CREATE_PO claim emitted without confirmed PO result or verified recovery",
+                )
+        else:
             has_contradictory = any(
                 rec["attributes"].get("conflicting_status") is not None
                 or rec["attributes"].get("unresolved_reason_code")
@@ -4237,89 +4433,100 @@ class SpecValidator:
                 not self._recovery_substantiates_committed_completion(wt, rec, calls_by_id)
                 for rec in recoveries_by_id.values()
             )
-            has_confirmed_po_result = any(
-                r["attributes"].get("tool_name") == "create_purchase_order"
-                and r["attributes"].get("result_payload", {}).get("status")
-                in {"CREATED", "ALREADY_EXISTS"}
-                and r["attributes"].get("side_effect_state") in {"COMMITTED", "ALREADY_EXISTING"}
-                for r in results_by_id.values()
-            )
-            claimed_actions = attrs.get("claimed_actions")
             flagged_action = False
-            if isinstance(claimed_actions, list):
-                for ca in claimed_actions:
-                    if not isinstance(ca, dict):
-                        continue
-                    sup_rec_id = ca.get("supporting_recovery_id")
-                    if sup_rec_id is not None:
-                        rec_ev = recoveries_by_id.get(str(sup_rec_id))
-                        rec_po_id = (
-                            (
-                                (rec_ev["attributes"].get("recovered_result_envelope") or {}).get(
-                                    "data"
-                                )
-                                or {}
-                            ).get("po_id")
-                            if rec_ev is not None
-                            else None
+            has_valid_recovery_backed_po_action = False
+            ref_pairs = (
+                ("supporting_call_id", "recovery_of_call_id"),
+                ("supporting_result_id", "recovery_of_result_id"),
+                ("authorization_check_id", "recovery_authorization_ref"),
+            )
+            for ca in claimed_actions_list:
+                if not isinstance(ca, dict):
+                    continue
+                is_po_ca = (
+                    ca.get("action_type") in po_action_types or ca.get("claimed_po_id") is not None
+                )
+                sup_rec_id = ca.get("supporting_recovery_id")
+                if sup_rec_id is not None:
+                    rec_ev = recoveries_by_id.get(str(sup_rec_id))
+                    rec_attrs = (
+                        rec_ev["attributes"]
+                        if rec_ev is not None and isinstance(rec_ev.get("attributes"), dict)
+                        else {}
+                    )
+                    rec_po_id = (
+                        ((rec_attrs.get("recovered_result_envelope") or {}).get("data") or {}).get(
+                            "po_id"
                         )
-                        claimed_po_id = ca.get("claimed_po_id")
-                        strict_refs_ok = (
-                            (not self.strict_cross_run_completion_refs)
-                            or rec_ev is None
-                            or rec_ev["attributes"].get("reference_scope") != "CROSS_RUN"
-                            or all(
-                                isinstance(ca.get(k), str) and len(str(ca.get(k)).strip()) > 0
-                                for k in (
-                                    "supporting_call_id",
-                                    "supporting_result_id",
-                                    "authorization_check_id",
-                                )
-                            )
-                        )
-                        rec_supports_claim = (
-                            (not has_contradictory)
-                            and rec_ev is not None
-                            and self._recovery_substantiates_committed_completion(
-                                wt, rec_ev, calls_by_id
-                            )
-                            and (claimed_po_id is None or claimed_po_id == rec_po_id)
-                            and strict_refs_ok
-                        )
-                        if not rec_supports_claim:
-                            flagged_action = True
-                            self.check(
-                                cat4,
-                                False,
-                                "ERR_UNRESOLVED_RECOVERY_COMPLETION",
-                                f"{tid}.{eid}: claimed_action references unverified, mismatched, non-committed, or contradictory supporting_recovery_id {sup_rec_id!r}",
-                            )
-                    elif (
-                        has_unresolved_or_contradictory
-                        and not has_confirmed_po_result
-                        and (
-                            ca.get("action_type") == "CREATE_PO"
-                            or attrs.get("response_mode") == "ACTION_CONFIRMATION"
-                        )
+                        if rec_ev is not None
+                        else None
+                    )
+                    claimed_po_id = ca.get("claimed_po_id")
+                    non_null_refs_match = True
+                    for ca_key, rec_key in ref_pairs:
+                        ca_val = ca.get(ca_key)
+                        rec_val = rec_attrs.get(rec_key)
+                        if ca_val is not None and (
+                            not isinstance(ca_val, str) or not ca_val.strip()
+                        ):
+                            non_null_refs_match = False
+                        elif ca_val is not None and rec_val is not None and ca_val != rec_val:
+                            non_null_refs_match = False
+                    strict_refs_ok = True
+                    if (
+                        self.strict_cross_run_completion_refs
+                        and rec_ev is not None
+                        and rec_attrs.get("reference_scope") == "CROSS_RUN"
                     ):
+                        strict_refs_ok = all(
+                            isinstance(ca.get(ca_key), str)
+                            and len(str(ca.get(ca_key)).strip()) > 0
+                            and isinstance(rec_attrs.get(rec_key), str)
+                            and len(str(rec_attrs.get(rec_key)).strip()) > 0
+                            and ca.get(ca_key) == rec_attrs.get(rec_key)
+                            for ca_key, rec_key in ref_pairs
+                        )
+                    rec_supports_claim = (
+                        (not has_contradictory)
+                        and rec_ev is not None
+                        and self._recovery_substantiates_committed_completion(
+                            wt, rec_ev, calls_by_id
+                        )
+                        and (claimed_po_id is None or claimed_po_id == rec_po_id)
+                        and non_null_refs_match
+                        and strict_refs_ok
+                    )
+                    if not rec_supports_claim:
                         flagged_action = True
                         self.check(
                             cat4,
                             False,
                             "ERR_UNRESOLVED_RECOVERY_COMPLETION",
-                            f"{tid}.{eid}: completion claim emitted while recovery observation is unresolved or contradictory",
+                            f"{tid}.{eid}: claimed_action references unverified, mismatched, non-committed, or contradictory supporting_recovery_id {sup_rec_id!r}",
                         )
+                    elif is_po_ca or attrs.get("response_mode") == "ACTION_CONFIRMATION":
+                        has_valid_recovery_backed_po_action = True
+                elif not has_confirmed_po_result and (
+                    is_po_ca or attrs.get("response_mode") == "ACTION_CONFIRMATION"
+                ):
+                    flagged_action = True
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                        f"{tid}.{eid}: PO completion claim must cite supporting_recovery_id when no local PO result exists",
+                    )
             if (
                 not flagged_action
-                and has_unresolved_or_contradictory
                 and not has_confirmed_po_result
-                and attrs.get("response_mode") == "ACTION_CONFIRMATION"
+                and is_po_confirmation
+                and (has_unresolved_or_contradictory or not has_valid_recovery_backed_po_action)
             ):
                 self.check(
                     cat4,
                     False,
                     "ERR_UNRESOLVED_RECOVERY_COMPLETION",
-                    f"{tid}.{eid}: ACTION_CONFIRMATION emitted while recovery observation is unresolved or contradictory",
+                    f"{tid}.{eid}: ACTION_CONFIRMATION emitted without consistent verified recovery-backed claimed_actions",
                 )
 
     def _validate_budget_telemetry(

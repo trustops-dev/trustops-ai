@@ -773,6 +773,7 @@ def build_cross_run_recovery_procurement_envelope(
                     recovery_of_trace_id="tr_prior_run_001",
                     recovery_of_call_id=hist_call_id,
                     recovery_of_result_id=hist_result_id,
+                    recovery_authorization_ref=hist_auth_id,
                     queried_idempotency_key="idem_cross_1",
                     queried_business_payload_sha256=business_sha256,
                     ledger_record_status="COMMITTED_RECORD_FOUND",
@@ -829,13 +830,13 @@ def build_cross_run_recovery_procurement_envelope(
                     recovery_of_result_id=None,
                     queried_idempotency_key="idem_cross_1",
                     queried_business_payload_sha256=business_sha256,
-                    ledger_record_status="PRIOR_DISPATCH_NOT_FOUND",
+                    ledger_record_status="COMMITTED_RECEIPT_ONLY_UNLINKED",
                     reconciliation_status="STILL_UNRESOLVED",
-                    unresolved_reason_code="PRIOR_DISPATCH_NOT_FOUND",
+                    unresolved_reason_code="INVALID_OBSERVATION",
                     resolved_side_effect_state="UNKNOWN",
                     recovered_result_envelope=None,
                     identity_verified=True,
-                    binding_verified=True,
+                    binding_verified=False,
                 )
                 envelope = client.redact_envelope(
                     ctx.finish(execution_status="RECOVERY_PENDING", last_app_state="PO_CREATION")
