@@ -216,6 +216,10 @@ def test_a_level_recorded_for_a_purchase_that_needs_none_blocks(
         ("calculation.approval_level", "manager", [CALCULATION_COPY]),
         ("calculation.basis.amount", "1.00", [CALCULATION_COPY]),
         ("calculation.basis.amount", "not a number", [CALCULATION_COPY]),
+        ("calculation.basis.amount", "16_000.00", [CALCULATION_COPY]),
+        ("request_snapshot.total_amount", " 16000.00 ", [ARGUMENT]),
+        ("request_snapshot.total_amount", "+16000", [ARGUMENT]),
+        ("request_snapshot.total_amount", "1.6e4", [ARGUMENT]),
         ("calculation.basis.amount_currency", "EUR", [CALCULATION_COPY]),
         ("approval_record", None, [UNRESOLVED]),
         ("approval_record.approval_event_id", None, [UNRESOLVED]),
@@ -310,6 +314,30 @@ def test_no_configuration_blocks_and_invents_no_version(purchase_input: dict[str
 
 
 # --- no verdict ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("quantity", [0, -5])
+def test_an_order_for_no_goods_gives_no_verdict(
+    purchase_input: dict[str, Any], purchase_configuration: dict[str, Any], quantity: int
+) -> None:
+    """The same bad quantity in the request and the order matches, so matching is not enough."""
+    runtime = purchase_input["authorization"]
+    runtime["request_snapshot"]["quantity"] = quantity
+    runtime["validated_arguments"]["quantity"] = quantity
+    runtime["arguments_digest"] = digest(runtime["validated_arguments"])
+    with pytest.raises(InvalidCheckInput, match="quantity"):
+        authorize(purchase_input, purchase_configuration)
+
+
+@pytest.mark.parametrize("sequence", [0, -1])
+def test_an_unusable_decision_sequence_gives_no_verdict(
+    purchase_input: dict[str, Any], purchase_configuration: dict[str, Any], sequence: int
+) -> None:
+    purchase_input["authorization"]["approval_record"].update(
+        decision_record_seq=sequence, latest_observed_decision_record_seq=sequence
+    )
+    with pytest.raises(InvalidCheckInput, match="decision_record_seq"):
+        authorize(purchase_input, purchase_configuration)
 
 
 @pytest.mark.parametrize("blank", ["", "  "])

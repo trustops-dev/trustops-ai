@@ -5,7 +5,8 @@ section 5). The codes are the validator's, and ``CALCULATION_*`` where it has no
 consistency document, section 7.1). ``POLICY_VERSION_MISMATCH`` is EC-08.
 """
 
-from decimal import Decimal, InvalidOperation
+import re
+from decimal import Decimal
 
 from .authorization_context import ApprovalRecord, AuthorizationContext
 from .canonical import digest
@@ -25,6 +26,9 @@ CALCULATION_SNAPSHOT_MISMATCH = "CALCULATION_SNAPSHOT_MISMATCH"
 CALCULATION_RECOMPUTE_MISMATCH = "CALCULATION_RECOMPUTE_MISMATCH"
 CLAIM_MISMATCH = "ERR_DISPATCH_CLAIM_MISMATCH"
 CLAIM_SPENT = "ERR_PO_DUPLICATE_DISPATCH_CLAIM"
+
+# Decimal alone also accepts "6_000", " 6000 ", "+6000" and "6e3".
+_PLAIN_DECIMAL = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?")
 
 # The digest inputs of create_purchase_order (governance contract section 4.5 row 12).
 _ARGUMENT_NAMES = frozenset(
@@ -148,10 +152,9 @@ def _calculation_findings(
 def _same_amount(recorded: object, proposed: object) -> bool:
     if not isinstance(recorded, str) or not isinstance(proposed, str):
         return False
-    try:
-        return Decimal(recorded) == Decimal(proposed)
-    except InvalidOperation:
+    if not _PLAIN_DECIMAL.fullmatch(recorded) or not _PLAIN_DECIMAL.fullmatch(proposed):
         return False
+    return Decimal(recorded) == Decimal(proposed)
 
 
 def _approval_findings(

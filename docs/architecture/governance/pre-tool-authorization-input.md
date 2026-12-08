@@ -16,7 +16,7 @@
 | An answer with `verdict` = `BLOCK` | Same fields. `verdict_basis` and `evidence_consistency_findings` say why |
 | `InvalidCheckInput` or `ReplayConflict` raised | No verdict. Nothing may be dispatched |
 
-**What an `ALLOW` does not show.** The check compares the values the caller supplies and reads no source record. `trusted_source_verified` is therefore always `false`, and `currentness_verified` means only that the supplied record versions match. An identifier that is given must not be blank.
+**What an `ALLOW` does not show.** The check compares the values the caller supplies and reads no source record. `trusted_source_verified` is therefore always `false`, and `currentness_verified` means only that the supplied record versions match. An identifier that is given must not be blank. Quantities and decision sequences are at least 1, and amounts are plain decimal text.
 
 **Replay.** The key is `trace_id`, `proposal_id`, `attempt_id`. The same key with the same input and configuration returns the original answer. The same key with anything changed raises `ReplayConflict`, so the caller must resend identical input. The ledger is in memory and is lost on restart; a stored one is S3-03.
 

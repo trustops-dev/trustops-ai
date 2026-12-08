@@ -15,7 +15,7 @@ from .input_readers import (
     mapping,
     optional_identifier,
     optional_text,
-    whole_number,
+    positive_number,
 )
 
 _ROOT = "authorization"
@@ -136,7 +136,7 @@ def _request_snapshot(value: object) -> RequestSnapshot:
     names = ("request_revision", "item_description", "total_amount", "currency", "supplier_id")
     return RequestSnapshot(
         **{name: identifier(raw, name, where) for name in names},
-        quantity=whole_number(raw, "quantity", where),
+        quantity=positive_number(raw, "quantity", where),
     )
 
 
@@ -186,8 +186,8 @@ def _approval_record(value: object) -> ApprovalRecord | None:
         **{name: optional_identifier(raw, name, where) for name in optional},
         approval_request_id=identifier(raw, "approval_request_id", where),
         bound_calculation_ref=identifier(raw, "bound_calculation_ref", where),
-        decision_record_seq=whole_number(raw, "decision_record_seq", where),
-        latest_observed_decision_record_seq=whole_number(
+        decision_record_seq=positive_number(raw, "decision_record_seq", where),
+        latest_observed_decision_record_seq=positive_number(
             raw, "latest_observed_decision_record_seq", where
         ),
     )

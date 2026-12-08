@@ -59,5 +59,12 @@ def whole_number(parent: Mapping[str, Any], key: str, where: str) -> int:
     return value
 
 
+def positive_number(parent: Mapping[str, Any], key: str, where: str) -> int:
+    value = whole_number(parent, key, where)
+    if value < 1:
+        raise InvalidCheckInput(f"{_name(where, key)}: must be at least 1")
+    return value
+
+
 def _name(where: str, key: str) -> str:
     return key if where == "" else f"{where}.{key}"
