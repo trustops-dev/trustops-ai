@@ -171,9 +171,9 @@ def test_redaction_covers_nested_tuples_in_both_modules() -> None:
     sample = (
         "ok",
         {
-            "api_key": "test-marker-1",
-            "nested": ({"authorization": "Bearer test-marker-2"}, "safe"),
-        },  # gitleaks:allow
+            "api_key": "test-marker-1",  # gitleaks:allow
+            "nested": ({"authorization": "Bearer test-marker-2"}, "safe"),  # gitleaks:allow
+        },
     )
     for fn in (redact_sensitive_fields, legacy_redact_sensitive_fields):
         redacted = fn(sample)

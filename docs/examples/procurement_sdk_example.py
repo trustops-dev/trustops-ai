@@ -632,7 +632,7 @@ def build_stub_approval_procurement_envelope(
                         "total_amount": "16000.00",
                         "currency": "USD",
                         "mock": True,
-                        "idempotency_key": "idem_stub_apr_1",
+                        "idempotency_key": "idem_stub_apr_1",  # gitleaks:allow
                         "result_ref": "res_stub_apr_1",
                         "original_result_ref": None,
                     },
@@ -655,7 +655,7 @@ def build_stub_approval_procurement_envelope(
                             "request_revision": "rev_1",
                             "fencing_token": 1,
                             "operation_mode": "CREATE_PO",
-                            "idempotency_key": "idem_stub_apr_1",
+                            "idempotency_key": "idem_stub_apr_1",  # gitleaks:allow
                             "business_payload_sha256": business_sha256,
                             "authorization_check_ref": "chk_stub_apr_1",
                         },
@@ -664,7 +664,7 @@ def build_stub_approval_procurement_envelope(
                             "request_id": "req_proc_stub_apr_1",
                             "request_revision": "rev_1",
                             "operation_mode": "CREATE_PO",
-                            "idempotency_key": "idem_stub_apr_1",
+                            "idempotency_key": "idem_stub_apr_1",  # gitleaks:allow
                             "dispatch_claim_id": "dclaim_req_proc_stub_apr_1",
                             "approval_id": "apr_mock_02",
                             "approval_request_id": "areq_mock_01",
