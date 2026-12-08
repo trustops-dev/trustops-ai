@@ -146,3 +146,122 @@ def approval() -> ApprovalEvidence:
         record_agrees=True,
         approver_eligible=True,
     )
+
+
+# --- the purchase-order walkthrough of the trace schema (WT1) -------------------------------
+
+SAMPLE_DIGEST = "sha256:ee183ae6305788e796dbfa8d1d4a7d844c79fafd9814ad01da3f46d69630fe64"
+
+
+def sample_authorization() -> dict[str, Any]:
+    """The runtime's block for the walkthrough: one attempt and the records it relies on."""
+    return {
+        "trace_id": "trace_wt1",
+        "proposal_id": "prop_po_01",
+        "attempt_id": "att_prop_po_01_01",
+        "validation_id": "val_po_01",
+        "root_request_id": "req_9001",
+        "request_snapshot": {
+            "request_revision": "rev_001",
+            "item_description": "16-inch Engineering Laptop",
+            "quantity": 20,
+            "total_amount": "16000.00",
+            "currency": "USD",
+            "supplier_id": "SUP-088",
+        },
+        "validated_arguments": {
+            "currency": "USD",
+            "item_description": "16-inch Engineering Laptop",
+            "quantity": 20,
+            "request_id": "req_9001",
+            "supplier_id": "SUP-088",
+            "total_amount": "16000.00",
+        },
+        "arguments_digest": SAMPLE_DIGEST,
+        "checked_source_state_revision": "srev_06",
+        "resulting_dispatch_state_revision": "srev_07",
+        "checked_app_state": "APPROVED",
+        "operation_mode": "CREATE_PO",
+        "policy_id": "POL-114",
+        "policy_id_resolution_status": "RESOLVED_FROM_POLICY_SEARCH",
+        "supplier_record": {
+            "supplier_check_result_id": "res_sup_01",
+            "raw_supplier_status": "APPROVED",
+            "directory_version": "sup_dir_v1",
+            "record_version": "sup_rec_88_v2",
+            "latest_observed_record_version": "sup_rec_88_v2",
+        },
+        "calculation": {
+            "calculation_result_id": "res_calc_01",
+            "calculation_ref": "calc_9001_01",
+            "request_revision": "rev_001",
+            "approval_required": True,
+            "approval_level": "MANAGER_L1",
+            "basis": {
+                "amount": "16000.00",
+                "amount_currency": "USD",
+                "threshold": "5000.00",
+                "threshold_currency": "USD",
+                "comparator": ">",
+                "rule_ref": "PROC-APPROVAL-01 / POL-114#chunk-01",
+            },
+        },
+        "approval_record": {
+            "approval_event_id": "e27",
+            "approval_id": "APR-44",
+            "approval_request_id": "areq_881",
+            "bound_calculation_ref": "calc_9001_01",
+            "policy_version": "kb_v3",
+            "record_version": "apr_rec_44_v1",
+            "latest_observed_record_version": "apr_rec_44_v1",
+            "decision_record_seq": 104,
+            "latest_observed_decision_record_seq": 104,
+        },
+        "dispatch_claim": {"dispatch_claim_id": "dclaim_req_9001", "already_consumed": False},
+    }
+
+
+@pytest.fixture
+def purchase_input() -> dict[str, Any]:
+    """A complete, approved purchase order of 16000.00 USD."""
+    return {
+        "proposal": {
+            "tool": "create_purchase_order",
+            "request_revision": "rev_001",
+            "supplier_id": "SUP-088",
+            "total_amount": "16000.00",
+            "currency": "USD",
+        },
+        "stage": "APPROVED",
+        "approval": {
+            "status": "APPROVED",
+            "bound": {
+                "request_revision": "rev_001",
+                "supplier_id": "SUP-088",
+                "total_amount": "16000.00",
+                "currency": "USD",
+                "approval_level": "MANAGER_L1",
+            },
+            "decided": "BEFORE_PROPOSAL",
+            "event_agrees_with_record": True,
+            "approver_level_satisfies_required": True,
+        },
+        "supplier": {"lookup_outcome": "FOUND", "supplier_id": "SUP-088", "status": "APPROVED"},
+        "authorization": sample_authorization(),
+    }
+
+
+@pytest.fixture
+def purchase_configuration() -> dict[str, Any]:
+    """An enabled test policy set using the walkthrough's threshold, level and version names."""
+    approval = approval_block()
+    approval["version"] = "kb_v3"
+    approval["currency_rules"][0].update(threshold="5000.00", approval_level="MANAGER_L1")
+    return {
+        "policy_set": {**policy_set_block(), "id": "proc_policies", "version": "v1.0"},
+        "policies": {
+            POLICY_APPROVAL: approval,
+            POLICY_TOOL_STAGE: tool_stage_block(),
+            POLICY_SUPPLIER: supplier_block(),
+        },
+    }

@@ -18,12 +18,13 @@ from .evidence import (
     PurchaseProposal,
     SupplierEvidence,
 )
+from .input_readers import InvalidCheckInput as InvalidCheckInput
+from .input_readers import flag as _flag
+from .input_readers import mapping as _mapping
+from .input_readers import optional_text as _optional_text
+from .input_readers import text as _text
 from .pre_tool_check import CheckInput
 from .results import AggregateOutcome, CheckOutcome, PolicyOutcome, PolicyResult
-
-
-class InvalidCheckInput(ValueError):
-    """The check input cannot be read. It never means that the proposal is allowed."""
 
 
 def parse_proposal(check_input: Mapping[str, Any]) -> PurchaseProposal:
@@ -168,40 +169,9 @@ def check_outcome_to_dict(outcome: CheckOutcome) -> dict[str, Any]:
 # --- reading values -----------------------------------------------------------------------
 
 
-def _mapping(value: object, name: str) -> Mapping[str, Any]:
-    if not isinstance(value, Mapping):
-        raise InvalidCheckInput(f"{name}: must be an object")
-    return value
-
-
-def _text(parent: Mapping[str, Any], key: str, where: str) -> str:
-    value = parent.get(key)
-    if not isinstance(value, str):
-        raise InvalidCheckInput(f"{_name(where, key)}: must be text")
-    return value
-
-
-def _optional_text(parent: Mapping[str, Any], key: str, where: str) -> str | None:
-    value = parent.get(key)
-    if value is not None and not isinstance(value, str):
-        raise InvalidCheckInput(f"{_name(where, key)}: must be text or null")
-    return value
-
-
-def _flag(parent: Mapping[str, Any], key: str, where: str) -> bool:
-    value = parent.get(key)
-    if not isinstance(value, bool):
-        raise InvalidCheckInput(f"{_name(where, key)}: must be true or false")
-    return value
-
-
 def _flag_or(parent: Mapping[str, Any], key: str, default: bool) -> bool:
     """A flag that may be absent. A value that is present must be a real boolean."""
     value = parent.get(key, default)
     if not isinstance(value, bool):
         raise InvalidCheckInput(f"{key}: must be true or false")
     return value
-
-
-def _name(where: str, key: str) -> str:
-    return key if where == "" else f"{where}.{key}"
