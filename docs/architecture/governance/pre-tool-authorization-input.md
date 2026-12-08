@@ -16,6 +16,8 @@
 | An answer with `verdict` = `BLOCK` | Same fields. `verdict_basis` and `evidence_consistency_findings` say why |
 | `InvalidCheckInput` or `ReplayConflict` raised | No verdict. Nothing may be dispatched |
 
+**What an `ALLOW` does not show.** The check compares the values the caller supplies and reads no source record. `trusted_source_verified` is therefore always `false`, and `currentness_verified` means only that the supplied record versions match. An identifier that is given must not be blank.
+
 **Replay.** The key is `trace_id`, `proposal_id`, `attempt_id`. The same key with the same input and configuration returns the original answer. The same key with anything changed raises `ReplayConflict`, so the caller must resend identical input. The ledger is in memory and is lost on restart; a stored one is S3-03.
 
 ## The `authorization` block
@@ -29,7 +31,7 @@
 | `root_request_id` | Yes (`request.request_id`) | The order's `request_id` and the claim id |
 | `request_snapshot`: `request_revision`, `item_description`, `quantity`, `total_amount`, `currency`, `supplier_id` | Yes | The proposal's revision and the order's arguments (EC-04) |
 | `validated_arguments`, `arguments_digest` | No (the hook gets the request, not the order's arguments) | The proposal, the request and each other |
-| `checked_source_state_revision`, `resulting_dispatch_state_revision`, `checked_app_state` | No | The two revisions must differ |
+| `checked_source_state_revision`, `resulting_dispatch_state_revision`, `checked_app_state` | No | The two revisions must differ. At stage `APPROVED` the state must be `APPROVED` |
 | `operation_mode` | No | Must be `CREATE_PO` |
 | `policy_id` | Yes | Must be present |
 | `policy_id_resolution_status` | No | Must be `RESOLVED_FROM_POLICY_SEARCH` |
@@ -38,7 +40,7 @@
 | `calculation`: `calculation_ref`, `request_revision`, `approval_required`, `approval_level` | Yes | The proposal's revision, governance's own recomputation, the approval |
 | `calculation`: `calculation_result_id`, `basis` | No | `basis.amount` and `basis.amount_currency` against the proposal |
 | `approval_record`: `approval_request_id`, `bound_calculation_ref`, `record_version`, `decision_record_seq` | Yes | The calculation and the latest observed values |
-| `approval_record`: `approval_event_id`, `approval_id`, `approval_submission_result_id`, `latest_observed_*` | No | A granted approval needs its event |
+| `approval_record`: `approval_event_id`, `approval_id`, `approval_submission_result_id`, `latest_observed_*` | No | A granted approval needs its event and approval id |
 | `approval_record`: `policy_version` | **No** | The active approval rule version (V02). Without it a granted approval blocks |
 | `dispatch_claim`: `dispatch_claim_id`, `already_consumed` | No | `dclaim_<root_request_id>`; must not be consumed |
 

@@ -40,6 +40,11 @@ def optional_text(parent: Mapping[str, Any], key: str, where: str) -> str | None
     return value
 
 
+def optional_identifier(parent: Mapping[str, Any], key: str, where: str) -> str | None:
+    """An identifier that may be absent. When it is given, it is never blank."""
+    return None if parent.get(key) is None else identifier(parent, key, where)
+
+
 def flag(parent: Mapping[str, Any], key: str, where: str) -> bool:
     value = parent.get(key)
     if not isinstance(value, bool):

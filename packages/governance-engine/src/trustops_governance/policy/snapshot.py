@@ -2,7 +2,9 @@
 
 The keys are those of the trace schema (section 4.4.1). Values come from the same input the
 policies judged, so a copy cannot differ from what was checked. Nothing is filled with a
-placeholder: what was not given stays null. Currentness flags are derived, never accepted.
+placeholder: what was not given stays null. Currentness flags are derived, never accepted, and
+compare only the versions the caller supplied. No source record is read, so
+``trusted_source_verified`` is always false (evidence consistency document, section 2).
 """
 
 from typing import Any
@@ -10,7 +12,7 @@ from typing import Any
 from .authorization_context import ApprovalRecord, AuthorizationContext
 from .policy_schema import POLICY_APPROVAL
 from .pre_tool_check import CheckInput
-from .results import CheckOutcome, PolicyResult, Verdict
+from .results import CheckOutcome, Verdict
 
 CLAIM_SCOPE = "ONE_PER_ROOT_BUSINESS_REQUEST_NO_REVISION_KEY_OR_TRACE_RESET"
 
@@ -26,9 +28,7 @@ def build_snapshot(
     allowed = outcome.aggregate.verdict == Verdict.ALLOW
     approval_outcome = next(o for o in outcome.outcomes if o.policy_id == POLICY_APPROVAL)
     supplier = _supplier_ref(check_input, context)
-    approval = None
-    if required is not False:
-        approval = _approval_ref(check_input, context, approval_outcome.result)
+    approval = None if required is False else _approval_ref(check_input, context)
     return {
         **_request_fields(check_input, context),
         "supplier_evidence_ref": supplier,
@@ -90,9 +90,7 @@ def _calculation_ref(context: AuthorizationContext) -> _Ref:
     }
 
 
-def _approval_ref(
-    check_input: CheckInput, context: AuthorizationContext, result: PolicyResult
-) -> _Ref:
+def _approval_ref(check_input: CheckInput, context: AuthorizationContext) -> _Ref:
     approval, record = check_input.approval, context.approval_record
     if approval is None or record is None:
         return None
@@ -112,7 +110,7 @@ def _approval_ref(
         "bound_amount": bound.total_amount,
         "bound_currency": bound.currency,
         "approval_level": bound.approval_level,
-        "trusted_source_verified": result == PolicyResult.PASS,
+        "trusted_source_verified": False,  # needs source resolution, not built yet
         "approval_record_version": record.record_version,
         "latest_observed_approval_record_version": record.latest_observed_record_version,
         "decision_record_seq": record.decision_record_seq,

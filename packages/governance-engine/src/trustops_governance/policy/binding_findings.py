@@ -50,7 +50,7 @@ def binding_findings(
     found = (
         *_argument_findings(check_input, context),
         *_request_findings(check_input, context),
-        *_state_findings(context),
+        *_state_findings(check_input, context),
         *_supplier_findings(check_input, context),
         *_calculation_findings(check_input, context, required),
         *_approval_findings(check_input, context, required, approval.policy_version),
@@ -95,10 +95,16 @@ def _request_findings(check_input: CheckInput, context: AuthorizationContext) ->
     return [] if unchanged else [ARGUMENT_MISMATCH]
 
 
-def _state_findings(context: AuthorizationContext) -> list[str]:
-    """A purchase order moves to a new state revision and names the policy it was found under."""
+def _state_findings(check_input: CheckInput, context: AuthorizationContext) -> list[str]:
+    """A purchase order moves to a new state revision and names the policy it was found under.
+
+    Stage ``APPROVED`` has one application state of the same name (trace schema section 4.4.1).
+    Another stage is already failed by PROC-TOOL-STAGE-01, so its state is not reported again.
+    """
+    state_matches = check_input.stage != "APPROVED" or context.checked_app_state == "APPROVED"
     bound = (
-        context.operation_mode == "CREATE_PO"
+        state_matches
+        and context.operation_mode == "CREATE_PO"
         and context.resulting_dispatch_state_revision != context.checked_source_state_revision
         and context.policy_id is not None
         and context.policy_id_resolution_status == "RESOLVED_FROM_POLICY_SEARCH"
@@ -178,8 +184,13 @@ def _approval_findings(
 
 
 def _granted_findings(record: ApprovalRecord, active_version: str | None) -> list[str]:
-    """A granted approval has a version, an event and the rule version it was granted under."""
-    named = (record.record_version, record.approval_event_id, record.policy_version)
+    """A granted approval has an id, a version, an event and the rule version it was granted under."""
+    named = (
+        record.approval_id,
+        record.record_version,
+        record.approval_event_id,
+        record.policy_version,
+    )
     if None in named:
         return [EVIDENCE_UNRESOLVED]
     return [] if record.policy_version == active_version else [POLICY_VERSION_MISMATCH]

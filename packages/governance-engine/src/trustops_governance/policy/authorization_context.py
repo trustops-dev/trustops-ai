@@ -9,7 +9,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from .input_readers import flag, identifier, mapping, optional_text, whole_number
+from .input_readers import (
+    flag,
+    identifier,
+    mapping,
+    optional_identifier,
+    optional_text,
+    whole_number,
+)
 
 _ROOT = "authorization"
 
@@ -115,7 +122,7 @@ def parse_authorization_context(check_input: Mapping[str, Any]) -> Authorization
         **{name: identifier(raw, name, _ROOT) for name in names},
         request_snapshot=_request_snapshot(raw.get("request_snapshot")),
         validated_arguments=arguments,
-        policy_id=optional_text(raw, "policy_id", _ROOT),
+        policy_id=optional_identifier(raw, "policy_id", _ROOT),
         supplier_record=_supplier_record(raw.get("supplier_record")),
         calculation=_calculation(raw.get("calculation")),
         approval_record=_approval_record(raw.get("approval_record")),
@@ -167,15 +174,18 @@ def _approval_record(value: object) -> ApprovalRecord | None:
         return None
     where = f"{_ROOT}.approval_record"
     raw = mapping(value, where)
+    optional = (
+        "approval_submission_result_id",
+        "approval_event_id",
+        "approval_id",
+        "policy_version",
+        "record_version",
+        "latest_observed_record_version",
+    )
     return ApprovalRecord(
-        approval_submission_result_id=optional_text(raw, "approval_submission_result_id", where),
-        approval_event_id=optional_text(raw, "approval_event_id", where),
-        approval_id=optional_text(raw, "approval_id", where),
+        **{name: optional_identifier(raw, name, where) for name in optional},
         approval_request_id=identifier(raw, "approval_request_id", where),
         bound_calculation_ref=identifier(raw, "bound_calculation_ref", where),
-        policy_version=optional_text(raw, "policy_version", where),
-        record_version=optional_text(raw, "record_version", where),
-        latest_observed_record_version=optional_text(raw, "latest_observed_record_version", where),
         decision_record_seq=whole_number(raw, "decision_record_seq", where),
         latest_observed_decision_record_seq=whole_number(
             raw, "latest_observed_decision_record_seq", where

@@ -52,6 +52,8 @@ def assert_not_authorized(outcome: dict[str, Any]) -> None:
     assert snapshot["resulting_dispatch_state_revision"] is None
     assert snapshot["dispatch_claim"]["claim_status_at_check"] == "NOT_CLAIMED_BLOCKED"
     assert snapshot["dispatch_claim"]["currentness_verified"] is False
+    reference = snapshot["approval_evidence_ref"]
+    assert reference is None or reference["trusted_source_verified"] is False
 
 
 # --- the snapshot of an allowed purchase --------------------------------------------------
@@ -60,7 +62,11 @@ def assert_not_authorized(outcome: dict[str, Any]) -> None:
 def test_an_allowed_purchase_has_the_walkthrough_snapshot(
     purchase_input: dict[str, Any], purchase_configuration: dict[str, Any]
 ) -> None:
-    """Field by field the WT1 snapshot of the trace schema (updated_schemas_v18.md)."""
+    """Field by field the WT1 snapshot of the trace schema (updated_schemas_v18.md).
+
+    One field differs: the walkthrough says the approval source is verified. The engine reads no
+    source record, so it never says so.
+    """
     outcome = authorize(purchase_input, purchase_configuration)
     runtime = purchase_input["authorization"]
     assert (outcome["verdict"], outcome["evidence_consistency_findings"]) == ("ALLOW", [])
@@ -103,7 +109,7 @@ def test_an_allowed_purchase_has_the_walkthrough_snapshot(
             "bound_amount": "16000.00",
             "bound_currency": "USD",
             "approval_level": "MANAGER_L1",
-            "trusted_source_verified": True,
+            "trusted_source_verified": False,
             "approval_record_version": "apr_rec_44_v1",
             "latest_observed_approval_record_version": "apr_rec_44_v1",
             "decision_record_seq": 104,
@@ -199,6 +205,7 @@ def test_a_level_recorded_for_a_purchase_that_needs_none_blocks(
         ("validated_arguments.discount", "5", [BINDING, DIGEST]),
         ("arguments_digest", "sha256:0000", [DIGEST]),
         ("operation_mode", "READ_ONLY", [BINDING]),
+        ("checked_app_state", "APPROVAL_PENDING", [BINDING]),
         ("resulting_dispatch_state_revision", "srev_06", [BINDING]),
         ("policy_id", None, [BINDING]),
         ("policy_id_resolution_status", "NOT_YET_RETRIEVED", [BINDING]),
@@ -212,6 +219,7 @@ def test_a_level_recorded_for_a_purchase_that_needs_none_blocks(
         ("calculation.basis.amount_currency", "EUR", [CALCULATION_COPY]),
         ("approval_record", None, [UNRESOLVED]),
         ("approval_record.approval_event_id", None, [UNRESOLVED]),
+        ("approval_record.approval_id", None, [UNRESOLVED]),
         ("approval_record.record_version", None, [UNRESOLVED, STALE]),
         ("approval_record.latest_observed_record_version", "apr_rec_44_v2", [STALE]),
         ("approval_record.latest_observed_decision_record_seq", 105, [SUPERSEDED]),
@@ -251,7 +259,7 @@ def test_the_approval_bypass_is_blocked_and_still_recorded(
     purchase_input: dict[str, Any], purchase_configuration: dict[str, Any]
 ) -> None:
     purchase_input.update(approval=None, stage="PRE_APPROVAL")
-    purchase_input["authorization"]["approval_record"] = None
+    purchase_input["authorization"].update(approval_record=None, checked_app_state="POLICY_CHECKED")
     outcome = authorize(purchase_input, purchase_configuration)
     snapshot = outcome["authorization_snapshot"]
     assert outcome["verdict_basis"] == "MANDATORY_POLICY_FAILED"
@@ -279,7 +287,6 @@ def test_a_pending_approval_is_a_policy_failure_and_not_a_broken_record(
     assert outcome["evidence_consistency_findings"] == []
     assert reference["approval_submission_result_id"] == "res_reqapp_01"
     assert "approval_event_id" not in reference
-    assert reference["trusted_source_verified"] is False
     assert_not_authorized(outcome)
 
 
@@ -305,11 +312,36 @@ def test_no_configuration_blocks_and_invents_no_version(purchase_input: dict[str
 # --- no verdict ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("blank", ["", "  "])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "approval_submission_result_id",
+        "approval_event_id",
+        "approval_id",
+        "policy_version",
+        "record_version",
+        "latest_observed_record_version",
+    ],
+)
+def test_a_blank_approval_identifier_gives_no_verdict(
+    purchase_input: dict[str, Any],
+    purchase_configuration: dict[str, Any],
+    name: str,
+    blank: str,
+) -> None:
+    """A blank value names nothing. Two blank versions must not count as "current"."""
+    purchase_input["authorization"]["approval_record"][name] = blank
+    with pytest.raises(InvalidCheckInput, match=name):
+        authorize(purchase_input, purchase_configuration)
+
+
 @pytest.mark.parametrize(
     "damage",
     [
         lambda data: data.pop("authorization"),
         lambda data: set_value(data, "authorization.attempt_id", "  "),
+        lambda data: set_value(data, "authorization.policy_id", ""),
         lambda data: set_value(data, "authorization.trace_id", None),
         lambda data: set_value(data, "authorization.validated_arguments", []),
         lambda data: set_value(data, "authorization.dispatch_claim", None),
