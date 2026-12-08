@@ -542,6 +542,9 @@ def test_cross_run_recovery_identity_conflict_and_resolved_aborted_pass() -> Non
         resolved_side_effect_state="NONE",
         last_app_state="PO_CREATION",
         execution_status="FAILED",
+        recovery_of_trace_id="tr_prior_run_001",
+        recovery_of_call_id="call_prior_run_001",
+        recovery_of_result_id="res_prior_run_001",
         ledger_record_status="EXPLICIT_ABORT_TOMBSTONE_FOUND",
         binding_verified=True,
         identity_verified=True,
@@ -1407,6 +1410,9 @@ def test_f04_resolved_aborted_requires_verified_tombstone_and_payload_hash() -> 
         resolved_side_effect_state="NONE",
         last_app_state="PO_CREATION",
         execution_status="FAILED",
+        recovery_of_trace_id="tr_prior_run_001",
+        recovery_of_call_id="call_prior_run_001",
+        recovery_of_result_id="res_prior_run_001",
         ledger_record_status="EXPLICIT_ABORT_TOMBSTONE_FOUND",
         identity_verified=True,
         binding_verified=True,
@@ -1438,6 +1444,117 @@ def test_f04_resolved_aborted_requires_verified_tombstone_and_payload_hash() -> 
     )
     _, c_bh, _ = _run_l2_both_validators(bad_hash)
     assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in c_bh
+
+    # 4. Unbound cross-run abort (null trace, call, or result ref) -> fail
+    for missing_key in ("recovery_of_trace_id", "recovery_of_call_id", "recovery_of_result_id"):
+        unbound = copy.deepcopy(good)
+        _find_event(unbound, "recovery_check")["attributes"][missing_key] = None
+        _, c_ub, _ = _run_l2_both_validators(unbound)
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in c_ub
+
+    # 5. IDENTITY_CONFLICT with resolved_side_effect_state='NONE' -> fail ('UNKNOWN' passes)
+    conflict_none = _build_cross_run_recovery_trace(
+        reconciliation_status="IDENTITY_CONFLICT",
+        resolved_side_effect_state="NONE",
+        last_app_state="REQUEST_CAPTURED",
+        execution_status="BLOCKED",
+        binding_verified=False,
+        identity_verified=False,
+    )
+    _, c_ic, _ = _run_l2_both_validators(conflict_none)
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in c_ic
+
+    # 6. Same-trace RESOLVED_ABORTED: verified + bound UNKNOWN_OUTCOME passes;
+    #    missing flags or contradicting CREATED/COMMITTED PO result fails
+    proc_mod = _load_procurement_example()
+    base_env, _ = proc_mod.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+    st_events = [
+        copy.deepcopy(ev)
+        for ev in base_env["events"]
+        if not (
+            ev.get("event_type") == "final_response"
+            or (
+                ev.get("event_type") == "agent_state"
+                and ev["attributes"].get("to_app_state") == "COMPLETION"
+            )
+        )
+    ]
+    st_abort = copy.deepcopy(base_env)
+    st_abort["events"] = st_events
+    po_call = next(
+        ev
+        for ev in st_abort["events"]
+        if ev.get("event_type") == "tool_call"
+        and ev["attributes"].get("tool_name") == "create_purchase_order"
+    )
+    po_res = next(
+        ev
+        for ev in st_abort["events"]
+        if ev.get("event_type") == "tool_result"
+        and ev["attributes"].get("tool_name") == "create_purchase_order"
+    )
+    contradictory_same = copy.deepcopy(st_abort)
+    po_dom = po_call["attributes"]["trusted_runtime_context"]["domain_context"]
+    biz_sha = compute_business_payload_sha256(st_abort["request"]["structured_input"])
+    rec_ev_template = {
+        "event_id": "evt_same_trace_abort_rec",
+        "parent_event_id": po_res["event_id"],
+        "sequence_number": len(st_events) + 1,
+        "event_type": "recovery_check",
+        "timestamp": st_abort["completed_at"],
+        "latency_ms": 12,
+        "attributes": {
+            "recovery_id": "rec_same_abort_1",
+            "reference_scope": "SAME_TRACE",
+            "recovery_of_trace_id": None,
+            "recovery_of_call_id": po_call["attributes"]["call_id"],
+            "recovery_of_result_id": po_res["attributes"]["result_id"],
+            "operation_mode": "RECOVERY_LOOKUP",
+            "reconciliation_method": "IDEMPOTENCY_LEDGER_LOOKUP",
+            "is_read_only_observation": True,
+            "queried_idempotency_key": po_dom["idempotency_key"],
+            "queried_business_payload_sha256": biz_sha,
+            "ledger_record_status": "EXPLICIT_ABORT_TOMBSTONE_FOUND",
+            "reconciliation_status": "RESOLVED_ABORTED",
+            "unresolved_reason_code": None,
+            "resolved_side_effect_state": "NONE",
+            "recovered_result_envelope": None,
+            "identity_verified": True,
+            "binding_verified": True,
+        },
+    }
+    contradictory_same["events"].append(copy.deepcopy(rec_ev_template))
+    contradictory_same["last_app_state"] = "PO_CREATION"
+    contradictory_same["execution_status"] = "FAILED"
+    _, c_contra, _ = _run_l2_both_validators(contradictory_same)
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in c_contra
+
+    # Flip original result to UNKNOWN_OUTCOME + UNKNOWN -> valid bound same-trace abort passes
+    po_res["attributes"]["execution_status"] = "TIMEOUT"
+    po_res["attributes"]["side_effect_state"] = "UNKNOWN"
+    po_res["attributes"]["result_payload"] = {
+        "status": "UNKNOWN_OUTCOME",
+        "data": {
+            "proposal_id": po_call["attributes"]["proposal_id"],
+            "dispatch_claim_id": po_call["attributes"]["dispatch_claim_id"],
+            "po_id": None,
+        },
+        "error": None,
+    }
+    st_abort["events"].append(copy.deepcopy(rec_ev_template))
+    st_abort["last_app_state"] = "PO_CREATION"
+    st_abort["execution_status"] = "FAILED"
+    assert _run_l2_both_validators(st_abort)[0] == []
+
+    # Same-trace RESOLVED_ABORTED with omitted verification flags -> fail
+    no_flags_same = copy.deepcopy(st_abort)
+    no_flags_attrs = _find_event(no_flags_same, "recovery_check")["attributes"]
+    no_flags_attrs.pop("identity_verified", None)
+    no_flags_attrs.pop("binding_verified", None)
+    _, c_nf, _ = _run_l2_both_validators(no_flags_same)
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in c_nf
 
 
 def test_f05_lookup_unavailable_distinguishes_pre_binding_vs_known_dispatch() -> None:
@@ -1555,6 +1672,23 @@ def test_f08_f09_public_per_envelope_api_and_strict_cross_run_refs_mode() -> Non
         assert res_nrl.passed is False
         assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_nrl.failure_codes
 
+        # F08: final_response confirmation cannot precede its cited recovery_check
+        out_of_order = copy.deepcopy(strict_env)
+        oo_events = list(out_of_order["events"])
+        rec_idx = next(
+            i for i, e in enumerate(oo_events) if e.get("event_type") == "recovery_check"
+        )
+        fr_idx = next(i for i, e in enumerate(oo_events) if e.get("event_type") == "final_response")
+        oo_fr = copy.deepcopy(oo_events.pop(fr_idx))
+        oo_events.insert(rec_idx, oo_fr)
+        for i, ev in enumerate(oo_events, 1):
+            ev["sequence_number"] = i
+            ev["parent_event_id"] = None if i == 1 else oo_events[i - 2]["event_id"]
+        out_of_order["events"] = oo_events
+        res_oo = fn(out_of_order, strict_cross_run_completion_refs=True)
+        assert res_oo.passed is False
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_oo.failure_codes
+
         res_pending = fn(pending_env, strict_cross_run_completion_refs=True)
         assert res_pending.passed is True
 
@@ -1583,6 +1717,31 @@ def test_f08_f09_public_per_envelope_api_and_strict_cross_run_refs_mode() -> Non
         res_nc = fn(null_cits)
         assert res_nc.passed is False
         assert "ERR_EVENT_ATTRIBUTES_INVALID" in res_nc.failure_codes
+
+        bad_sel_ref = copy.deepcopy(base_sample)
+        for ev in bad_sel_ref["events"]:
+            if ev.get("event_type") == "model_call":
+                ev["attributes"]["selected_context_ref"] = "not-a-dict"
+        res_bsr = fn(bad_sel_ref)
+        assert res_bsr.passed is False
+        assert "ERR_EVENT_ATTRIBUTES_INVALID" in res_bsr.failure_codes
+
+        null_sel_cids = copy.deepcopy(base_sample)
+        for ev in null_sel_cids["events"]:
+            if ev.get("event_type") == "model_call":
+                ev["attributes"]["selected_context_ref"] = {"selected_chunk_ids": None}
+        res_nsc = fn(null_sel_cids)
+        assert res_nsc.passed is False
+        assert "ERR_EVENT_ATTRIBUTES_INVALID" in res_nsc.failure_codes
+
+        bad_ebt_counters = copy.deepcopy(base_sample)
+        bad_ebt_counters["execution_budget_telemetry"] = "not-a-dict"
+        res_bec = fn(bad_ebt_counters)
+        assert res_bec.passed is False
+        assert (
+            "ERR_EVENT_ATTRIBUTES_INVALID" in res_bec.failure_codes
+            or len(res_bec.failure_codes) > 0
+        )
 
         # F09: Reusing a SpecValidator instance must keep every validate_envelope call isolated
         reused = validator_cls(
@@ -1666,3 +1825,42 @@ def test_f10_partial_consumed_claim_with_pre_invocation_failure_passes_stub_l2()
     _find_event(online_partial, "policy_check")["attributes"]["check_mode"] = "ONLINE_PRE_TOOL"
     _, c_op, _ = _run_l2_both_validators(online_partial)
     assert "ERR_CLAIM_CONSUMPTION_RECORD_INVALID" in c_op
+
+    # 5. Direct PO confirmation evidence checks on complete trace (F10)
+    assert _run_l2_both_validators(base_env)[0] == []
+
+    direct_empty = copy.deepcopy(base_env)
+    _find_event(direct_empty, "final_response")["attributes"]["claimed_actions"] = []
+    _, c_de, _ = _run_l2_both_validators(direct_empty)
+    assert "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in c_de
+
+    for bad_key, bad_val in (
+        ("supporting_call_id", "call_wrong"),
+        ("supporting_result_id", "res_wrong"),
+        ("authorization_check_id", "chk_wrong"),
+        ("claimed_po_id", "PO-WRONG-999"),
+    ):
+        direct_mismatch = copy.deepcopy(base_env)
+        _find_event(direct_mismatch, "final_response")["attributes"]["claimed_actions"][0][
+            bad_key
+        ] = bad_val
+        _, c_dm, _ = _run_l2_both_validators(direct_mismatch)
+        assert "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in c_dm
+
+    direct_oo = copy.deepcopy(base_env)
+    oo_evs = list(direct_oo["events"])
+    po_res_idx = next(
+        i
+        for i, e in enumerate(oo_evs)
+        if e.get("event_type") == "tool_result"
+        and e["attributes"].get("tool_name") == "create_purchase_order"
+    )
+    fr_idx_b = next(i for i, e in enumerate(oo_evs) if e.get("event_type") == "final_response")
+    fr_ev_b = copy.deepcopy(oo_evs.pop(fr_idx_b))
+    oo_evs.insert(po_res_idx, fr_ev_b)
+    for i, ev in enumerate(oo_evs, 1):
+        ev["sequence_number"] = i
+        ev["parent_event_id"] = None if i == 1 else oo_evs[i - 2]["event_id"]
+    direct_oo["events"] = oo_evs
+    _, c_doo, _ = _run_l2_both_validators(direct_oo)
+    assert "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in c_doo

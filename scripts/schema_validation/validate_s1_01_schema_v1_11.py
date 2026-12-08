@@ -728,15 +728,23 @@ class SpecValidator:
             approval_validation_profile=self.approval_validation_profile,
             strict_cross_run_completion_refs=self.strict_cross_run_completion_refs,
         )
-        if not isinstance(envelope, dict):
+        try:
+            if not isinstance(envelope, dict):
+                runner.check(
+                    "cat1_envelope_and_syntax",
+                    False,
+                    "ERR_INVALID_TRACE_ENVELOPE",
+                    "Trace envelope must be a JSON object.",
+                )
+            else:
+                runner._validate_walkthrough(1, envelope)
+        except (TypeError, AttributeError, KeyError) as exc:
             runner.check(
                 "cat1_envelope_and_syntax",
                 False,
-                "ERR_INVALID_TRACE_ENVELOPE",
-                "Trace envelope must be a JSON object.",
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"Malformed nested trace structure: {type(exc).__name__}: {exc}",
             )
-        else:
-            runner._validate_walkthrough(1, envelope)
         return EnvelopeValidationResult(
             passed=len(runner.failures) == 0,
             validator_version=VALIDATOR_VERSION,
@@ -1373,6 +1381,7 @@ class SpecValidator:
                     attrs,
                     calls_by_id,
                     results_by_id,
+                    seq_by_id,
                     last_accepted_app_state=last_accepted_app_state,
                 )
             elif et == "final_response":
@@ -1386,6 +1395,7 @@ class SpecValidator:
                     calls_by_id,
                     results_by_id,
                     recoveries_by_id,
+                    seq_by_id,
                 )
 
         self._validate_budget_telemetry(tid, wt, valid_events, po_transition_events)
@@ -2345,7 +2355,21 @@ class SpecValidator:
             )
 
         scr = attrs.get("selected_context_ref")
+        if scr is not None and not isinstance(scr, dict):
+            self.check(
+                "cat1_envelope_and_syntax",
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}.{eid}: selected_context_ref must be an object or null",
+            )
         if isinstance(scr, dict):
+            if "selected_chunk_ids" in scr and not isinstance(scr.get("selected_chunk_ids"), list):
+                self.check(
+                    "cat1_envelope_and_syntax",
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: selected_context_ref.selected_chunk_ids must be a list",
+                )
             ret_id = str(scr.get("retrieval_id"))
             ret_ev = retrievals_by_id.get(ret_id)
             self.check(
@@ -2424,7 +2448,8 @@ class SpecValidator:
 
         trc = attrs.get("trusted_runtime_context", {})
         b_ctx = trc.get("budget_context", {}) if isinstance(trc, dict) else {}
-        trace_ft = wt.get("execution_budget_telemetry", {}).get("fencing_token")
+        raw_ebt = wt.get("execution_budget_telemetry")
+        trace_ft = raw_ebt.get("fencing_token") if isinstance(raw_ebt, dict) else None
         if isinstance(b_ctx, dict) and "fencing_token" in b_ctx:
             self.check(
                 cat4,
@@ -3550,8 +3575,11 @@ class SpecValidator:
             )
 
         if to_state == "COMPLETION" and accepted is True:
+            cur_seq = seq_by_id.get(eid, -1)
             has_confirmed_po = any(
-                r["attributes"].get("tool_name") == "create_purchase_order"
+                seq_by_id.get(r.get("event_id", ""), 10**9) < cur_seq
+                and r["attributes"].get("tool_name") == "create_purchase_order"
+                and isinstance(r["attributes"].get("result_payload"), dict)
                 and r["attributes"].get("result_payload", {}).get("status")
                 in {"CREATED", "ALREADY_EXISTS"}
                 and r["attributes"].get("side_effect_state") in {"COMMITTED", "ALREADY_EXISTING"}
@@ -3564,7 +3592,8 @@ class SpecValidator:
                 for rec in recoveries_by_id.values()
             )
             has_resolved_rec = (not has_contradictory_rec) and any(
-                self._recovery_substantiates_committed_completion(wt, rec, calls_by_id)
+                seq_by_id.get(rec.get("event_id", ""), 10**9) < cur_seq
+                and self._recovery_substantiates_committed_completion(wt, rec, calls_by_id)
                 for rec in recoveries_by_id.values()
             )
             self.check(
@@ -3627,7 +3656,8 @@ class SpecValidator:
 
         trc = attrs.get("trusted_runtime_context", {})
         b_ctx = trc.get("budget_context", {}) if isinstance(trc, dict) else {}
-        trace_ft = wt.get("execution_budget_telemetry", {}).get("fencing_token")
+        raw_ebt = wt.get("execution_budget_telemetry")
+        trace_ft = raw_ebt.get("fencing_token") if isinstance(raw_ebt, dict) else None
         if isinstance(b_ctx, dict):
             self.check(
                 cat4,
@@ -3902,6 +3932,7 @@ class SpecValidator:
         attrs: dict[str, Any],
         calls_by_id: dict[str, dict[str, Any]],
         results_by_id: dict[str, dict[str, Any]],
+        seq_by_id: dict[str, int] | None = None,
         *,
         last_accepted_app_state: str | None = None,
     ) -> None:
@@ -4035,7 +4066,8 @@ class SpecValidator:
                     f"{tid}.{eid}: contradictory recovery observation cannot claim RESOLVED_COMMITTED",
                 )
         elif rec_status == "RESOLVED_ABORTED":
-            struct_in = wt.get("request", {}).get("structured_input")
+            req_obj = wt.get("request")
+            struct_in = req_obj.get("structured_input") if isinstance(req_obj, dict) else None
             expected_abort_sha = (
                 compute_business_payload_sha256(struct_in)
                 if isinstance(struct_in, dict)
@@ -4050,7 +4082,59 @@ class SpecValidator:
                 and q_sha == expected_abort_sha
             )
             tombstone_ok = attrs.get("ledger_record_status") in ABORT_TOMBSTONE_LEDGER_STATUSES
-            abort_verif_ok = self._recovery_verification_satisfied(attrs)
+            abort_verif_ok = (
+                attrs.get("identity_verified") is True and attrs.get("binding_verified") is True
+            )
+            has_confirmed_po_in_trace = any(
+                r["attributes"].get("tool_name") == "create_purchase_order"
+                and (
+                    (
+                        isinstance(r["attributes"].get("result_payload"), dict)
+                        and r["attributes"]["result_payload"].get("status")
+                        in {"CREATED", "ALREADY_EXISTS"}
+                    )
+                    or r["attributes"].get("side_effect_state") in {"COMMITTED", "ALREADY_EXISTING"}
+                )
+                for r in results_by_id.values()
+            )
+            if ref_scope == "CROSS_RUN":
+                rec_trace_val = attrs.get("recovery_of_trace_id")
+                abort_binding_ok = (
+                    isinstance(rec_trace_val, str)
+                    and len(rec_trace_val.strip()) > 0
+                    and rec_trace_val != tid
+                    and isinstance(raw_cid, str)
+                    and len(raw_cid.strip()) > 0
+                    and isinstance(raw_rid, str)
+                    and len(raw_rid.strip()) > 0
+                )
+            else:
+                seq_map = seq_by_id or {}
+                raw_trc = (
+                    call_ev["attributes"].get("trusted_runtime_context")
+                    if call_ev is not None
+                    else None
+                )
+                raw_dom = raw_trc.get("domain_context") if isinstance(raw_trc, dict) else None
+                call_dom: dict[str, Any] = raw_dom if isinstance(raw_dom, dict) else {}
+                call_biz_sha = call_dom.get("business_payload_sha256")
+                raw_res_rp = (
+                    res_ev["attributes"].get("result_payload") if res_ev is not None else None
+                )
+                res_rp: dict[str, Any] = raw_res_rp if isinstance(raw_res_rp, dict) else {}
+                abort_binding_ok = (
+                    call_ev is not None
+                    and res_ev is not None
+                    and call_ev["attributes"].get("tool_name") == "create_purchase_order"
+                    and res_ev["attributes"].get("tool_name") == "create_purchase_order"
+                    and res_ev["attributes"].get("call_id") == cid
+                    and res_ev["attributes"].get("side_effect_state") == "UNKNOWN"
+                    and res_rp.get("status") == "UNKNOWN_OUTCOME"
+                    and seq_map.get(call_ev.get("event_id", ""), 10**9)
+                    < seq_map.get(res_ev.get("event_id", ""), 10**9)
+                    < seq_map.get(eid, -1)
+                    and (not isinstance(call_biz_sha, str) or q_sha == call_biz_sha)
+                )
             self.check(
                 cat4,
                 attrs.get("resolved_side_effect_state") == "NONE"
@@ -4063,9 +4147,11 @@ class SpecValidator:
                 and attrs.get("operation_mode") == "RECOVERY_LOOKUP"
                 and abort_verif_ok
                 and tombstone_ok
-                and abort_sha_ok,
+                and abort_sha_ok
+                and (not has_confirmed_po_in_trace)
+                and abort_binding_ok,
                 "ERR_UNRESOLVED_RECOVERY_COMPLETION",
-                f"{tid}.{eid}: RESOLVED_ABORTED must record verified tombstone evidence, matching payload digest, side_effect_state=NONE, no PO envelope, and non-completion status",
+                f"{tid}.{eid}: RESOLVED_ABORTED must record verified bound tombstone evidence without contradicting confirmed PO effect",
             )
         elif rec_status == "IDENTITY_CONFLICT":
             self.check(
@@ -4073,9 +4159,9 @@ class SpecValidator:
                 wt.get("execution_status") == "BLOCKED"
                 and wt.get("last_app_state") != "COMPLETION"
                 and attrs.get("recovered_result_envelope") is None
-                and attrs.get("resolved_side_effect_state") in {"NONE", "UNKNOWN"},
+                and attrs.get("resolved_side_effect_state") == "UNKNOWN",
                 "ERR_UNRESOLVED_RECOVERY_COMPLETION",
-                f"{tid}.{eid}: IDENTITY_CONFLICT must block without completion or PO envelope",
+                f"{tid}.{eid}: IDENTITY_CONFLICT must block without completion or PO envelope and keep resolved_side_effect_state='UNKNOWN'",
             )
         elif rec_status == "STILL_UNRESOLVED":
             if unres_code not in UNRESOLVED_RECOVERY_REASON_CODES_ENUM:
@@ -4134,6 +4220,7 @@ class SpecValidator:
         calls_by_id: dict[str, dict[str, Any]],
         results_by_id: dict[str, dict[str, Any]],
         recoveries_by_id: dict[str, dict[str, Any]],
+        seq_by_id: dict[str, int] | None = None,
     ) -> None:
         cat1 = "cat1_envelope_and_syntax"
         cat3 = "cat3_digests_hashes_spans"
@@ -4164,15 +4251,27 @@ class SpecValidator:
             if gen_mc
             else ""
         )
-        selected_cids_in_mc = (
-            set(
-                (gen_mc["attributes"].get("selected_context_ref") or {}).get(
-                    "selected_chunk_ids", []
+        selected_cids_in_mc: set[Any] = set()
+        if gen_mc is not None:
+            raw_sel_ref = gen_mc["attributes"].get("selected_context_ref")
+            if raw_sel_ref is not None and not isinstance(raw_sel_ref, dict):
+                self.check(
+                    cat1,
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: model_call.selected_context_ref must be an object or null",
                 )
-            )
-            if gen_mc
-            else set()
-        )
+            elif isinstance(raw_sel_ref, dict):
+                raw_sel_cids = raw_sel_ref.get("selected_chunk_ids", [])
+                if not isinstance(raw_sel_cids, list):
+                    self.check(
+                        cat1,
+                        False,
+                        "ERR_EVENT_ATTRIBUTES_INVALID",
+                        f"{tid}.{eid}: selected_context_ref.selected_chunk_ids must be a list",
+                    )
+                else:
+                    selected_cids_in_mc = set(raw_sel_cids)
         resp_text = str(attrs.get("delivered_response_text", ""))
 
         raw_vis_cits = attrs.get("visible_citations", [])
@@ -4422,7 +4521,74 @@ class SpecValidator:
                     "ERR_UNSUPPORTED_ACTION_CONFIRMATION",
                     f"{tid}.{eid}: ACTION_CONFIRMATION or CREATE_PO claim emitted without confirmed PO result or verified recovery",
                 )
+            elif is_po_confirmation and has_confirmed_po_result:
+                seq_map = seq_by_id or {}
+                cur_seq = seq_map.get(eid, -1)
+                direct_ok = len(claimed_actions_list) > 0
+                has_valid_direct_po = False
+                for ca in claimed_actions_list:
+                    if not isinstance(ca, dict):
+                        direct_ok = False
+                        continue
+                    is_po_ca = (
+                        ca.get("action_type") in po_action_types
+                        or ca.get("claimed_po_id") is not None
+                    )
+                    if not is_po_ca:
+                        continue
+                    sup_cid = ca.get("supporting_call_id")
+                    sup_rid = ca.get("supporting_result_id")
+                    if not isinstance(sup_cid, str) or not sup_cid.strip():
+                        direct_ok = False
+                        continue
+                    if not isinstance(sup_rid, str) or not sup_rid.strip():
+                        direct_ok = False
+                        continue
+                    call_ev = calls_by_id.get(sup_cid)
+                    res_ev = results_by_id.get(sup_rid)
+                    if call_ev is None or res_ev is None:
+                        direct_ok = False
+                        continue
+                    c_attrs = call_ev["attributes"]
+                    r_attrs = res_ev["attributes"]
+                    r_rp = r_attrs.get("result_payload")
+                    r_data = r_rp.get("data") if isinstance(r_rp, dict) else None
+                    if (
+                        c_attrs.get("tool_name") != "create_purchase_order"
+                        or r_attrs.get("tool_name") != "create_purchase_order"
+                        or r_attrs.get("call_id") != sup_cid
+                        or not isinstance(r_rp, dict)
+                        or r_rp.get("status") not in {"CREATED", "ALREADY_EXISTS"}
+                        or r_attrs.get("side_effect_state") not in {"COMMITTED", "ALREADY_EXISTING"}
+                        or seq_map.get(call_ev.get("event_id", ""), 10**9) >= cur_seq
+                        or seq_map.get(res_ev.get("event_id", ""), 10**9) >= cur_seq
+                    ):
+                        direct_ok = False
+                        continue
+                    claimed_po_id = ca.get("claimed_po_id")
+                    actual_po_id = r_data.get("po_id") if isinstance(r_data, dict) else None
+                    if claimed_po_id is not None and claimed_po_id != actual_po_id:
+                        direct_ok = False
+                        continue
+                    auth_cid = ca.get("authorization_check_id")
+                    if auth_cid is not None and (
+                        not isinstance(auth_cid, str)
+                        or not auth_cid.strip()
+                        or auth_cid != c_attrs.get("authorization_check_id")
+                    ):
+                        direct_ok = False
+                        continue
+                    has_valid_direct_po = True
+                if not direct_ok or not has_valid_direct_po:
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_UNSUPPORTED_ACTION_CONFIRMATION",
+                        f"{tid}.{eid}: direct PO confirmation requires non-empty claimed_actions backed by preceding consistent call/result/PO/auth evidence",
+                    )
         else:
+            seq_map = seq_by_id or {}
+            cur_seq = seq_map.get(eid, -1)
             has_contradictory = any(
                 rec["attributes"].get("conflicting_status") is not None
                 or rec["attributes"].get("unresolved_reason_code")
@@ -4462,6 +4628,10 @@ class SpecValidator:
                         else None
                     )
                     claimed_po_id = ca.get("claimed_po_id")
+                    rec_precedes_fr = (
+                        rec_ev is not None
+                        and seq_map.get(rec_ev.get("event_id", ""), 10**9) < cur_seq
+                    )
                     non_null_refs_match = True
                     for ca_key, rec_key in ref_pairs:
                         ca_val = ca.get(ca_key)
@@ -4489,6 +4659,7 @@ class SpecValidator:
                     rec_supports_claim = (
                         (not has_contradictory)
                         and rec_ev is not None
+                        and rec_precedes_fr
                         and self._recovery_substantiates_committed_completion(
                             wt, rec_ev, calls_by_id
                         )
@@ -4538,8 +4709,10 @@ class SpecValidator:
     ) -> None:
         cat4 = "cat4_contracts_snapshots_bindings"
 
-        ebt = wt.get("execution_budget_telemetry", {})
-        counters = ebt.get("counters", {}) if isinstance(ebt, dict) else {}
+        raw_ebt = wt.get("execution_budget_telemetry", {})
+        ebt = raw_ebt if isinstance(raw_ebt, dict) else {}
+        raw_counters = ebt.get("counters", {})
+        counters = raw_counters if isinstance(raw_counters, dict) else {}
 
         ledger = ebt.get("dispatch_claim_ledger")
         expected_ledger = [
@@ -4584,9 +4757,17 @@ class SpecValidator:
                         obs_comp_toks += int(tu.get("completion_tokens", 0))
                         obs_tot_toks += int(tu.get("total_tokens", 0))
 
-            gen_debits = (counters.get("generation_attempt_debits") or {}).get("spent_count", 0)
-            emb_debits = (counters.get("embedding_attempt_debits") or {}).get("spent_count", 0)
+            raw_gen_debits = counters.get("generation_attempt_debits")
+            gen_debits = (
+                raw_gen_debits.get("spent_count", 0) if isinstance(raw_gen_debits, dict) else 0
+            )
+            raw_emb_debits = counters.get("embedding_attempt_debits")
+            emb_debits = (
+                raw_emb_debits.get("spent_count", 0) if isinstance(raw_emb_debits, dict) else 0
+            )
             expected_req_debits = gen_debits + emb_debits
+            raw_vers = wt.get("versions")
+            vers_obj = raw_vers if isinstance(raw_vers, dict) else {}
 
             valid_wql = (
                 isinstance(wql, dict)
@@ -4599,8 +4780,8 @@ class SpecValidator:
                     "CI_RELEASE_GATE_BATCH",
                     "POST_RUN_LLM_JUDGE_EVALUATION",
                 }
-                and wql.get("provider") == wt.get("versions", {}).get("provider")
-                and wql.get("model_family") == wt.get("versions", {}).get("configured_model_id")
+                and wql.get("provider") == vers_obj.get("provider")
+                and wql.get("model_family") == vers_obj.get("configured_model_id")
                 and wql.get("quota_tier_status")
                 in {"UNCONFIRMED_HEADROOM_PENDING_VERIFICATION", "CONFIRMED_QUOTA_TIER"}
                 and is_strict_int(wql.get("trace_requests_debited"))
