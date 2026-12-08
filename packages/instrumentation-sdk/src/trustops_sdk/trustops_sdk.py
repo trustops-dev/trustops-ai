@@ -137,9 +137,9 @@ class PreToolPolicyStubClient:
         policy_bundle_version: str = "proc_policies_v1.0",
         policy_kb_version: str = "kb_v3",
     ) -> None:
-        if environment == "prod":
+        if environment not in {"dev", "test", "ci"}:
             raise ValueError(
-                "ERR_POLICY_CHECK_MODE_INVALID: PreToolPolicyStubClient cannot be instantiated in prod"
+                "ERR_POLICY_CHECK_MODE_INVALID: PreToolPolicyStubClient is only permitted in dev/test/ci environments"
             )
         self.environment = environment
         self.policy_bundle_version = policy_bundle_version

@@ -705,14 +705,16 @@ def build_stub_approval_procurement_envelope(
 def build_cross_run_recovery_procurement_envelope(
     *,
     outcome: str = "RESOLVED_COMMITTED",
+    include_historical_refs: bool = False,
     api_base_url: str = "http://127.0.0.1:8000",
     transport: httpx.BaseTransport | None = None,
     submit: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Emit a CROSS_RUN recovery trace with nullable historical call/result references.
+    """Emit a CROSS_RUN recovery trace with optional historical call/result references.
 
     Supported `outcome` values:
       - `"RESOLVED_COMMITTED"` (cross-run settlement reaching `COMPLETION`)
+      - `"RECEIPT_ONLY_PENDING"` (receipt observed without full original call/result/auth refs; keeps `STILL_UNRESOLVED` + `RECOVERY_PENDING` per app strict T6 rule)
       - `"LOOKUP_UNAVAILABLE"` (preserves `REQUEST_CAPTURED` + `RECOVERY_PENDING`)
       - `"CONTRADICTORY_RECOVERY_OBSERVATION"` (preserves `PO_CREATION` + `RECOVERY_PENDING` with no completion claim)
     """
@@ -762,12 +764,15 @@ def build_cross_run_recovery_procurement_envelope(
         ) as ctx:
             emitter = ProcurementRuntimeEmitter(ctx)
             if outcome == "RESOLVED_COMMITTED":
+                hist_call_id = "call_prior_run_001" if include_historical_refs else None
+                hist_result_id = "res_prior_run_001" if include_historical_refs else None
+                hist_auth_id = "chk_prior_run_001" if include_historical_refs else None
                 emitter.record_recovery_check(
                     recovery_id="rec_cross_1",
                     reference_scope="CROSS_RUN",
                     recovery_of_trace_id="tr_prior_run_001",
-                    recovery_of_call_id=None,
-                    recovery_of_result_id=None,
+                    recovery_of_call_id=hist_call_id,
+                    recovery_of_result_id=hist_result_id,
                     queried_idempotency_key="idem_cross_1",
                     queried_business_payload_sha256=business_sha256,
                     ledger_record_status="COMMITTED_RECORD_FOUND",
@@ -806,14 +811,34 @@ def build_cross_run_recovery_procurement_envelope(
                         {
                             "action_type": "CREATE_PO",
                             "supporting_recovery_id": "rec_cross_1",
-                            "supporting_call_id": None,
-                            "supporting_result_id": None,
-                            "authorization_check_id": None,
+                            "supporting_call_id": hist_call_id,
+                            "supporting_result_id": hist_result_id,
+                            "authorization_check_id": hist_auth_id,
                         }
                     ],
                 )
                 envelope = client.redact_envelope(
                     ctx.finish(execution_status="RECOVERED", last_app_state="COMPLETION")
+                )
+            elif outcome == "RECEIPT_ONLY_PENDING":
+                emitter.record_recovery_check(
+                    recovery_id="rec_cross_receipt_pending_1",
+                    reference_scope="CROSS_RUN",
+                    recovery_of_trace_id="tr_prior_run_001",
+                    recovery_of_call_id=None,
+                    recovery_of_result_id=None,
+                    queried_idempotency_key="idem_cross_1",
+                    queried_business_payload_sha256=business_sha256,
+                    ledger_record_status="PRIOR_DISPATCH_NOT_FOUND",
+                    reconciliation_status="STILL_UNRESOLVED",
+                    unresolved_reason_code="PRIOR_DISPATCH_NOT_FOUND",
+                    resolved_side_effect_state="UNKNOWN",
+                    recovered_result_envelope=None,
+                    identity_verified=True,
+                    binding_verified=True,
+                )
+                envelope = client.redact_envelope(
+                    ctx.finish(execution_status="RECOVERY_PENDING", last_app_state="PO_CREATION")
                 )
             elif outcome == "LOOKUP_UNAVAILABLE":
                 emitter.record_recovery_check(

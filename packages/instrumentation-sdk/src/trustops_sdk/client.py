@@ -198,15 +198,17 @@ class TrustOpsClient:
             raise PolicyBindingMismatchError(
                 f"Expected action_verdict in {{'ALLOW', 'BLOCK'}}, got {result.get('action_verdict')!r}."
             )
-        if (
-            "target_proposal_id" in result
-            and "proposal_id" in authorization_snapshot
-            and result.get("target_proposal_id") != authorization_snapshot.get("proposal_id")
-        ):
-            raise PolicyBindingMismatchError(
-                f"Requested target_proposal_id={authorization_snapshot.get('proposal_id')!r}, "
-                f"got {result.get('target_proposal_id')!r}."
-            )
+        if "proposal_id" in authorization_snapshot:
+            expected_proposal_id = authorization_snapshot.get("proposal_id")
+            if not isinstance(expected_proposal_id, str) or not expected_proposal_id.strip():
+                raise PolicyBindingMismatchError(
+                    "authorization_snapshot.proposal_id must be a non-empty string."
+                )
+            if result.get("target_proposal_id") != expected_proposal_id:
+                raise PolicyBindingMismatchError(
+                    f"Requested target_proposal_id={expected_proposal_id!r}, "
+                    f"got {result.get('target_proposal_id')!r}."
+                )
         if resolved_bundle is not None and result.get("policy_bundle_version") != resolved_bundle:
             raise PolicyBindingMismatchError(
                 f"Requested policy_bundle_version={resolved_bundle!r}, "

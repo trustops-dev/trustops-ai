@@ -21,6 +21,7 @@ import pathlib
 import re
 import sys
 import unicodedata
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, TypeGuard
 
@@ -210,6 +211,11 @@ RECOVERY_RECONCILIATION_STATUSES_ENUM = {
     "RESOLVED_ABORTED",
     "STILL_UNRESOLVED",
     "IDENTITY_CONFLICT",
+}
+
+ABORT_TOMBSTONE_LEDGER_STATUSES = {
+    "EXPLICIT_ABORT_TOMBSTONE_FOUND",
+    "ABORTED_TOMBSTONE_FOUND",
 }
 
 LEGACY_UNRESOLVED_RECOVERY_REASON_CODES_ENUM = {
@@ -667,12 +673,27 @@ def project_trace_for_inference(wt: dict[str, Any]) -> dict[str, Any]:
     return projected
 
 
+@dataclass(frozen=True)
+class EnvelopeValidationResult:
+    """Structured result returned by per-envelope L2 validation."""
+
+    passed: bool
+    validator_version: str
+    approval_validation_profile: str
+    strict_cross_run_completion_refs: bool
+    failure_codes: tuple[str, ...]
+    failures: tuple[dict[str, str], ...]
+    assertion_counts: dict[str, int]
+    total_assertions: int
+
+
 class SpecValidator:
     def __init__(
         self,
         spec_path: str,
         check_report_sync: bool = True,
         approval_validation_profile: str = "provisional_draft",
+        strict_cross_run_completion_refs: bool = False,
     ) -> None:
         if approval_validation_profile not in APPROVAL_VALIDATION_PROFILES:
             raise ValueError(
@@ -681,6 +702,7 @@ class SpecValidator:
         self.spec_path = spec_path
         self.check_report_sync = check_report_sync
         self.approval_validation_profile = approval_validation_profile
+        self.strict_cross_run_completion_refs = strict_cross_run_completion_refs
         self.counts: dict[str, int] = {
             "cat1_envelope_and_syntax": 0,
             "cat2_ordering_and_refs": 0,
@@ -697,6 +719,28 @@ class SpecValidator:
             self.failures.append({"category": cat, "code": code, "message": msg})
             self.failure_codes.add(code)
         return cond
+
+    def validate_envelope(self, envelope: dict[str, Any]) -> EnvelopeValidationResult:
+        """Validate a single canonical trace envelope under the configured L2 profile."""
+        if not isinstance(envelope, dict):
+            self.check(
+                "cat1_envelope_and_syntax",
+                False,
+                "ERR_INVALID_TRACE_ENVELOPE",
+                "Trace envelope must be a JSON object.",
+            )
+        else:
+            self._validate_walkthrough(1, envelope)
+        return EnvelopeValidationResult(
+            passed=len(self.failures) == 0,
+            validator_version=VALIDATOR_VERSION,
+            approval_validation_profile=self.approval_validation_profile,
+            strict_cross_run_completion_refs=self.strict_cross_run_completion_refs,
+            failure_codes=tuple(sorted(self.failure_codes)),
+            failures=tuple(self.failures),
+            assertion_counts=dict(self.counts),
+            total_assertions=sum(self.counts.values()),
+        )
 
     def validate(self) -> tuple[bool, list[str], dict[str, int]]:
         with open(self.spec_path, encoding="utf-8") as f:
@@ -952,6 +996,15 @@ class SpecValidator:
             return False
         if not self._recovery_verification_satisfied(rec_attrs):
             return False
+        if (
+            self.strict_cross_run_completion_refs
+            and rec_attrs.get("reference_scope") == "CROSS_RUN"
+        ):
+            if any(
+                not isinstance(rec_attrs.get(k), str) or not str(rec_attrs.get(k)).strip()
+                for k in ("recovery_of_trace_id", "recovery_of_call_id", "recovery_of_result_id")
+            ):
+                return False
         return len(self._recovery_transaction_binding_errors(wt, rec_attrs, calls_by_id)) == 0
 
     def _validate_walkthrough(self, wt_idx: int, wt: dict[str, Any]) -> None:
@@ -2686,12 +2739,13 @@ class SpecValidator:
         cat1 = "cat1_envelope_and_syntax"
         cat4 = "cat4_contracts_snapshots_bindings"
 
-        # SA-07: Validate check_mode enum and environment restriction for STUB_CONTRACT_TEST
+        # SA-07: Validate check_mode enum and trace-wide STUB_CONTRACT_TEST scope (F01)
         chk_mode = attrs.get("check_mode")
         env = wt.get("environment")
-        is_stub_check = chk_mode == "STUB_CONTRACT_TEST" and env in STUB_CONTRACT_TEST_ALLOWED_ENVS
+        trace_is_stub = self._is_stub_contract_test_trace(wt)
+        is_stub_check = chk_mode == "STUB_CONTRACT_TEST" and trace_is_stub
         mode_ok = chk_mode in POLICY_CHECK_MODES_ENUM and (
-            chk_mode != "STUB_CONTRACT_TEST" or env in STUB_CONTRACT_TEST_ALLOWED_ENVS
+            chk_mode != "STUB_CONTRACT_TEST" or trace_is_stub
         )
         self.check(
             cat4,
@@ -2808,15 +2862,14 @@ class SpecValidator:
         sup_ref = snap.get("supplier_evidence_ref")
         if isinstance(sup_ref, dict):
             s_res_id = str(sup_ref.get("supplier_check_result_id"))
+            sup_is_stub_unverified = (
+                sup_ref.get("currentness_verification_status") == "STUB_UNVERIFIED"
+            )
+            sup_cur = sup_ref.get("is_current_at_check")
             sup_unverified_ok = (
-                is_stub_check
-                and sup_ref.get("currentness_verification_status") == "STUB_UNVERIFIED"
-                and sup_ref.get("is_current_at_check") in {None, False, True}
+                is_stub_check and sup_is_stub_unverified and (sup_cur is None or sup_cur is False)
             )
-            sup_stub_forbidden_online = (
-                not is_stub_check
-                and sup_ref.get("currentness_verification_status") == "STUB_UNVERIFIED"
-            )
+            sup_stub_forbidden_online = (not is_stub_check) and sup_is_stub_unverified
             if s_res_id in results_by_id:
                 s_ev = results_by_id[s_res_id]
                 s_data = (s_ev["attributes"].get("result_payload") or {}).get("data") or {}
@@ -2831,20 +2884,20 @@ class SpecValidator:
                     f"{tid}.{eid}: supplier_evidence_ref contradicts get_supplier result {s_res_id}",
                 )
                 sup_latest = sup_ref.get("latest_observed_supplier_record_version")
-                sup_ver_current = (
-                    (not sup_stub_forbidden_online)
-                    and sup_ref.get("supplier_record_version") == sup_obj.get("record_version")
-                    and (
-                        (
-                            sup_latest == sup_obj.get("record_version")
-                            and sup_ref.get("is_current_at_check") is True
-                        )
-                        or (
-                            sup_unverified_ok
-                            and (sup_latest is None or sup_latest == sup_obj.get("record_version"))
-                        )
+                if sup_is_stub_unverified:
+                    sup_ver_current = (
+                        (not sup_stub_forbidden_online)
+                        and sup_ref.get("supplier_record_version") == sup_obj.get("record_version")
+                        and sup_unverified_ok
+                        and (sup_latest is None or sup_latest == sup_obj.get("record_version"))
                     )
-                )
+                else:
+                    sup_ver_current = (
+                        (not sup_stub_forbidden_online)
+                        and sup_ref.get("supplier_record_version") == sup_obj.get("record_version")
+                        and sup_latest == sup_obj.get("record_version")
+                        and sup_cur is True
+                    )
                 self.check(
                     cat4,
                     sup_ver_current,
@@ -2854,15 +2907,22 @@ class SpecValidator:
             else:
                 sup_ver = sup_ref.get("supplier_record_version")
                 sup_latest = sup_ref.get("latest_observed_supplier_record_version")
-                sup_prereq_current = (
-                    (not sup_stub_forbidden_online)
-                    and isinstance(sup_ver, str)
-                    and len(sup_ver.strip()) > 0
-                    and (
-                        (sup_ver == sup_latest and sup_ref.get("is_current_at_check") is True)
-                        or (sup_unverified_ok and (sup_latest is None or sup_latest == sup_ver))
+                if sup_is_stub_unverified:
+                    sup_prereq_current = (
+                        (not sup_stub_forbidden_online)
+                        and isinstance(sup_ver, str)
+                        and len(sup_ver.strip()) > 0
+                        and sup_unverified_ok
+                        and (sup_latest is None or sup_latest == sup_ver)
                     )
-                )
+                else:
+                    sup_prereq_current = (
+                        (not sup_stub_forbidden_online)
+                        and isinstance(sup_ver, str)
+                        and len(sup_ver.strip()) > 0
+                        and sup_ver == sup_latest
+                        and sup_cur is True
+                    )
                 self.check(
                     cat4,
                     sup_prereq_current,
@@ -2980,33 +3040,36 @@ class SpecValidator:
                 )
 
                 if self.approval_validation_profile == "provisional_draft":
+                    app_is_stub_unverified = (
+                        app_ref.get("currentness_verification_status") == "STUB_UNVERIFIED"
+                    )
+                    app_cur = app_ref.get("is_current_at_check")
                     app_unverified_ok = (
                         is_stub_check
-                        and app_ref.get("currentness_verification_status") == "STUB_UNVERIFIED"
-                        and app_ref.get("is_current_at_check") in {None, False, True}
+                        and app_is_stub_unverified
+                        and (app_cur is None or app_cur is False)
                     )
-                    app_stub_forbidden_online = (
-                        not is_stub_check
-                        and app_ref.get("currentness_verification_status") == "STUB_UNVERIFIED"
-                    )
+                    app_stub_forbidden_online = (not is_stub_check) and app_is_stub_unverified
                     app_latest_ver = app_ref.get("latest_observed_approval_record_version")
-                    app_ver_ok = (
-                        (not app_stub_forbidden_online)
-                        and app_ref.get("approval_record_version") == ap_attrs.get("record_version")
-                        and (
-                            (
-                                app_latest_ver == ap_attrs.get("record_version")
-                                and app_ref.get("is_current_at_check") is True
-                            )
-                            or (
-                                app_unverified_ok
-                                and (
-                                    app_latest_ver is None
-                                    or app_latest_ver == ap_attrs.get("record_version")
-                                )
+                    if app_is_stub_unverified:
+                        app_ver_ok = (
+                            (not app_stub_forbidden_online)
+                            and app_ref.get("approval_record_version")
+                            == ap_attrs.get("record_version")
+                            and app_unverified_ok
+                            and (
+                                app_latest_ver is None
+                                or app_latest_ver == ap_attrs.get("record_version")
                             )
                         )
-                    )
+                    else:
+                        app_ver_ok = (
+                            (not app_stub_forbidden_online)
+                            and app_ref.get("approval_record_version")
+                            == ap_attrs.get("record_version")
+                            and app_latest_ver == ap_attrs.get("record_version")
+                            and app_cur is True
+                        )
                     self.check(
                         cat4,
                         app_ver_ok,
@@ -3123,23 +3186,19 @@ class SpecValidator:
                     if self.approval_validation_profile == "provisional_draft"
                     else True
                 )
-                dclaim_stub_unverified = is_stub_check and (
+                dclaim_stub_unverified = (
                     dclaim.get("currentness_verification_status") == "STUB_UNVERIFIED"
                     or dclaim.get("claim_status_at_check")
                     in {"STUB_UNVERIFIED", "SYNTHETIC_PREALLOCATED_UNVERIFIED"}
                     or dclaim.get("claim_allocation_mode") == "SYNTHETIC_STUB"
                 )
-                dclaim_stub_forbidden_online = not is_stub_check and (
-                    dclaim.get("currentness_verification_status") == "STUB_UNVERIFIED"
-                    or dclaim.get("claim_allocation_mode") == "SYNTHETIC_STUB"
-                )
-                dclaim_current_ok = (not dclaim_stub_forbidden_online) and (
-                    dclaim.get("currentness_verified") is True
-                    or (
-                        dclaim_stub_unverified
-                        and dclaim.get("currentness_verified") in {False, None}
+                dclaim_cur = dclaim.get("currentness_verified")
+                if dclaim_stub_unverified:
+                    dclaim_current_ok = is_stub_check and (
+                        dclaim_cur is None or dclaim_cur is False
                     )
-                )
+                else:
+                    dclaim_current_ok = dclaim_cur is True
                 self.check(
                     cat4,
                     dclaim.get("bound_supplier_record_version") == expected_sup_ver
@@ -3232,7 +3291,7 @@ class SpecValidator:
             chk_is_stub = (
                 chk_ev is not None
                 and chk_ev["attributes"].get("check_mode") == "STUB_CONTRACT_TEST"
-                and wt.get("environment") in STUB_CONTRACT_TEST_ALLOWED_ENVS
+                and self._is_stub_contract_test_trace(wt)
             )
             snap = chk_ev["attributes"].get("authorization_snapshot", {}) if chk_ev else {}
             dclaim = (snap.get("dispatch_claim") or {}) if isinstance(snap, dict) else {}
@@ -3268,33 +3327,26 @@ class SpecValidator:
                 expected_seq = (
                     app_ref.get("decision_record_seq") if isinstance(app_ref, dict) else None
                 )
-                dcc_stub_unverified = chk_is_stub and (
+                dcc_is_synthetic = (
                     dcc.get("currentness_verification_status") == "STUB_UNVERIFIED"
                     or dcc.get("consumption_status")
                     in {"CONSUMED_SYNTHETIC_STUB_UNVERIFIED", "STUB_UNVERIFIED"}
-                    or dcc.get("claim_allocation_mode") == "SYNTHETIC_STUB"
-                )
-                dcc_stub_forbidden_online = not chk_is_stub and (
-                    dcc.get("currentness_verification_status") == "STUB_UNVERIFIED"
                     or dcc.get("claim_allocation_mode") == "SYNTHETIC_STUB"
                 )
                 obs_sup = dcc.get("observed_supplier_record_version_at_consumption")
                 obs_apr = dcc.get("observed_approval_record_version_at_consumption")
                 obs_seq = dcc.get("observed_decision_record_seq_at_consumption")
                 cur_at_cons = dcc.get("currentness_verified_at_consumption")
-                if dcc_stub_forbidden_online:
+                if dcc_is_synthetic and not chk_is_stub:
                     sa02_ok = False
                 elif self.approval_validation_profile == "provisional_draft":
-                    if cur_at_cons is True:
+                    if dcc_is_synthetic:
                         sa02_ok = (
-                            obs_sup == dcc.get("bound_supplier_record_version")
-                            and obs_apr == dcc.get("bound_approval_record_version")
-                            and dcc.get("bound_decision_record_seq") == expected_seq
-                            and obs_seq == expected_seq
-                        )
-                    elif dcc_stub_unverified and cur_at_cons in {False, None}:
-                        sa02_ok = (
-                            (obs_sup is None or obs_sup == dcc.get("bound_supplier_record_version"))
+                            (cur_at_cons is None or cur_at_cons is False)
+                            and (
+                                obs_sup is None
+                                or obs_sup == dcc.get("bound_supplier_record_version")
+                            )
                             and (
                                 obs_apr is None
                                 or obs_apr == dcc.get("bound_approval_record_version")
@@ -3302,15 +3354,22 @@ class SpecValidator:
                             and dcc.get("bound_decision_record_seq") == expected_seq
                             and (obs_seq is None or obs_seq == expected_seq)
                         )
+                    elif cur_at_cons is True:
+                        sa02_ok = (
+                            obs_sup == dcc.get("bound_supplier_record_version")
+                            and obs_apr == dcc.get("bound_approval_record_version")
+                            and dcc.get("bound_decision_record_seq") == expected_seq
+                            and obs_seq == expected_seq
+                        )
                     else:
                         sa02_ok = False
                 else:
-                    if cur_at_cons is True:
-                        sa02_ok = obs_sup == dcc.get("bound_supplier_record_version")
-                    elif dcc_stub_unverified and cur_at_cons in {False, None}:
-                        sa02_ok = obs_sup is None or obs_sup == dcc.get(
-                            "bound_supplier_record_version"
+                    if dcc_is_synthetic:
+                        sa02_ok = (cur_at_cons is None or cur_at_cons is False) and (
+                            obs_sup is None or obs_sup == dcc.get("bound_supplier_record_version")
                         )
+                    elif cur_at_cons is True:
+                        sa02_ok = obs_sup == dcc.get("bound_supplier_record_version")
                     else:
                         sa02_ok = False
                 self.check(
@@ -3321,7 +3380,7 @@ class SpecValidator:
                 )
                 if "stale_reason_code" in dcc:
                     dcc_stale = dcc.get("stale_reason_code")
-                    if dcc_stub_unverified and cur_at_cons in {False, None}:
+                    if dcc_is_synthetic and chk_is_stub:
                         dcc_stale_ok = dcc_stale is None or dcc_stale in STALE_REASON_CODES_ENUM
                     else:
                         dcc_stale_ok = (
@@ -3353,6 +3412,30 @@ class SpecValidator:
                 or (chk_is_stub and dcc_verif_status in CURRENTNESS_VERIFICATION_STATUS_ENUM)
                 or (not chk_is_stub and dcc_verif_status == "VERIFIED")
             )
+            c_cid = dcc.get("consumed_by_call_id") if isinstance(dcc, dict) else None
+            has_any_po_call = any(
+                c["attributes"].get("tool_name") == "create_purchase_order"
+                for c in calls_by_id.values()
+            )
+            has_any_po_result = any(
+                r["attributes"].get("tool_name") == "create_purchase_order"
+                for r in results_by_id.values()
+            )
+            synthetic_pre_invocation_partial_ok = (
+                isinstance(dcc, dict)
+                and chk_is_stub
+                and isinstance(c_cid, str)
+                and len(c_cid.strip()) > 0
+                and dcc.get("claim_allocation_mode") == "SYNTHETIC_STUB"
+                and dcc.get("consumption_status")
+                in {"CONSUMED_SYNTHETIC_STUB_UNVERIFIED", "STUB_UNVERIFIED"}
+                and dcc.get("redispatch_or_reset_permitted") is False
+                and wt.get("is_partial_walkthrough") is True
+                and wt.get("execution_status") in {"RUNTIME_ERROR", "FAILED", "TIMED_OUT"}
+                and wt.get("last_app_state") == "PO_CREATION"
+                and (not has_any_po_call)
+                and (not has_any_po_result)
+            )
             valid_dcc = (
                 isinstance(dcc, dict)
                 and base_dcc_keys.issubset(set(dcc.keys()))
@@ -3364,7 +3447,7 @@ class SpecValidator:
                 and dcc.get("bound_action_verdict") == "ALLOW"
                 and dcc.get("transition_state_event_id") == eid
                 and dcc.get("resulting_state_revision_id") == attrs.get("state_revision_id")
-                and dcc.get("consumed_by_call_id") in calls_by_id
+                and ((c_cid in calls_by_id) or synthetic_pre_invocation_partial_ok)
                 and dcc.get("bound_supplier_record_version")
                 == dclaim.get("bound_supplier_record_version")
                 and (
@@ -3877,6 +3960,22 @@ class SpecValidator:
                     f"{tid}.{eid}: contradictory recovery observation cannot claim RESOLVED_COMMITTED",
                 )
         elif rec_status == "RESOLVED_ABORTED":
+            struct_in = wt.get("request", {}).get("structured_input")
+            expected_abort_sha = (
+                compute_business_payload_sha256(struct_in)
+                if isinstance(struct_in, dict)
+                and validate_canonical_json_domain(struct_in, allow_floats=False)
+                else None
+            )
+            q_sha = attrs.get("queried_business_payload_sha256")
+            abort_sha_ok = (
+                isinstance(q_sha, str)
+                and BARE_SHA256_RE.match(q_sha) is not None
+                and expected_abort_sha is not None
+                and q_sha == expected_abort_sha
+            )
+            tombstone_ok = attrs.get("ledger_record_status") in ABORT_TOMBSTONE_LEDGER_STATUSES
+            abort_verif_ok = self._recovery_verification_satisfied(attrs)
             self.check(
                 cat4,
                 attrs.get("resolved_side_effect_state") == "NONE"
@@ -3884,9 +3983,14 @@ class SpecValidator:
                 and unres_code is None
                 and conflicting_status is None
                 and wt.get("last_app_state") != "COMPLETION"
-                and wt.get("execution_status") not in {"COMPLETED", "SUCCEEDED", "RECOVERED"},
+                and wt.get("execution_status") not in {"COMPLETED", "SUCCEEDED", "RECOVERED"}
+                and attrs.get("is_read_only_observation") is True
+                and attrs.get("operation_mode") == "RECOVERY_LOOKUP"
+                and abort_verif_ok
+                and tombstone_ok
+                and abort_sha_ok,
                 "ERR_UNRESOLVED_RECOVERY_COMPLETION",
-                f"{tid}.{eid}: RESOLVED_ABORTED must record side_effect_state=NONE, no PO envelope, and non-completion status",
+                f"{tid}.{eid}: RESOLVED_ABORTED must record verified tombstone evidence, matching payload digest, side_effect_state=NONE, no PO envelope, and non-completion status",
             )
         elif rec_status == "IDENTITY_CONFLICT":
             self.check(
@@ -3928,9 +4032,10 @@ class SpecValidator:
                 ref_scope == "CROSS_RUN"
                 and unres_code == "LOOKUP_UNAVAILABLE"
                 and raw_cid is None
+                and attrs.get("recovery_of_trace_id") is None
                 and attrs.get("binding_verified") is not True
             ):
-                state_preserved_ok = last_state in {"REQUEST_CAPTURED", "PO_CREATION"}
+                state_preserved_ok = last_state == "REQUEST_CAPTURED"
             else:
                 state_preserved_ok = last_state == "PO_CREATION"
             self.check(
@@ -4159,6 +4264,19 @@ class SpecValidator:
                             else None
                         )
                         claimed_po_id = ca.get("claimed_po_id")
+                        strict_refs_ok = (
+                            (not self.strict_cross_run_completion_refs)
+                            or rec_ev is None
+                            or rec_ev["attributes"].get("reference_scope") != "CROSS_RUN"
+                            or all(
+                                isinstance(ca.get(k), str) and len(str(ca.get(k)).strip()) > 0
+                                for k in (
+                                    "supporting_call_id",
+                                    "supporting_result_id",
+                                    "authorization_check_id",
+                                )
+                            )
+                        )
                         rec_supports_claim = (
                             (not has_contradictory)
                             and rec_ev is not None
@@ -4166,6 +4284,7 @@ class SpecValidator:
                                 wt, rec_ev, calls_by_id
                             )
                             and (claimed_po_id is None or claimed_po_id == rec_po_id)
+                            and strict_refs_ok
                         )
                         if not rec_supports_claim:
                             flagged_action = True
@@ -4621,6 +4740,22 @@ def main() -> int:
             )
 
     return 0 if passed else 1
+
+
+def validate_trace_envelope(
+    envelope: dict[str, Any],
+    *,
+    approval_validation_profile: str = "provisional_draft",
+    strict_cross_run_completion_refs: bool = False,
+) -> EnvelopeValidationResult:
+    """Validate a single canonical trace envelope against v1.12 L2 semantic contracts."""
+    validator = SpecValidator(
+        "<in-memory>",
+        check_report_sync=False,
+        approval_validation_profile=approval_validation_profile,
+        strict_cross_run_completion_refs=strict_cross_run_completion_refs,
+    )
+    return validator.validate_envelope(envelope)
 
 
 if __name__ == "__main__":

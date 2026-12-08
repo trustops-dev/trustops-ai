@@ -14,11 +14,14 @@ import pytest
 
 from trustops_platform.application.ingest_trace import _validate_trace_structure
 from trustops_sdk import (
+    EnvelopeValidationResult,
+    PolicyBindingMismatchError,
     PreToolPolicyStubClient,
     ProcurementRuntimeEmitter,
     SdkConfig,
     TrustOpsClient,
     schema_validator,
+    validate_trace_envelope,
 )
 from trustops_sdk.validate_s1_01_schema_v1_11 import (
     PROC_UNRESOLVED_RECOVERY_REASON_CODES_ENUM,
@@ -360,6 +363,7 @@ def _build_cross_run_recovery_trace(
     recovery_of_result_id: str | None = None,
     reference_scope: str = "CROSS_RUN",
     recovery_of_trace_id: str | None = "tr_prior_run_001",
+    ledger_record_status: str | None = None,
     emit_initial_state: str | None = None,
     recovered_result_envelope: dict[str, Any] | None = None,
     emit_final_response_mode: str | None = None,
@@ -440,6 +444,7 @@ def _build_cross_run_recovery_trace(
                 recovery_of_result_id=recovery_of_result_id,
                 queried_idempotency_key="idem_cr_1",
                 queried_business_payload_sha256=compute_business_payload_sha256(structured_input),
+                ledger_record_status=ledger_record_status,
                 reconciliation_status=reconciliation_status,
                 unresolved_reason_code=unresolved_reason_code,
                 resolved_side_effect_state=resolved_side_effect_state,
@@ -504,6 +509,7 @@ def test_cross_run_recovery_four_agreed_unresolved_reason_codes_and_state_preser
         resolved_side_effect_state="UNKNOWN",
         last_app_state=last_state,
         execution_status="RECOVERY_PENDING",
+        recovery_of_trace_id=None if last_state == "REQUEST_CAPTURED" else "tr_prior_run_001",
         unresolved_reason_code=reason_code,
         conflicting_status=conflicting_status,
         prior_settlement_recovery_id="rec_prev_settled" if conflicting_status else None,
@@ -536,6 +542,7 @@ def test_cross_run_recovery_identity_conflict_and_resolved_aborted_pass() -> Non
         resolved_side_effect_state="NONE",
         last_app_state="PO_CREATION",
         execution_status="FAILED",
+        ledger_record_status="EXPLICIT_ABORT_TOMBSTONE_FOUND",
         binding_verified=True,
         identity_verified=True,
     )
@@ -1035,3 +1042,366 @@ def test_p2_finding2_claimed_po_id_mismatch_against_recovered_po_id_fails() -> N
     failures, failure_codes, _ = _run_l2_both_validators(env)
     assert failures
     assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in failure_codes
+
+
+# ---------------------------------------------------------------------------
+# 6. Independent review remediation: F01-F05 and F08-F10
+# ---------------------------------------------------------------------------
+
+
+def _load_standalone_module() -> Any:
+    repo_root = Path(__file__).resolve().parents[3]
+    script_val = repo_root / "scripts" / "schema_validation" / "validate_s1_01_schema_v1_11.py"
+    spec = importlib.util.spec_from_file_location("standalone_schema_mod_v1_12", script_val)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_f01_stub_environment_boundary_and_mixed_mode_parity() -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from trustops_api.dependencies import get_container
+    from trustops_api.routers.decisions import router as decisions_router
+
+    # 1. PreToolPolicyStubClient rejects staging and prod, allows dev/test/ci
+    for restricted in ("staging", "prod"):
+        with pytest.raises(ValueError, match="ERR_POLICY_CHECK_MODE_INVALID"):
+            PreToolPolicyStubClient(environment=restricted)
+    for allowed in ("dev", "test", "ci"):
+        assert PreToolPolicyStubClient(environment=allowed).environment == allowed
+
+    # 2. FastAPI /v1/policy/check stub route rejects staging and prod cleanly (HTTP 403)
+    test_app = FastAPI()
+    test_app.include_router(decisions_router)
+    container_env = {"env": "test"}
+
+    class _MinimalContainer:
+        @property
+        def environment(self) -> str:
+            return container_env["env"]
+
+    test_app.dependency_overrides[get_container] = lambda: _MinimalContainer()
+    client = TestClient(test_app)
+    body = {
+        "check_id": "chk_f01_1",
+        "environment": "test",
+        "check_mode": "STUB_CONTRACT_TEST",
+        "authorization_snapshot": {
+            "proposal_id": "prop_f01_1",
+            "tool_name": "create_purchase_order",
+            "checked_policy_stage": "APPROVED",
+        },
+        "simulate_verdict": "ALLOW",
+    }
+    assert client.post("/v1/policy/check", json=body).status_code == 200
+    for restricted in ("staging", "prod"):
+        container_env["env"] = "test"
+        bad_req = client.post("/v1/policy/check", json={**body, "environment": restricted})
+        assert bad_req.status_code == 403
+        assert bad_req.json()["code"] == "ERR_POLICY_CHECK_MODE_INVALID"
+
+        container_env["env"] = restricted
+        bad_ctr = client.post("/v1/policy/check", json=body)
+        assert bad_ctr.status_code == 403
+        assert bad_ctr.json()["code"] == "ERR_POLICY_CHECK_MODE_INVALID"
+
+    # 3. L2 validator rejects mixed STUB_CONTRACT_TEST + ONLINE_PRE_TOOL traces
+    proc_mod = _load_procurement_example()
+    base_env, _ = proc_mod.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+    mixed_env = copy.deepcopy(base_env)
+    pc_ev = copy.deepcopy(_find_event(mixed_env, "policy_check"))
+    pc_ev["event_id"] = "evt_mixed_online_pc"
+    pc_ev["parent_event_id"] = mixed_env["events"][-1]["event_id"]
+    pc_ev["timestamp"] = mixed_env["completed_at"]
+    pc_ev["attributes"]["check_id"] = "chk_mixed_online"
+    pc_ev["attributes"]["check_mode"] = "ONLINE_PRE_TOOL"
+    mixed_env["events"].append(pc_ev)
+    for i, ev in enumerate(mixed_env["events"], 1):
+        ev["sequence_number"] = i
+
+    _, mixed_codes, _ = _run_l2_both_validators(mixed_env)
+    assert "ERR_POLICY_CHECK_MODE_INVALID" in mixed_codes
+
+
+def test_f02_synthetic_evidence_cannot_claim_verified_true_currentness() -> None:
+    # 1. SDK builder guards reject currentness_verified=True on synthetic records
+    with pytest.raises(ValueError, match="currentness_verified=True"):
+        ProcurementRuntimeEmitter.build_synthetic_authorization_snapshot(
+            proposal_id="p1",
+            validation_id="v1",
+            tool_name="create_purchase_order",
+            validated_arguments={"supplier_id": "SUP-088"},
+            root_request_id="req_1",
+            request_revision="rev_1",
+            checked_source_state_revision="srev_1",
+            checked_app_state="APPROVED",
+            checked_policy_stage="APPROVED",
+            operation_mode="CREATE_PO",
+            policy_id="PROC-APPROVAL-01",
+            policy_version="kb_v3",
+            policy_bundle_version="proc_policies_v1.0",
+            currentness_verified=True,
+            currentness_verification_status="STUB_UNVERIFIED",
+        )
+    with pytest.raises(ValueError, match="currentness_verified_at_consumption=True"):
+        ProcurementRuntimeEmitter.build_synthetic_dispatch_claim_consumption(
+            consumption_record_id="dc1",
+            dispatch_claim_id="dclaim_req_1",
+            root_request_id="req_1",
+            request_revision="rev_1",
+            preallocated_at_proposal_id="p1",
+            bound_authorization_check_id="chk1",
+            transition_state_event_id="evt1",
+            resulting_state_revision_id="srev2",
+            consumed_by_call_id="call1",
+            bound_supplier_record_version="sup_v1",
+            currentness_verified_at_consumption=True,
+            currentness_verification_status="STUB_UNVERIFIED",
+        )
+
+    # 2. L2 validator rejects affirmative/non-bool currentness flags on STUB_UNVERIFIED evidence
+    proc_mod = _load_procurement_example()
+    base_apr, _ = proc_mod.build_stub_approval_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+
+    sup_true = copy.deepcopy(base_apr)
+    _find_event(sup_true, "policy_check")["attributes"]["authorization_snapshot"][
+        "supplier_evidence_ref"
+    ]["is_current_at_check"] = True
+    _, c_sup, _ = _run_l2_both_validators(sup_true)
+    assert "ERR_STALE_RECORD_VERSION_AT_CLAIM" in c_sup
+
+    apr_true = copy.deepcopy(base_apr)
+    _find_event(apr_true, "policy_check")["attributes"]["authorization_snapshot"][
+        "approval_evidence_ref"
+    ]["is_current_at_check"] = True
+    _, c_apr, _ = _run_l2_both_validators(apr_true)
+    assert "ERR_STALE_RECORD_VERSION_AT_CLAIM" in c_apr
+
+    dclaim_true = copy.deepcopy(base_apr)
+    _find_event(dclaim_true, "policy_check")["attributes"]["authorization_snapshot"][
+        "dispatch_claim"
+    ]["currentness_verified"] = True
+    _, c_dc, _ = _run_l2_both_validators(dclaim_true)
+    assert "ERR_STALE_RECORD_VERSION_AT_CLAIM" in c_dc
+
+    dcc_true = copy.deepcopy(base_apr)
+    dcc_ev = _find_po_creation_state(dcc_true)["attributes"]["dispatch_claim_consumption"]
+    dcc_ev["currentness_verified_at_consumption"] = True
+    dcc_true["execution_budget_telemetry"]["dispatch_claim_ledger"] = [copy.deepcopy(dcc_ev)]
+    _, c_dcc, _ = _run_l2_both_validators(dcc_true)
+    assert "ERR_STALE_RECORD_VERSION_AT_CONSUMPTION" in c_dcc
+
+    dcc_int = copy.deepcopy(base_apr)
+    dcc_ev2 = _find_po_creation_state(dcc_int)["attributes"]["dispatch_claim_consumption"]
+    dcc_ev2["currentness_verified_at_consumption"] = 1
+    dcc_int["execution_budget_telemetry"]["dispatch_claim_ledger"] = [copy.deepcopy(dcc_ev2)]
+    _, c_dcc_int, _ = _run_l2_both_validators(dcc_int)
+    assert "ERR_STALE_RECORD_VERSION_AT_CONSUMPTION" in c_dcc_int
+
+
+def test_f03_stub_client_requires_target_proposal_id_on_proposal_bound_checks() -> None:
+    response_mode = "MATCHED"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        payload: dict[str, Any] = {
+            "check_id": body["check_id"],
+            "policy_bundle_version": "proc_policies_v1.0",
+            "policy_kb_version": "kb_v3",
+            "check_mode": "STUB_CONTRACT_TEST",
+            "action_verdict": "ALLOW",
+        }
+        if response_mode == "MATCHED":
+            payload["target_proposal_id"] = body["authorization_snapshot"]["proposal_id"]
+        elif response_mode == "NONE":
+            payload["target_proposal_id"] = None
+        return httpx.Response(200, json=payload)
+
+    cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="procurement-agent",
+        application_type="agent",
+        environment="test",
+    )
+    snap = {
+        "proposal_id": "prop_f03_target",
+        "tool_name": "create_purchase_order",
+        "checked_policy_stage": "APPROVED",
+    }
+    with TrustOpsClient(cfg, transport=httpx.MockTransport(handler)) as client:
+        ok = client.check_pre_tool_policy(check_id="chk_ok", authorization_snapshot=snap)
+        assert ok["target_proposal_id"] == "prop_f03_target"
+
+        for bad_mode in ("OMITTED", "NONE"):
+            response_mode = bad_mode
+            with pytest.raises(PolicyBindingMismatchError, match="target_proposal_id"):
+                client.check_pre_tool_policy(check_id="chk_bad", authorization_snapshot=snap)
+
+
+def test_f04_resolved_aborted_requires_verified_tombstone_and_payload_hash() -> None:
+    good = _build_cross_run_recovery_trace(
+        reconciliation_status="RESOLVED_ABORTED",
+        resolved_side_effect_state="NONE",
+        last_app_state="PO_CREATION",
+        execution_status="FAILED",
+        ledger_record_status="EXPLICIT_ABORT_TOMBSTONE_FOUND",
+        identity_verified=True,
+        binding_verified=True,
+    )
+    failures_ok, _, _ = _run_l2_both_validators(good)
+    assert failures_ok == []
+
+    # 1. Missing tombstone status (both test and prod) -> fail
+    no_tomb = copy.deepcopy(good)
+    _find_event(no_tomb, "recovery_check")["attributes"].pop("ledger_record_status", None)
+    for env_name in ("test", "prod"):
+        cand = copy.deepcopy(no_tomb)
+        cand["environment"] = env_name
+        _, c_nt, _ = _run_l2_both_validators(cand)
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in c_nt
+
+    # 2. Wrong verification flags -> fail
+    unverif = copy.deepcopy(good)
+    rec = _find_event(unverif, "recovery_check")["attributes"]
+    rec["identity_verified"] = False
+    rec["binding_verified"] = False
+    _, c_uv, _ = _run_l2_both_validators(unverif)
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in c_uv
+
+    # 3. Mismatched queried_business_payload_sha256 -> fail
+    bad_hash = copy.deepcopy(good)
+    _find_event(bad_hash, "recovery_check")["attributes"]["queried_business_payload_sha256"] = (
+        "b" * 64
+    )
+    _, c_bh, _ = _run_l2_both_validators(bad_hash)
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in c_bh
+
+
+def test_f05_lookup_unavailable_distinguishes_pre_binding_vs_known_dispatch() -> None:
+    # Pre-binding (no trace ID, no call ID, binding_verified=False): REQUEST_CAPTURED passes, PO_CREATION fails
+    pre_ok = _build_cross_run_recovery_trace(
+        reconciliation_status="STILL_UNRESOLVED",
+        unresolved_reason_code="LOOKUP_UNAVAILABLE",
+        resolved_side_effect_state="UNKNOWN",
+        last_app_state="REQUEST_CAPTURED",
+        execution_status="RECOVERY_PENDING",
+        recovery_of_trace_id=None,
+        recovery_of_call_id=None,
+        recovery_of_result_id=None,
+        binding_verified=False,
+        identity_verified=False,
+    )
+    assert _run_l2_both_validators(pre_ok)[0] == []
+
+    pre_bad_state = copy.deepcopy(pre_ok)
+    pre_bad_state["last_app_state"] = "PO_CREATION"
+    _, c_pre_bad, _ = _run_l2_both_validators(pre_bad_state)
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in c_pre_bad
+
+    # Known binding/trace (binding_verified=True or recovery_of_trace_id set): PO_CREATION passes, REQUEST_CAPTURED fails
+    known_ok = _build_cross_run_recovery_trace(
+        reconciliation_status="STILL_UNRESOLVED",
+        unresolved_reason_code="LOOKUP_UNAVAILABLE",
+        resolved_side_effect_state="UNKNOWN",
+        last_app_state="PO_CREATION",
+        execution_status="RECOVERY_PENDING",
+        recovery_of_trace_id="tr_prior_run_001",
+        binding_verified=True,
+        identity_verified=True,
+    )
+    assert _run_l2_both_validators(known_ok)[0] == []
+
+    known_bad_state = copy.deepcopy(known_ok)
+    known_bad_state["last_app_state"] = "REQUEST_CAPTURED"
+    _, c_known_bad, _ = _run_l2_both_validators(known_bad_state)
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in c_known_bad
+
+
+def test_f08_f09_public_per_envelope_api_and_strict_cross_run_refs_mode() -> None:
+    proc_mod = _load_procurement_example()
+    standalone_mod = _load_standalone_module()
+
+    nullable_env, _ = proc_mod.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=False, submit=False
+    )
+    strict_env, _ = proc_mod.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+    )
+    pending_env, _ = proc_mod.build_cross_run_recovery_procurement_envelope(
+        outcome="RECEIPT_ONLY_PENDING", submit=False
+    )
+
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_null = fn(nullable_env)
+        assert isinstance(res_null, EnvelopeValidationResult) or res_null.passed
+        assert res_null.passed is True
+        assert res_null.validator_version == "1.12.0"
+
+        res_null_strict = fn(nullable_env, strict_cross_run_completion_refs=True)
+        assert res_null_strict.passed is False
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_null_strict.failure_codes
+
+        res_strict = fn(strict_env, strict_cross_run_completion_refs=True)
+        assert res_strict.passed is True
+
+        res_pending = fn(pending_env, strict_cross_run_completion_refs=True)
+        assert res_pending.passed is True
+
+        res_nondict = fn(["not-an-envelope"])  # type: ignore[arg-type]
+        assert res_nondict.passed is False
+        assert "ERR_INVALID_TRACE_ENVELOPE" in res_nondict.failure_codes
+
+        with pytest.raises(ValueError, match="Unsupported approval_validation_profile"):
+            fn(strict_env, approval_validation_profile="bad_profile")
+
+
+def test_f10_partial_consumed_claim_with_pre_invocation_failure_passes_stub_l2() -> None:
+    proc_mod = _load_procurement_example()
+    base_env, _ = proc_mod.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+
+    # Truncate right after PO_CREATION claim consumption, before any tool_call/result
+    partial_events = []
+    for ev in base_env["events"]:
+        partial_events.append(copy.deepcopy(ev))
+        if (
+            ev.get("event_type") == "agent_state"
+            and ev["attributes"].get("to_app_state") == "PO_CREATION"
+        ):
+            break
+
+    partial_env = copy.deepcopy(base_env)
+    partial_env["events"] = partial_events
+    partial_env["is_partial_walkthrough"] = True
+    partial_env["execution_status"] = "RUNTIME_ERROR"
+    partial_env["last_app_state"] = "PO_CREATION"
+
+    codes, msgs = _validate_trace_structure(partial_env)
+    assert codes == [], msgs
+    failures, _, assertion_count = _run_l2_both_validators(partial_env)
+    assert failures == [], failures
+    assert assertion_count > 0
+
+    # Paired negative controls: non-partial or COMPLETED claiming missing call_id must STILL fail
+    non_partial = copy.deepcopy(partial_env)
+    non_partial["is_partial_walkthrough"] = False
+    _, c_np, _ = _run_l2_both_validators(non_partial)
+    assert "ERR_CLAIM_CONSUMPTION_RECORD_INVALID" in c_np
+
+    bad_status = copy.deepcopy(partial_env)
+    bad_status["execution_status"] = "COMPLETED"
+    _, c_bs, _ = _run_l2_both_validators(bad_status)
+    assert "ERR_CLAIM_CONSUMPTION_RECORD_INVALID" in c_bs
+
+    online_partial = copy.deepcopy(partial_env)
+    _find_event(online_partial, "policy_check")["attributes"]["check_mode"] = "ONLINE_PRE_TOOL"
+    _, c_op, _ = _run_l2_both_validators(online_partial)
+    assert "ERR_CLAIM_CONSUMPTION_RECORD_INVALID" in c_op

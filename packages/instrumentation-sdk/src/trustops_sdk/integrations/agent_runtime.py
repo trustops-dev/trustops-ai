@@ -88,6 +88,15 @@ class ProcurementRuntimeEmitter:
         """Build a canonical 20-key authorization_snapshot for STUB_CONTRACT_TEST runs."""
         dispatch_claim: dict[str, Any] | None = None
         if tool_name == "create_purchase_order":
+            is_synthetic_claim = (
+                currentness_verification_status == "STUB_UNVERIFIED"
+                or claim_allocation_mode == "SYNTHETIC_STUB"
+                or claim_status_at_check in {"STUB_UNVERIFIED", "SYNTHETIC_PREALLOCATED_UNVERIFIED"}
+            )
+            if is_synthetic_claim and currentness_verified is True:
+                raise ValueError(
+                    "Synthetic/STUB_UNVERIFIED dispatch_claim cannot assert currentness_verified=True."
+                )
             resolved_sup_ver = (
                 bound_supplier_record_version
                 if bound_supplier_record_version is not None
@@ -163,6 +172,15 @@ class ProcurementRuntimeEmitter:
         stale_reason_code: str | None = None,
     ) -> dict[str, Any]:
         """Build a canonical synthetic dispatch_claim_consumption record for STUB_CONTRACT_TEST."""
+        is_synthetic_cons = (
+            currentness_verification_status == "STUB_UNVERIFIED"
+            or claim_allocation_mode == "SYNTHETIC_STUB"
+            or consumption_status in {"CONSUMED_SYNTHETIC_STUB_UNVERIFIED", "STUB_UNVERIFIED"}
+        )
+        if is_synthetic_cons and currentness_verified_at_consumption is True:
+            raise ValueError(
+                "Synthetic/STUB_UNVERIFIED dispatch_claim_consumption cannot assert currentness_verified_at_consumption=True."
+            )
         return {
             "consumption_record_id": consumption_record_id,
             "dispatch_claim_id": dispatch_claim_id,

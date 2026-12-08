@@ -14,6 +14,7 @@ from trustops_sdk.trustops_sdk import PreToolPolicyStubClient
 
 router = APIRouter(prefix="/v1/policy", tags=["policy-stub"])
 
+_STUB_ALLOWED_ENVIRONMENTS = frozenset({"dev", "test", "ci"})
 _STUB_NOTICE = (
     "STUB_CONTRACT_TEST only (Week 3 transport contract); "
     "NOT Mohamed's Week 6 ONLINE_PRE_TOOL governance engine."
@@ -28,15 +29,21 @@ def pre_tool_policy_check(
     """
     Week 3 Pre-Tool Policy Contract Test Stub (`SA-07`).
 
-    Strictly forbidden in `environment == 'prod'` and explicitly stamped
-    `check_mode = 'STUB_CONTRACT_TEST'`.
+    Strictly permitted only in `dev`, `test`, and `ci` (forbidden in `staging` and `prod`)
+    and explicitly stamped `check_mode = 'STUB_CONTRACT_TEST'`.
     """
-    if body.environment == "prod" or container.environment == "prod":
+    if (
+        body.environment not in _STUB_ALLOWED_ENVIRONMENTS
+        or container.environment not in _STUB_ALLOWED_ENVIRONMENTS
+    ):
         return JSONResponse(
             status_code=403,
             content={
                 "code": "ERR_POLICY_CHECK_MODE_INVALID",
-                "detail": "STUB_CONTRACT_TEST pre-tool stub is strictly forbidden in prod.",
+                "detail": (
+                    "STUB_CONTRACT_TEST pre-tool stub is only permitted in "
+                    "dev/test/ci environments (forbidden in staging and prod)."
+                ),
             },
         )
     if body.check_mode != "STUB_CONTRACT_TEST":

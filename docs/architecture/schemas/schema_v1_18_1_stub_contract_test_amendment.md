@@ -11,29 +11,32 @@
 
 ## 1. Synthetic Evidence & Claim Representation (`STUB_CONTRACT_TEST` Only)
 
-### 1.1 Scoped Contract-Test Eligibility
-Scoped synthetic L2 rules apply **only** when ALL of the following hold:
+### 1.1 Scoped Contract-Test Eligibility & Environment Parity (`F01`)
+Scoped synthetic L2 rules apply **only** when ALL of the following hold across the entire trace:
 1. `trace.environment` is in `{"dev", "test", "ci"}` (never `"staging"` or `"prod"`).
-2. No `policy_check` event in the trace has `check_mode == "ONLINE_PRE_TOOL"`.
-3. Either at least one `policy_check` event carries `check_mode == "STUB_CONTRACT_TEST"`, or (for pre-check approval/recovery traces without a `policy_check`) `metadata_availability` / `approval.trusted_source.verification_method` explicitly declares `STUB_CONTRACT_TEST` / `STUB_UNVERIFIED` scope.
+2. No `policy_check` event in the trace has `check_mode == "ONLINE_PRE_TOOL"` (mixed `ONLINE_PRE_TOOL` + `STUB_CONTRACT_TEST` traces fail closed with `ERR_POLICY_CHECK_MODE_INVALID`).
+3. Either every `policy_check` event carries `check_mode == "STUB_CONTRACT_TEST"`, or (for pre-check approval/recovery traces without a `policy_check`) `metadata_availability` / `approval.trusted_source.verification_method` explicitly declares `STUB_CONTRACT_TEST` / `STUB_UNVERIFIED` scope.
+4. Both `TrustOpsClient.check_pre_tool_policy(...)` / `PreToolPolicyStubClient` and the FastAPI stub route `POST /v1/policy/check` enforce the same `{"dev", "test", "ci"}` allowlist (rejecting `"staging"` and `"prod"` with HTTP `403 ERR_POLICY_CHECK_MODE_INVALID` / `PolicyBindingMismatchError`).
+5. **Proposal Target Binding (`F03`):** `TrustOpsClient.check_pre_tool_policy(...)` unconditionally requires `result["target_proposal_id"] == authorization_snapshot["proposal_id"]` when `proposal_id` is in the snapshot.
 
-### 1.2 `STUB_UNVERIFIED` & Explicitly Unverified Currentness
+### 1.2 `STUB_UNVERIFIED` & Explicitly Unverified Currentness (`F02`)
 - **`authorization_snapshot.supplier_evidence_ref`:**
-  - Under `STUB_CONTRACT_TEST`, may carry `currentness_verification_status: "STUB_UNVERIFIED"` with `is_current_at_check: null` (or `false`) when no live authoritative re-query was performed.
+  - Under `STUB_CONTRACT_TEST`, may carry `currentness_verification_status: "STUB_UNVERIFIED"` with `is_current_at_check: null` or `false` **only** (asserting `true` or non-boolean values fails closed with `ERR_STALE_RECORD_VERSION_AT_CLAIM`).
   - If `latest_observed_supplier_record_version` is non-null and differs from `supplier_record_version`, validation still fails closed with `ERR_STALE_RECORD_VERSION_AT_CLAIM`.
 - **`authorization_snapshot.approval_evidence_ref`:**
-  - Under `STUB_CONTRACT_TEST`, may carry `currentness_verification_status: "STUB_UNVERIFIED"` with `is_current_at_check: null` (or `false`) and nullable `latest_observed_approval_record_version` / `latest_observed_decision_record_seq`.
+  - Under `STUB_CONTRACT_TEST`, may carry `currentness_verification_status: "STUB_UNVERIFIED"` with `is_current_at_check: null` or `false` **only** (never `true`) and nullable `latest_observed_approval_record_version` / `latest_observed_decision_record_seq`.
   - Observed mismatches, superseded sequences, and `A1`–`A5` violations remain strictly rejected.
 - **`authorization_snapshot.dispatch_claim`:**
   - `claim_status_at_check` accepts `CLAIM_STATUS_AT_CHECK_STUB_ENUM`: `"AVAILABLE_AT_CHECK"`, `"AVAILABLE_CLAIMED_ON_ALLOW"`, `"NOT_CLAIMED_BLOCKED"`, `"STUB_UNVERIFIED"`, `"SYNTHETIC_PREALLOCATED_UNVERIFIED"`.
   - Optional `claim_allocation_mode`: `"SYNTHETIC_STUB"` | `"DURABLE_ATOMIC"`.
   - Optional `currentness_verification_status`: `"VERIFIED"` | `"STUB_UNVERIFIED"`.
-  - `currentness_verified` may be `null` or `false` **only** when `STUB_UNVERIFIED` / `SYNTHETIC_STUB` is explicitly declared.
+  - `currentness_verified` MUST be `null` or `false` (never `true`) whenever `STUB_UNVERIFIED`, `SYNTHETIC_PREALLOCATED_UNVERIFIED`, or `SYNTHETIC_STUB` is declared (`ProcurementRuntimeEmitter.build_synthetic_authorization_snapshot(...)` also guards against `currentness_verified=True`).
 - **`dispatch_claim_consumption` (on `PO_CREATION` `agent_state` & `execution_budget_telemetry.dispatch_claim_ledger`):**
   - `consumption_status` accepts `CONSUMPTION_STATUS_STUB_ENUM`: `"CONSUMED_SINGLE_USE_LOCKED"`, `"CONSUMED_SYNTHETIC_STUB_UNVERIFIED"`, `"STUB_UNVERIFIED"`.
   - Optional `claim_allocation_mode` (`"SYNTHETIC_STUB"` | `"DURABLE_ATOMIC"`) and `currentness_verification_status` (`"VERIFIED"` | `"STUB_UNVERIFIED"`).
-  - `currentness_verified_at_consumption` may be `null` or `false` **only** when `STUB_UNVERIFIED` / `SYNTHETIC_STUB` is explicitly declared; unobserved `observed_*_at_consumption` fields may be `null`, while any conflicting non-null observed value fails with `ERR_STALE_RECORD_VERSION_AT_CONSUMPTION`.
+  - `currentness_verified_at_consumption` MUST be `null` or `false` (never `true`) whenever `STUB_UNVERIFIED`, `CONSUMED_SYNTHETIC_STUB_UNVERIFIED`, or `SYNTHETIC_STUB` is declared; unobserved `observed_*_at_consumption` fields may be `null`, while any conflicting non-null observed value fails with `ERR_STALE_RECORD_VERSION_AT_CONSUMPTION`.
   - `redispatch_or_reset_permitted` MUST ALWAYS remain `false`.
+  - **Truthful Partial Consumed-Claim Traces Before Pre-Invocation Failure (`F10`):** When a `STUB_CONTRACT_TEST` trace consumes a `SYNTHETIC_STUB` claim at `PO_CREATION` and then aborts before invoking `create_purchase_order` (zero `create_purchase_order` `tool_call` or `tool_result` events), L2 accepts the reserved `consumed_by_call_id` string **only** when `is_partial_walkthrough == true`, `execution_status in {"RUNTIME_ERROR", "FAILED", "TIMED_OUT"}`, `last_app_state == "PO_CREATION"`, `redispatch_or_reset_permitted == false`, and `claim_allocation_mode == "SYNTHETIC_STUB"` (**scoped to Week 3 synthetic partial traces; durable `OD-12` semantics require joint confirmation with Mohamed**).
 
 ### 1.3 Preservation of Operative `ONLINE_PRE_TOOL` Requirements
 Under `check_mode == "ONLINE_PRE_TOOL"` (or in `"staging"` / `"prod"`):
@@ -86,9 +89,10 @@ When `reconciliation_status == "STILL_UNRESOLVED"`, `unresolved_reason_code` MUS
 
 Invalid or missing `unresolved_reason_code` on `STILL_UNRESOLVED` (or non-null `unresolved_reason_code` on `RESOLVED_COMMITTED` / `RESOLVED_ABORTED`) fails with `ERR_UNRESOLVED_REASON_CODE_INVALID`.
 
-### 3.3 Preservation of Actual Last Observed Application State & Contradictory Observations
+### 3.3 Preservation of Actual Last Observed Application State, Abort Settlement & Contradictions (`F04`, `F05`)
 - `STILL_UNRESOLVED` recovery MUST preserve `execution_status == "RECOVERY_PENDING"`, `resolved_side_effect_state == "UNKNOWN"`, `recovered_result_envelope == null`, and `last_app_state != "COMPLETION"`.
-- Rather than hardcoding `PO_CREATION`, `last_app_state` MUST match the actual last observed accepted `agent_state` in the trace (or, in a recovery-only `CROSS_RUN` trace with no `agent_state` events, `"REQUEST_CAPTURED"` when `LOOKUP_UNAVAILABLE` occurs with no prior dispatch/binding, and `"PO_CREATION"` when a prior dispatch/binding is known).
+- Rather than hardcoding `PO_CREATION`, `last_app_state` MUST match the actual last observed accepted `agent_state` in the trace (or, in a recovery-only `CROSS_RUN` trace with no `agent_state` events: `"REQUEST_CAPTURED"` when `LOOKUP_UNAVAILABLE` occurs with `recovery_of_call_id == null`, `recovery_of_trace_id == null`, and `binding_verified != true`; `"PO_CREATION"` when a prior trace/dispatch/binding is known).
+- `RESOLVED_ABORTED` (`F04`, `OD-12-OUTCOME`): MUST record verified flags (`identity_verified == true` and `binding_verified == true` when `CROSS_RUN` or flag-bearing), explicit abort tombstone evidence (`ledger_record_status in {"EXPLICIT_ABORT_TOMBSTONE_FOUND", "ABORTED_TOMBSTONE_FOUND"}`), valid `queried_business_payload_sha256` matching `request.structured_input`, `is_read_only_observation == true`, `operation_mode == "RECOVERY_LOOKUP"`, `resolved_side_effect_state == "NONE"`, `recovered_result_envelope == null`, and non-completion status (`ERR_UNRESOLVED_RECOVERY_COMPLETION`).
 - `IDENTITY_CONFLICT` preserves `execution_status == "BLOCKED"`, non-`COMPLETION` `last_app_state`, and `recovered_result_envelope == null`.
 - Contradictory recovery observations preserve `conflicting_status` (e.g., `"RESOLVED_COMMITTED"` or `"RESOLVED_ABORTED"`), optional `prior_settlement_recovery_id`, `identity_verified`, and `binding_verified`, while rejecting any `COMPLETION` transition or `ACTION_CONFIRMATION` / `CREATE_PO` `claimed_actions` claim (`ERR_UNRESOLVED_RECOVERY_COMPLETION`).
 
@@ -99,3 +103,24 @@ To substantiate `RESOLVED_COMMITTED` and any recovery-backed `COMPLETION` transi
    - `queried_business_payload_sha256` MUST be a valid 64-hex SHA-256 digest matching `compute_business_payload_sha256(request.structured_input)` (and any in-trace `tool_call` digest).
    - `recovered_result_envelope` MUST have `status` in `{"CREATED", "ALREADY_EXISTS"}`, `error == null`, and `data` matching non-empty `po_id`, `request_revision`, `request_id` (mandatory on `CROSS_RUN` and whenever present in `data`), `supplier_id`, `quantity`, `total_amount`, `currency`, and optional `idempotency_key` / `item_description`.
    - Affirmative `identity_verified: true` / `binding_verified: true` flags never bypass these transaction-binding checks.
+3. **App-Level Strict Cross-Run Historical References & Joint Disposition (`F08`):**
+   - Passing `strict_cross_run_completion_refs=True` to `validate_trace_envelope(...)` (or `SpecValidator`) enforces non-empty `recovery_of_trace_id`, `recovery_of_call_id`, `recovery_of_result_id` on `CROSS_RUN` `RESOLVED_COMMITTED` and `supporting_call_id`, `supporting_result_id`, `authorization_check_id` on `final_response.claimed_actions[]` per the Procurement Increment 2D application specification (while keeping `strict_cross_run_completion_refs=False` as the shared schema default allowing receipt-only historical nulls when joint owners ratify).
+
+---
+
+## 4. Supported Per-Envelope L2 Validation API (`F09`) & Package Pinning (`F07`)
+
+- **Entry points:** `trustops_sdk.validate_trace_envelope(...)` and `scripts.schema_validation.validate_s1_01_schema_v1_11.validate_trace_envelope(...)` (returning frozen dataclass `EnvelopeValidationResult`), plus `SpecValidator.validate_envelope(envelope)`.
+- **Parameters:** `envelope: dict[str, Any]`, `approval_validation_profile: str = "provisional_draft"` (`"provisional_draft"` | `"base_only"`), `strict_cross_run_completion_refs: bool = False`.
+- **Return contract (`EnvelopeValidationResult`):** `passed: bool`, `validator_version: str`, `approval_validation_profile: str`, `strict_cross_run_completion_refs: bool`, `failure_codes: tuple[str, ...]`, `failures: tuple[dict[str, str], ...]`, `assertion_counts: dict[str, int]`, `total_assertions: int`.
+- **Usage:**
+  ```python
+  from trustops_sdk import validate_trace_envelope
+
+  result = validate_trace_envelope(
+      envelope,
+      approval_validation_profile="provisional_draft",
+      strict_cross_run_completion_refs=True,
+  )
+  assert result.passed, result.failures
+  ```
