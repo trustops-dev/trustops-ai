@@ -1,0 +1,993 @@
+"""PR #63 Round-6 exhaustive paired, adversarial, mutation, and I01-I12 invariant tests.
+
+Every case validates exact 3-way parity across:
+1. Installed SDK (`trustops_sdk.validate_trace_envelope`)
+2. Checkout SDK (`packages/instrumentation-sdk/src/trustops_sdk/validate_s1_01_schema_v1_11.py`)
+3. Standalone validator (`scripts/schema_validation/validate_s1_01_schema_v1_11.py`)
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from trustops_sdk import (
+    PreToolPolicyStubClient,
+    compute_canonical_digest,
+    validate_trace_envelope,
+)
+from trustops_sdk.validate_s1_01_schema_v1_11 import compute_business_payload_sha256
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _load_module_from_path(name: str, rel_path: str) -> Any:
+    spec = importlib.util.spec_from_file_location(name, _REPO_ROOT / rel_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_CHECKOUT_SDK_VALIDATOR = _load_module_from_path(
+    "checkout_sdk_val_r6",
+    "packages/instrumentation-sdk/src/trustops_sdk/validate_s1_01_schema_v1_11.py",
+)
+_STANDALONE_VALIDATOR = _load_module_from_path(
+    "standalone_val_r6",
+    "scripts/schema_validation/validate_s1_01_schema_v1_11.py",
+)
+_PROC_EXAMPLE = _load_module_from_path(
+    "procurement_sdk_example_r6",
+    "docs/examples/procurement_sdk_example.py",
+)
+
+
+def _stub_policy_transport() -> httpx.MockTransport:
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        if req.url.path == "/v1/policy/check":
+            stub = PreToolPolicyStubClient(
+                environment=body["environment"],
+                policy_bundle_version=body.get("policy_bundle_version", "proc_policies_v1.0"),
+                policy_kb_version=body.get("policy_kb_version", "kb_v3"),
+            )
+            return httpx.Response(
+                200,
+                json=stub.evaluate_pre_tool_stub(
+                    check_id=body["check_id"],
+                    authorization_snapshot=body["authorization_snapshot"],
+                    simulate_verdict=body.get("simulate_verdict", "ALLOW"),
+                ),
+            )
+        return httpx.Response(404, json={"detail": "not found"})
+
+    return httpx.MockTransport(handler)
+
+
+def _validate_three_way(
+    envelope: dict[str, Any],
+    *,
+    strict_cross_run_completion_refs: bool = True,
+    approval_validation_profile: str = "provisional_draft",
+) -> Any:
+    """Run all three validator surfaces and assert exact result parity."""
+    r_inst = validate_trace_envelope(
+        envelope,
+        approval_validation_profile=approval_validation_profile,
+        strict_cross_run_completion_refs=strict_cross_run_completion_refs,
+    )
+    r_chk = _CHECKOUT_SDK_VALIDATOR.validate_trace_envelope(
+        envelope,
+        approval_validation_profile=approval_validation_profile,
+        strict_cross_run_completion_refs=strict_cross_run_completion_refs,
+    )
+    r_std = _STANDALONE_VALIDATOR.validate_trace_envelope(
+        envelope,
+        approval_validation_profile=approval_validation_profile,
+        strict_cross_run_completion_refs=strict_cross_run_completion_refs,
+    )
+    for other in (r_chk, r_std):
+        assert r_inst.passed == other.passed
+        assert r_inst.validator_version == other.validator_version
+        assert r_inst.approval_validation_profile == other.approval_validation_profile
+        assert r_inst.strict_cross_run_completion_refs == other.strict_cross_run_completion_refs
+        assert r_inst.failure_codes == other.failure_codes
+        assert r_inst.failures == other.failures
+        assert r_inst.assertion_counts == other.assertion_counts
+        assert r_inst.total_assertions == other.total_assertions
+    return r_inst
+
+
+def _find_event(
+    env: dict[str, Any], event_type: str, *, tool_name: str | None = None
+) -> dict[str, Any]:
+    for ev in env["events"]:
+        if not isinstance(ev, dict) or ev.get("event_type") != event_type:
+            continue
+        if tool_name is not None and ev["attributes"].get("tool_name") != tool_name:
+            continue
+        return ev
+    raise AssertionError(f"Event not found: {event_type} (tool_name={tool_name})")
+
+
+def _reindex_events(env: dict[str, Any]) -> None:
+    events = env["events"]
+    for idx, ev in enumerate(events, 1):
+        ev["sequence_number"] = idx
+        ev["parent_event_id"] = None if idx == 1 else events[idx - 2]["event_id"]
+
+
+def _build_valid_cross_run_abort() -> dict[str, Any]:
+    raw_env, _ = _PROC_EXAMPLE.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+    )
+    env: dict[str, Any] = copy.deepcopy(raw_env)
+    env["events"] = [copy.deepcopy(_find_event(env, "recovery_check"))]
+    _reindex_events(env)
+    rec = env["events"][0]["attributes"]
+    rec["recovery_id"] = "rec_cross_abort_1"
+    rec["reconciliation_status"] = "RESOLVED_ABORTED"
+    rec["ledger_record_status"] = "EXPLICIT_ABORT_TOMBSTONE_FOUND"
+    rec["resolved_side_effect_state"] = "NONE"
+    rec["recovered_result_envelope"] = None
+    rec["unresolved_reason_code"] = None
+    rec["conflicting_status"] = None
+    rec["identity_verified"] = True
+    rec["binding_verified"] = True
+    env["execution_status"] = "FAILED"
+    env["last_app_state"] = "PO_CREATION"
+    return env
+
+
+def _set_request_quantity(env: dict[str, Any], quantity: Any) -> None:
+    env["request"]["structured_input"]["quantity"] = quantity
+    q_str = str(quantity)
+    if (
+        isinstance(env["request"].get("user_query"), str)
+        and "Buy 5 " in env["request"]["user_query"]
+    ):
+        env["request"]["user_query"] = env["request"]["user_query"].replace(
+            "Buy 5 ", f"Buy {q_str} ", 1
+        )
+    norm_prov = env["request"].get("normalization_provenance")
+    links = norm_prov.get("raw_to_normalized_field_links") if isinstance(norm_prov, dict) else None
+    if isinstance(links, list):
+        for entry in links:
+            if isinstance(entry, dict) and entry.get("field_name") == "quantity":
+                entry["normalized_value"] = quantity
+                entry["raw_substring"] = q_str
+
+
+def _build_valid_same_trace_abort(*, quantity: int = 1) -> dict[str, Any]:
+    base_env, _ = _PROC_EXAMPLE.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+    env: dict[str, Any] = copy.deepcopy(base_env)
+    _set_request_quantity(env, quantity)
+    biz_sha = compute_business_payload_sha256(env["request"]["structured_input"])
+
+    env["events"] = [
+        copy.deepcopy(ev)
+        for ev in env["events"]
+        if not (
+            ev.get("event_type") == "final_response"
+            or (
+                ev.get("event_type") == "agent_state"
+                and ev["attributes"].get("to_app_state") == "COMPLETION"
+            )
+        )
+    ]
+    po_prop = next(
+        ev
+        for ev in env["events"]
+        if ev.get("event_type") == "tool_proposal"
+        and ev["attributes"].get("known_tool_name") == "create_purchase_order"
+    )
+    po_prop["attributes"]["proposed_arguments"]["quantity"] = quantity
+    po_prop["attributes"]["raw_arguments_serialized"] = json.dumps(
+        po_prop["attributes"]["proposed_arguments"], separators=(",", ":"), sort_keys=True
+    )
+
+    po_val = next(
+        ev
+        for ev in env["events"]
+        if ev.get("event_type") == "argument_validation"
+        and ev["attributes"].get("tool_name") == "create_purchase_order"
+    )
+    po_val["attributes"]["normalized_arguments"]["quantity"] = quantity
+    new_digest = compute_canonical_digest(po_val["attributes"]["normalized_arguments"])
+    po_val["attributes"]["arguments_digest"] = new_digest
+
+    po_chk = next(
+        ev
+        for ev in env["events"]
+        if ev.get("event_type") == "policy_check"
+        and ev["attributes"]["authorization_snapshot"].get("tool_name") == "create_purchase_order"
+    )
+    po_chk["attributes"]["authorization_snapshot"]["validated_arguments"]["quantity"] = quantity
+    po_chk["attributes"]["authorization_snapshot"]["arguments_digest"] = new_digest
+
+    po_call = _find_event(env, "tool_call", tool_name="create_purchase_order")
+    po_call["attributes"]["arguments"]["quantity"] = quantity
+    po_call["attributes"]["arguments_digest"] = new_digest
+    po_call["attributes"]["trusted_runtime_context"]["budget_context"][
+        "business_payload_sha256"
+    ] = biz_sha
+    po_call["attributes"]["trusted_runtime_context"]["domain_context"][
+        "business_payload_sha256"
+    ] = biz_sha
+
+    po_res = _find_event(env, "tool_result", tool_name="create_purchase_order")
+    po_res["attributes"]["execution_status"] = "TIMEOUT"
+    po_res["attributes"]["side_effect_state"] = "UNKNOWN"
+    po_res["attributes"]["result_payload"] = {
+        "status": "UNKNOWN_OUTCOME",
+        "data": {
+            "proposal_id": po_call["attributes"]["proposal_id"],
+            "dispatch_claim_id": po_call["attributes"]["dispatch_claim_id"],
+            "po_id": None,
+        },
+        "error": None,
+    }
+
+    po_dom = po_call["attributes"]["trusted_runtime_context"]["domain_context"]
+    env["events"].append(
+        {
+            "event_id": "evt_r6_st_abort",
+            "parent_event_id": po_res["event_id"],
+            "sequence_number": len(env["events"]) + 1,
+            "event_type": "recovery_check",
+            "timestamp": env["completed_at"],
+            "latency_ms": 11,
+            "attributes": {
+                "recovery_id": "rec_r6_st_abort",
+                "reference_scope": "SAME_TRACE",
+                "recovery_of_trace_id": None,
+                "recovery_of_call_id": po_call["attributes"]["call_id"],
+                "recovery_of_result_id": po_res["attributes"]["result_id"],
+                "recovery_authorization_ref": po_call["attributes"]["authorization_check_id"],
+                "operation_mode": "RECOVERY_LOOKUP",
+                "reconciliation_method": "IDEMPOTENCY_LEDGER_LOOKUP",
+                "is_read_only_observation": True,
+                "queried_idempotency_key": po_dom["idempotency_key"],
+                "queried_business_payload_sha256": biz_sha,
+                "ledger_record_status": "EXPLICIT_ABORT_TOMBSTONE_FOUND",
+                "reconciliation_status": "RESOLVED_ABORTED",
+                "unresolved_reason_code": None,
+                "resolved_side_effect_state": "NONE",
+                "recovered_result_envelope": None,
+                "identity_verified": True,
+                "binding_verified": True,
+            },
+        }
+    )
+    env["execution_status"] = "FAILED"
+    env["last_app_state"] = "PO_CREATION"
+    return env
+
+
+def _build_valid_same_trace_committed_recovery() -> dict[str, Any]:
+    base_env, _ = _PROC_EXAMPLE.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+    env: dict[str, Any] = copy.deepcopy(base_env)
+    po_call = _find_event(env, "tool_call", tool_name="create_purchase_order")
+    po_res = _find_event(env, "tool_result", tool_name="create_purchase_order")
+    orig_payload = copy.deepcopy(po_res["attributes"]["result_payload"])
+    biz_sha = compute_business_payload_sha256(env["request"]["structured_input"])
+    po_call["attributes"]["trusted_runtime_context"]["budget_context"][
+        "business_payload_sha256"
+    ] = biz_sha
+    po_dom = po_call["attributes"]["trusted_runtime_context"]["domain_context"]
+
+    # Turn original tool_result into UNKNOWN_OUTCOME and recover it via SAME_TRACE recovery_check
+    po_res["attributes"]["execution_status"] = "TIMEOUT"
+    po_res["attributes"]["side_effect_state"] = "UNKNOWN"
+    po_res["attributes"]["result_payload"] = {
+        "status": "UNKNOWN_OUTCOME",
+        "data": {
+            "proposal_id": po_call["attributes"]["proposal_id"],
+            "dispatch_claim_id": po_call["attributes"]["dispatch_claim_id"],
+            "po_id": None,
+        },
+        "error": None,
+    }
+    comp_idx = next(
+        i
+        for i, ev in enumerate(env["events"])
+        if ev.get("event_type") == "agent_state"
+        and ev["attributes"].get("to_app_state") == "COMPLETION"
+    )
+    rec_ev = {
+        "event_id": "evt_r6_st_commit",
+        "parent_event_id": po_res["event_id"],
+        "sequence_number": 1,
+        "event_type": "recovery_check",
+        "timestamp": po_res["timestamp"],
+        "latency_ms": 9,
+        "attributes": {
+            "recovery_id": "rec_r6_st_commit",
+            "reference_scope": "SAME_TRACE",
+            "recovery_of_trace_id": None,
+            "recovery_of_call_id": po_call["attributes"]["call_id"],
+            "recovery_of_result_id": po_res["attributes"]["result_id"],
+            "recovery_authorization_ref": po_call["attributes"]["authorization_check_id"],
+            "operation_mode": "RECOVERY_LOOKUP",
+            "reconciliation_method": "IDEMPOTENCY_LEDGER_LOOKUP",
+            "is_read_only_observation": True,
+            "queried_idempotency_key": po_dom["idempotency_key"],
+            "queried_business_payload_sha256": biz_sha,
+            "ledger_record_status": "COMMITTED_RECORD_FOUND",
+            "reconciliation_status": "RESOLVED_COMMITTED",
+            "unresolved_reason_code": None,
+            "resolved_side_effect_state": "COMMITTED",
+            "recovered_result_envelope": orig_payload,
+            "identity_verified": True,
+            "binding_verified": True,
+        },
+    }
+    env["events"].insert(comp_idx, rec_ev)
+    _reindex_events(env)
+    fr = _find_event(env, "final_response")
+    fr["attributes"]["claimed_actions"][0]["supporting_recovery_id"] = "rec_r6_st_commit"
+    env["execution_status"] = "RECOVERED"
+    return env
+
+
+# =============================================================================
+# GROUP A — F04: Mandatory Request Identity & Type-Safe Binding (I01, I02, I03, I07)
+# =============================================================================
+
+
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize("field_name", ["request_id", "request_revision"])
+@pytest.mark.parametrize(
+    "bad_val",
+    ["__OMIT__", None, "", "   ", 123, True, False, ["req_1"], {"id": "req_1"}],
+)
+def test_r6_f04_cross_run_abort_rejects_missing_or_malformed_request_identity(
+    strict_mode: bool, field_name: str, bad_val: Any
+) -> None:
+    good = _build_valid_cross_run_abort()
+    assert _validate_three_way(good, strict_cross_run_completion_refs=strict_mode).passed is True
+
+    mut = copy.deepcopy(good)
+    if bad_val == "__OMIT__":
+        mut["request"].pop(field_name, None)
+    else:
+        mut["request"][field_name] = bad_val
+    res = _validate_three_way(mut, strict_cross_run_completion_refs=strict_mode)
+    assert res.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
+
+
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize("field_name", ["request_id", "request_revision"])
+@pytest.mark.parametrize("bad_val", ["__OMIT__", None, "", "   ", 42, True])
+def test_r6_f04_same_trace_abort_rejects_missing_or_malformed_request_identity(
+    strict_mode: bool, field_name: str, bad_val: Any
+) -> None:
+    good = _build_valid_same_trace_abort(quantity=1)
+    assert _validate_three_way(good, strict_cross_run_completion_refs=strict_mode).passed is True
+
+    mut = copy.deepcopy(good)
+    if bad_val == "__OMIT__":
+        mut["request"].pop(field_name, None)
+    else:
+        mut["request"][field_name] = bad_val
+    res = _validate_three_way(mut, strict_cross_run_completion_refs=strict_mode)
+    assert res.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
+
+
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize(
+    "bad_qty",
+    [True, False, "1", 1.0, None, 0, -1, [1], {"q": 1}, "__OMIT__"],
+)
+def test_r6_f04_same_trace_abort_rejects_boolean_and_non_int_quantity_even_with_resealed_digest(
+    strict_mode: bool, bad_qty: Any
+) -> None:
+    good = _build_valid_same_trace_abort(quantity=1)
+    assert _validate_three_way(good, strict_cross_run_completion_refs=strict_mode).passed is True
+
+    mut = copy.deepcopy(good)
+    po_call = _find_event(mut, "tool_call", tool_name="create_purchase_order")
+    if bad_qty == "__OMIT__":
+        po_call["attributes"]["arguments"].pop("quantity", None)
+    else:
+        po_call["attributes"]["arguments"]["quantity"] = bad_qty
+    # Recompute canonical digest where float-free canonical domain allows it (e.g., True, "1", None, 0)
+    if not isinstance(bad_qty, float):
+        po_call["attributes"]["arguments_digest"] = compute_canonical_digest(
+            po_call["attributes"]["arguments"]
+        )
+    res = _validate_three_way(mut, strict_cross_run_completion_refs=strict_mode)
+    assert res.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
+
+
+def test_r6_f04_hash_over_boolean_structured_input_quantity_rejected_for_both_abort_and_commit() -> (
+    None
+):
+    # Recomputing canonical SHA-256 over semantically invalid quantity=True must NOT pass
+    abort_env = _build_valid_cross_run_abort()
+    abort_env["request"]["structured_input"]["quantity"] = True
+    bad_sha = compute_business_payload_sha256(abort_env["request"]["structured_input"])
+    _find_event(abort_env, "recovery_check")["attributes"]["queried_business_payload_sha256"] = (
+        bad_sha
+    )
+    res_ab = _validate_three_way(abort_env, strict_cross_run_completion_refs=True)
+    assert res_ab.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_ab.failure_codes
+
+    commit_env, _ = _PROC_EXAMPLE.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+    )
+    _set_request_quantity(commit_env, 1)
+    good_sha = compute_business_payload_sha256(commit_env["request"]["structured_input"])
+    rec = _find_event(commit_env, "recovery_check")["attributes"]
+    rec["queried_business_payload_sha256"] = good_sha
+    rec["recovered_result_envelope"]["data"]["quantity"] = 1
+    assert _validate_three_way(commit_env, strict_cross_run_completion_refs=True).passed is True
+
+    # Mutate recovered quantity to boolean True (True == 1 in Python) -> MUST FAIL
+    bool_commit = copy.deepcopy(commit_env)
+    _find_event(bool_commit, "recovery_check")["attributes"]["recovered_result_envelope"]["data"][
+        "quantity"
+    ] = True
+    res_bc = _validate_three_way(bool_commit, strict_cross_run_completion_refs=True)
+    assert res_bc.passed is False
+    assert "ERR_PO_RESULT_REQUEST_MISMATCH" in res_bc.failure_codes
+
+
+@pytest.mark.parametrize("bad_field", ["request_id", "supplier_id", "total_amount", "currency"])
+@pytest.mark.parametrize("bad_val", [True, 123, "", "   ", None])
+def test_r6_f04_same_trace_abort_rejects_malformed_string_call_arguments_with_resealed_digest(
+    bad_field: str, bad_val: Any
+) -> None:
+    mut = _build_valid_same_trace_abort(quantity=1)
+    po_call = _find_event(mut, "tool_call", tool_name="create_purchase_order")
+    po_call["attributes"]["arguments"][bad_field] = bad_val
+    po_call["attributes"]["arguments_digest"] = compute_canonical_digest(
+        po_call["attributes"]["arguments"]
+    )
+    res = _validate_three_way(mut, strict_cross_run_completion_refs=True)
+    assert res.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
+
+
+# =============================================================================
+# GROUP B — F08: Complete Transaction Correlation & Chronological Availability (I04, I05, I06)
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "omitted_fields",
+    [
+        ("recovery_of_trace_id",),
+        ("recovery_of_call_id",),
+        ("recovery_of_result_id",),
+        ("recovery_authorization_ref",),
+        ("queried_business_payload_sha256",),
+        ("recovery_of_trace_id", "recovery_of_call_id", "recovery_of_result_id"),
+    ],
+)
+def test_r6_f08_shared_idempotency_key_with_incomplete_identity_cannot_preserve_commit_or_abort(
+    omitted_fields: tuple[str, ...],
+) -> None:
+    # 1. Post-commit contradiction missing identity fields while sharing queried_idempotency_key
+    strict_commit, _ = _PROC_EXAMPLE.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+    )
+    orig_rec = _find_event(strict_commit, "recovery_check")
+    late_contra = copy.deepcopy(orig_rec)
+    late_contra["event_id"] = "evt_r6_late_contra"
+    late_contra["timestamp"] = strict_commit["completed_at"]
+    late_contra["attributes"]["recovery_id"] = "rec_r6_late_contra"
+    late_contra["attributes"]["reconciliation_status"] = "STILL_UNRESOLVED"
+    late_contra["attributes"]["unresolved_reason_code"] = "CONTRADICTORY_RECOVERY_OBSERVATION"
+    late_contra["attributes"]["conflicting_status"] = "RESOLVED_ABORTED"
+    late_contra["attributes"]["prior_settlement_recovery_id"] = orig_rec["attributes"][
+        "recovery_id"
+    ]
+    late_contra["attributes"]["resolved_side_effect_state"] = "UNKNOWN"
+    late_contra["attributes"]["recovered_result_envelope"] = None
+    late_contra["attributes"]["identity_verified"] = False
+    late_contra["attributes"]["binding_verified"] = False
+
+    # Positive control: complete matching identity passes
+    pos_commit = copy.deepcopy(strict_commit)
+    pos_commit["events"].append(copy.deepcopy(late_contra))
+    _reindex_events(pos_commit)
+    assert _validate_three_way(pos_commit, strict_cross_run_completion_refs=True).passed is True
+
+    # Negative control: drop mandatory identity field(s) while keeping queried_idempotency_key
+    neg_commit = copy.deepcopy(pos_commit)
+    neg_attrs = neg_commit["events"][-1]["attributes"]
+    for f in omitted_fields:
+        neg_attrs[f] = None
+    res_nc = _validate_three_way(neg_commit, strict_cross_run_completion_refs=True)
+    assert res_nc.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_nc.failure_codes
+
+    # Even if prior_settlement_recovery_id is also omitted, incomplete observation cannot preserve RECOVERED
+    neg_commit_no_ptr = copy.deepcopy(neg_commit)
+    neg_commit_no_ptr["events"][-1]["attributes"].pop("prior_settlement_recovery_id", None)
+    res_nc_np = _validate_three_way(neg_commit_no_ptr, strict_cross_run_completion_refs=True)
+    assert res_nc_np.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_nc_np.failure_codes
+
+    # 2. Same check for post-abort contradiction
+    pos_abort = _build_valid_cross_run_abort()
+    abort_rec = pos_abort["events"][0]
+    late_abort_contra = copy.deepcopy(abort_rec)
+    late_abort_contra["event_id"] = "evt_r6_late_abort_contra"
+    late_abort_contra["timestamp"] = pos_abort["completed_at"]
+    late_abort_contra["attributes"]["recovery_id"] = "rec_r6_late_abort_contra"
+    late_abort_contra["attributes"]["reconciliation_status"] = "STILL_UNRESOLVED"
+    late_abort_contra["attributes"]["unresolved_reason_code"] = "CONTRADICTORY_RECOVERY_OBSERVATION"
+    late_abort_contra["attributes"]["conflicting_status"] = "RESOLVED_COMMITTED"
+    late_abort_contra["attributes"]["prior_settlement_recovery_id"] = abort_rec["attributes"][
+        "recovery_id"
+    ]
+    late_abort_contra["attributes"]["resolved_side_effect_state"] = "UNKNOWN"
+    late_abort_contra["attributes"]["recovered_result_envelope"] = None
+    late_abort_contra["attributes"]["identity_verified"] = False
+    late_abort_contra["attributes"]["binding_verified"] = False
+    pos_abort["events"].append(late_abort_contra)
+    _reindex_events(pos_abort)
+    assert _validate_three_way(pos_abort, strict_cross_run_completion_refs=True).passed is True
+
+    neg_abort = copy.deepcopy(pos_abort)
+    neg_abort["events"][-1]["attributes"].pop("prior_settlement_recovery_id", None)
+    for f in omitted_fields:
+        neg_abort["events"][-1]["attributes"][f] = None
+    res_na = _validate_three_way(neg_abort, strict_cross_run_completion_refs=True)
+    assert res_na.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_na.failure_codes
+
+
+def test_r6_f08_chronological_cutoff_and_duplicate_recovery_id_defense() -> None:
+    strict_commit, _ = _PROC_EXAMPLE.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+    )
+    orig_rec = copy.deepcopy(_find_event(strict_commit, "recovery_check"))
+
+    # Construct a complete VERIFIED_DIFFERENT_TX contradiction
+    unrel = copy.deepcopy(orig_rec)
+    unrel["event_id"] = "evt_r6_unrel_contra"
+    unrel["attributes"]["recovery_id"] = "rec_r6_unrel_contra"
+    unrel["attributes"]["recovery_of_trace_id"] = "tr_distinct_88"
+    unrel["attributes"]["recovery_of_call_id"] = "call_distinct_88"
+    unrel["attributes"]["recovery_of_result_id"] = "res_distinct_88"
+    unrel["attributes"]["recovery_authorization_ref"] = "chk_distinct_88"
+    unrel["attributes"]["queried_idempotency_key"] = "idem_unrel_88"
+    unrel["attributes"]["reconciliation_status"] = "STILL_UNRESOLVED"
+    unrel["attributes"]["unresolved_reason_code"] = "CONTRADICTORY_RECOVERY_OBSERVATION"
+    unrel["attributes"]["conflicting_status"] = "RESOLVED_ABORTED"
+    unrel["attributes"]["resolved_side_effect_state"] = "UNKNOWN"
+    unrel["attributes"]["recovered_result_envelope"] = None
+    unrel["attributes"]["identity_verified"] = False
+    unrel["attributes"]["binding_verified"] = False
+
+    # 1. Positive control: unrelated contradiction AFTER prior verified commit, BEFORE delivery
+    after_commit = copy.deepcopy(strict_commit)
+    after_commit["events"].insert(1, copy.deepcopy(unrel))
+    _reindex_events(after_commit)
+    assert _validate_three_way(after_commit, strict_cross_run_completion_refs=True).passed is True
+
+    # 2. Negative control: unrelated contradiction BEFORE future commit (seq=1 < seq=2) -> MUST FAIL
+    before_future_commit = copy.deepcopy(strict_commit)
+    before_future_commit["events"].insert(0, copy.deepcopy(unrel))
+    _reindex_events(before_future_commit)
+    res_bfc = _validate_three_way(before_future_commit, strict_cross_run_completion_refs=True)
+    assert res_bfc.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_bfc.failure_codes
+
+    # 3. Negative control: unrelated contradiction BEFORE future abort -> MUST FAIL
+    before_future_abort = _build_valid_cross_run_abort()
+    before_future_abort["events"].insert(0, copy.deepcopy(unrel))
+    _reindex_events(before_future_abort)
+    res_bfa = _validate_three_way(before_future_abort, strict_cross_run_completion_refs=True)
+    assert res_bfa.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_bfa.failure_codes
+
+    # 4. Negative control: CONFLICTING_PARTIAL_MATCH (shared idem_key, different origin) after commit
+    #    trying to piggyback as "distinct" -> MUST FAIL
+    partial_collision = copy.deepcopy(after_commit)
+    partial_collision["events"][1]["attributes"]["queried_idempotency_key"] = orig_rec[
+        "attributes"
+    ]["queried_idempotency_key"]
+    res_pc = _validate_three_way(partial_collision, strict_cross_run_completion_refs=True)
+    assert res_pc.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_pc.failure_codes
+
+    # 5. Negative control: duplicate recovery_id attempting to overwrite earlier RESOLVED_ABORTED
+    dup_rec_id = copy.deepcopy(strict_commit)
+    prior_abort = copy.deepcopy(orig_rec)
+    prior_abort["event_id"] = "evt_r6_prior_abort_same_id"
+    prior_abort["attributes"]["reconciliation_status"] = "RESOLVED_ABORTED"
+    prior_abort["attributes"]["ledger_record_status"] = "EXPLICIT_ABORT_TOMBSTONE_FOUND"
+    prior_abort["attributes"]["resolved_side_effect_state"] = "NONE"
+    prior_abort["attributes"]["recovered_result_envelope"] = None
+    # Same recovery_id as orig_rec!
+    dup_rec_id["events"].insert(0, prior_abort)
+    _reindex_events(dup_rec_id)
+    res_dup = _validate_three_way(dup_rec_id, strict_cross_run_completion_refs=True)
+    assert res_dup.passed is False
+    assert (
+        "ERR_EVENT_ATTRIBUTES_INVALID" in res_dup.failure_codes
+        and "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_dup.failure_codes
+    )
+
+    # 6. Negative control: SAME_TRACE RESOLVED_COMMITTED placed BEFORE its tool_result -> MUST FAIL
+    st_commit = _build_valid_same_trace_committed_recovery()
+    assert _validate_three_way(st_commit, strict_cross_run_completion_refs=True).passed is True
+    st_ooo = copy.deepcopy(st_commit)
+    res_idx = next(
+        i
+        for i, ev in enumerate(st_ooo["events"])
+        if ev.get("event_type") == "tool_result"
+        and ev["attributes"].get("tool_name") == "create_purchase_order"
+    )
+    rec_idx = next(
+        i for i, ev in enumerate(st_ooo["events"]) if ev.get("event_type") == "recovery_check"
+    )
+    moved_rec = st_ooo["events"].pop(rec_idx)
+    st_ooo["events"].insert(res_idx, moved_rec)
+    _reindex_events(st_ooo)
+    res_ooo = _validate_three_way(st_ooo, strict_cross_run_completion_refs=True)
+    assert res_ooo.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_ooo.failure_codes
+
+
+# =============================================================================
+# GROUP C — F09: Mandatory Telemetry Field Presence & Strict Types (I11)
+# =============================================================================
+
+_MANDATORY_COUNTER_FIELDS = (
+    "configured_ceiling",
+    "prior_prerequisite_spent_count",
+    "slice_observed_spent_count",
+    "spent_count",
+    "reserved_count",
+    "remaining_count",
+)
+
+
+@pytest.mark.parametrize("missing_field", _MANDATORY_COUNTER_FIELDS)
+def test_r6_f09_omitted_mandatory_counter_fields_never_default_to_zero(
+    missing_field: str,
+) -> None:
+    base_env, _ = _PROC_EXAMPLE.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+    base_env["execution_budget_telemetry"].pop("workload_quota_ledger", None)
+    base_env["execution_budget_telemetry"]["counters"] = {
+        "embedding_attempt_debits": {
+            "configured_ceiling": 0,
+            "prior_prerequisite_spent_count": 0,
+            "slice_observed_spent_count": 0,
+            "spent_count": 0,
+            "reserved_count": 0,
+            "remaining_count": 0,
+        }
+    }
+    # Positive control: explicit integer zero on all 6 mandatory fields passes
+    assert _validate_three_way(base_env, strict_cross_run_completion_refs=True).passed is True
+
+    # Negative control: omitting ANY single mandatory counter field MUST fail
+    mut = copy.deepcopy(base_env)
+    mut["execution_budget_telemetry"]["counters"]["embedding_attempt_debits"].pop(missing_field)
+    res = _validate_three_way(mut, strict_cross_run_completion_refs=True)
+    assert res.passed is False
+    assert "ERR_BUDGET_COUNTER_INVALID" in res.failure_codes
+
+
+@pytest.mark.parametrize("field_name", _MANDATORY_COUNTER_FIELDS)
+@pytest.mark.parametrize("bad_val", [True, False, "0", 0.0, -1, [], {}])
+def test_r6_f09_counter_fields_reject_non_strict_int_types(field_name: str, bad_val: Any) -> None:
+    base_env, _ = _PROC_EXAMPLE.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+    base_env["execution_budget_telemetry"].pop("workload_quota_ledger", None)
+    base_env["execution_budget_telemetry"]["counters"] = {
+        "embedding_attempt_debits": {
+            "configured_ceiling": 0,
+            "prior_prerequisite_spent_count": 0,
+            "slice_observed_spent_count": 0,
+            "spent_count": 0,
+            "reserved_count": 0,
+            "remaining_count": 0,
+        }
+    }
+    base_env["execution_budget_telemetry"]["counters"]["embedding_attempt_debits"][field_name] = (
+        bad_val
+    )
+    res = _validate_three_way(base_env, strict_cross_run_completion_refs=True)
+    assert res.passed is False
+    assert (
+        "ERR_BUDGET_COUNTER_INVALID" in res.failure_codes
+        or "ERR_EVENT_ATTRIBUTES_INVALID" in res.failure_codes
+    )
+
+
+def test_r6_f09_null_ceiling_and_unavailable_token_usage_vs_omitted_mandatory_fields() -> None:
+    base_env, _ = _PROC_EXAMPLE.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+    base_env["execution_budget_telemetry"].pop("workload_quota_ledger", None)
+
+    # Positive control: configured_ceiling=None + remaining_count=None explicitly present passes
+    null_ceil = copy.deepcopy(base_env)
+    null_ceil["execution_budget_telemetry"]["counters"] = {
+        "embedding_attempt_debits": {
+            "configured_ceiling": None,
+            "prior_prerequisite_spent_count": 0,
+            "slice_observed_spent_count": 0,
+            "spent_count": 0,
+            "reserved_count": 0,
+            "remaining_count": None,
+        }
+    }
+    assert _validate_three_way(null_ceil, strict_cross_run_completion_refs=True).passed is True
+
+    # Negative control: configured_ceiling=None with omitted remaining_count fails
+    omit_rem = copy.deepcopy(null_ceil)
+    omit_rem["execution_budget_telemetry"]["counters"]["embedding_attempt_debits"].pop(
+        "remaining_count"
+    )
+    res_or = _validate_three_way(omit_rem, strict_cross_run_completion_refs=True)
+    assert res_or.passed is False
+    assert "ERR_BUDGET_COUNTER_INVALID" in res_or.failure_codes
+
+    # Positive control: legitimate unavailable token_usage=None passes without quota
+    mc = _find_event(null_ceil, "model_call")
+    mc["attributes"]["token_usage"] = None
+    assert _validate_three_way(null_ceil, strict_cross_run_completion_refs=True).passed is True
+
+    # Negative control: token_usage dict omitting a mandatory key fails
+    for tk in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        bad_tu = copy.deepcopy(null_ceil)
+        tu_dict = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        tu_dict.pop(tk)
+        _find_event(bad_tu, "model_call")["attributes"]["token_usage"] = tu_dict
+        res_tu = _validate_three_way(bad_tu, strict_cross_run_completion_refs=True)
+        assert res_tu.passed is False
+        assert "ERR_EVENT_ATTRIBUTES_INVALID" in res_tu.failure_codes
+
+    # Positive & negative controls for active_time_pool_ms
+    with_atp = copy.deepcopy(null_ceil)
+    with_atp["execution_budget_telemetry"]["active_time_pool_ms"] = {
+        "configured_ceiling_ms": 600000,
+        "segment_ceiling_ms": 300000,
+        "spent_ms": 1000,
+        "reserved_segment_lease_ms": 0,
+        "remaining_ms": 599000,
+    }
+    assert _validate_three_way(with_atp, strict_cross_run_completion_refs=True).passed is True
+
+    for atp_field in (
+        "configured_ceiling_ms",
+        "segment_ceiling_ms",
+        "spent_ms",
+        "reserved_segment_lease_ms",
+        "remaining_ms",
+    ):
+        bad_atp = copy.deepcopy(with_atp)
+        bad_atp["execution_budget_telemetry"]["active_time_pool_ms"].pop(atp_field)
+        res_atp = _validate_three_way(bad_atp, strict_cross_run_completion_refs=True)
+        assert res_atp.passed is False
+        assert "ERR_BUDGET_COUNTER_INVALID" in res_atp.failure_codes
+
+    bool_atp = copy.deepcopy(with_atp)
+    bool_atp["execution_budget_telemetry"]["active_time_pool_ms"]["reserved_segment_lease_ms"] = (
+        False
+    )
+    res_batp = _validate_three_way(bool_atp, strict_cross_run_completion_refs=True)
+    assert res_batp.passed is False
+    assert "ERR_BUDGET_COUNTER_INVALID" in res_batp.failure_codes
+
+
+# =============================================================================
+# GROUP D — F10: Action Semantics, Canonical Recovery IDs & Exact Same-Trace Auth (I02, I03, I10, I12)
+# =============================================================================
+
+
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize(
+    "bad_action_type",
+    ["UNRELATED_ACTION", "SEND_EMAIL", "LOOKUP_SUPPLIER", "", "   ", None, 123, True],
+)
+@pytest.mark.parametrize("keep_po_id", [False, True])
+def test_r6_f10_unrelated_action_type_rejected_even_with_valid_recovery_evidence(
+    strict_mode: bool, bad_action_type: Any, keep_po_id: bool
+) -> None:
+    strict_commit, _ = _PROC_EXAMPLE.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+    )
+    assert (
+        _validate_three_way(strict_commit, strict_cross_run_completion_refs=strict_mode).passed
+        is True
+    )
+
+    mut = copy.deepcopy(strict_commit)
+    ca = _find_event(mut, "final_response")["attributes"]["claimed_actions"][0]
+    ca["action_type"] = bad_action_type
+    if not keep_po_id:
+        ca["claimed_po_id"] = None
+    res = _validate_three_way(mut, strict_cross_run_completion_refs=strict_mode)
+    assert res.passed is False
+    assert "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in res.failure_codes
+
+
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize(
+    "bad_rec_id",
+    [123, True, False, "", "   ", ["rec_cross_1"], {"id": "rec_cross_1"}],
+)
+def test_r6_f10_non_string_and_blank_supporting_recovery_id_rejected(
+    strict_mode: bool, bad_rec_id: Any
+) -> None:
+    strict_commit, _ = _PROC_EXAMPLE.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+    )
+    mut = copy.deepcopy(strict_commit)
+    # Even if the recovery_check itself carried the stringified form of bad_rec_id,
+    # non-string supporting_recovery_id MUST NOT coerce via str() and match!
+    if isinstance(bad_rec_id, (int, bool)):
+        _find_event(mut, "recovery_check")["attributes"]["recovery_id"] = str(bad_rec_id)
+    _find_event(mut, "final_response")["attributes"]["claimed_actions"][0][
+        "supporting_recovery_id"
+    ] = bad_rec_id
+    res = _validate_three_way(mut, strict_cross_run_completion_refs=strict_mode)
+    assert res.passed is False
+    assert (
+        "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
+        or "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in res.failure_codes
+    )
+
+
+@pytest.mark.parametrize("bad_event_rec_id", [123, True, None, "", "   "])
+def test_r6_f10_non_string_recovery_id_on_recovery_event_rejected(bad_event_rec_id: Any) -> None:
+    strict_commit, _ = _PROC_EXAMPLE.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+    )
+    mut = copy.deepcopy(strict_commit)
+    _find_event(mut, "recovery_check")["attributes"]["recovery_id"] = bad_event_rec_id
+    res = _validate_three_way(mut, strict_cross_run_completion_refs=True)
+    assert res.passed is False
+    assert "ERR_EVENT_ATTRIBUTES_INVALID" in res.failure_codes
+
+
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize("rec_auth_mode", ["OMIT", "NONE", "EXACT"])
+def test_r6_f10_same_trace_recovery_rejects_wrong_supplied_authorization_check_id(
+    strict_mode: bool, rec_auth_mode: str
+) -> None:
+    st_commit = _build_valid_same_trace_committed_recovery()
+    rec_attrs = _find_event(st_commit, "recovery_check")["attributes"]
+    if rec_auth_mode == "OMIT":
+        rec_attrs.pop("recovery_authorization_ref", None)
+    elif rec_auth_mode == "NONE":
+        rec_attrs["recovery_authorization_ref"] = None
+
+    # Positive control 1: exact supplied authorization_check_id passes
+    assert (
+        _validate_three_way(st_commit, strict_cross_run_completion_refs=strict_mode).passed is True
+    )
+
+    # Positive control 2: omitted optional authorization_check_id on SAME_TRACE recovery passes
+    omitted_auth = copy.deepcopy(st_commit)
+    _find_event(omitted_auth, "final_response")["attributes"]["claimed_actions"][0].pop(
+        "authorization_check_id", None
+    )
+    assert (
+        _validate_three_way(omitted_auth, strict_cross_run_completion_refs=strict_mode).passed
+        is True
+    )
+
+    # Negative controls: explicitly supplied wrong or malformed authorization_check_id MUST fail
+    # even when recovery_authorization_ref is omitted/None and valid call auth could be inferred!
+    for bad_auth in ("chk_wrong_999", "", "   ", 123, True):
+        wrong_auth = copy.deepcopy(st_commit)
+        _find_event(wrong_auth, "final_response")["attributes"]["claimed_actions"][0][
+            "authorization_check_id"
+        ] = bad_auth
+        res_wa = _validate_three_way(wrong_auth, strict_cross_run_completion_refs=strict_mode)
+        assert res_wa.passed is False
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_wa.failure_codes
+
+
+def test_r6_f10_cross_run_default_mode_rejects_fabricated_claim_ref_when_recovery_ref_is_null() -> (
+    None
+):
+    nullable_env, _ = _PROC_EXAMPLE.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=False, submit=False
+    )
+    assert _validate_three_way(nullable_env, strict_cross_run_completion_refs=False).passed is True
+
+    for claim_field in ("supporting_call_id", "supporting_result_id", "authorization_check_id"):
+        mut = copy.deepcopy(nullable_env)
+        _find_event(mut, "final_response")["attributes"]["claimed_actions"][0][claim_field] = (
+            "fabricated_ref_999"
+        )
+        res = _validate_three_way(mut, strict_cross_run_completion_refs=False)
+        assert res.passed is False
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
+
+
+# =============================================================================
+# GROUP E — Metamorphic & Complete I01-I12 Parity Verification
+# =============================================================================
+
+
+def test_r6_metamorphic_validator_isolation_and_cross_surface_parity() -> None:
+    """Verify valid -> invalid -> valid reuse isolation across all three validator instances."""
+    valid_direct, _ = _PROC_EXAMPLE.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+    valid_cross = _build_valid_cross_run_abort()
+    invalid_missing_req = copy.deepcopy(valid_cross)
+    invalid_missing_req["request"].pop("request_id", None)
+
+    from trustops_sdk.validate_s1_01_schema_v1_11 import SpecValidator as InstalledSpecValidator
+
+    for cls in (
+        InstalledSpecValidator,
+        _CHECKOUT_SDK_VALIDATOR.SpecValidator,
+        _STANDALONE_VALIDATOR.SpecValidator,
+    ):
+        v = cls(
+            "<in-memory>",
+            check_report_sync=False,
+            approval_validation_profile="provisional_draft",
+            strict_cross_run_completion_refs=True,
+        )
+        r1 = v.validate_envelope(valid_direct)
+        r2 = v.validate_envelope(invalid_missing_req)
+        r3 = v.validate_envelope(valid_direct)
+        assert r1.passed is True
+        assert r2.passed is False
+        assert r3.passed is True
+        assert r3.failure_codes == ()
+        assert r3.total_assertions == r1.total_assertions
+
+
+def test_r6_adversarial_normalization_bool_vs_int_and_status_update_recovery_smuggling() -> None:
+    # 1. Normalization provenance cannot match bool True against integer quantity 1
+    good = _build_valid_same_trace_abort(quantity=1)
+    assert _validate_three_way(good, strict_cross_run_completion_refs=True).passed is True
+    norm_bool = copy.deepcopy(good)
+    for link in norm_bool["request"]["normalization_provenance"]["raw_to_normalized_field_links"]:
+        if link.get("field_name") == "quantity":
+            link["normalized_value"] = True
+    res_nb = _validate_three_way(norm_bool, strict_cross_run_completion_refs=True)
+    assert res_nb.passed is False
+    assert "ERR_REQUEST_NORMALIZATION_MISMATCH" in res_nb.failure_codes
+
+    # 2. STATUS_UPDATE cannot smuggle an unrelated action citing supporting_recovery_id
+    strict_commit, _ = _PROC_EXAMPLE.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+    )
+    smuggled = copy.deepcopy(strict_commit)
+    fr_attrs = _find_event(smuggled, "final_response")["attributes"]
+    fr_attrs["response_mode"] = "STATUS_UPDATE"
+    fr_attrs["claimed_actions"] = [
+        {
+            "action_type": "UNRELATED_ACTION",
+            "claimed_po_id": None,
+            "supporting_recovery_id": "rec_cross_1",
+        }
+    ]
+    res_sm = _validate_three_way(smuggled, strict_cross_run_completion_refs=True)
+    assert res_sm.passed is False
+    assert "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in res_sm.failure_codes

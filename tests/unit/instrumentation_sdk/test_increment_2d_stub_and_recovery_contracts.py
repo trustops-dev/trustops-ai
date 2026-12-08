@@ -2534,12 +2534,14 @@ def test_r5_f08_bidirectional_settlement_prior_pointer_and_unrelated_conflict() 
         assert res_bpw.passed is False
         assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_bpw.failure_codes
 
-    # 4. Earlier unverified contradiction for a wholly UNRELATED transaction must NOT veto
-    #    valid recovery-backed COMPLETION + ACTION_CONFIRMATION; same-transaction contradiction MUST fail.
-    unrelated_early_contra = copy.deepcopy(strict_env)
+    # 4. Chronologically available unrelated contradiction (AFTER prior verified commit, BEFORE
+    #    delivery) must NOT veto valid recovery-backed COMPLETION + ACTION_CONFIRMATION;
+    #    whereas a FUTURE settlement (conflict BEFORE verified commit) and a same-transaction
+    #    contradiction BEFORE delivery MUST both FAIL.
+    unrelated_after_commit = copy.deepcopy(strict_env)
     unrel_contra_ev = copy.deepcopy(orig_rec)
-    unrel_contra_ev["event_id"] = "evt_unrelated_early_contra"
-    unrel_contra_ev["attributes"]["recovery_id"] = "rec_unrelated_early_contra"
+    unrel_contra_ev["event_id"] = "evt_unrelated_after_commit_contra"
+    unrel_contra_ev["attributes"]["recovery_id"] = "rec_unrelated_after_commit_contra"
     unrel_contra_ev["attributes"]["recovery_of_trace_id"] = "tr_unrelated_tx_77"
     unrel_contra_ev["attributes"]["recovery_of_call_id"] = "call_unrelated_tx_77"
     unrel_contra_ev["attributes"]["recovery_of_result_id"] = "res_unrelated_tx_77"
@@ -2552,15 +2554,33 @@ def test_r5_f08_bidirectional_settlement_prior_pointer_and_unrelated_conflict() 
     unrel_contra_ev["attributes"]["recovered_result_envelope"] = None
     unrel_contra_ev["attributes"]["identity_verified"] = False
     unrel_contra_ev["attributes"]["binding_verified"] = False
-    unrelated_early_contra["events"].insert(0, unrel_contra_ev)
-    for i, ev in enumerate(unrelated_early_contra["events"], 1):
+    rec_pos = next(
+        i
+        for i, ev in enumerate(unrelated_after_commit["events"])
+        if ev.get("event_type") == "recovery_check"
+    )
+    unrelated_after_commit["events"].insert(rec_pos + 1, copy.deepcopy(unrel_contra_ev))
+    for i, ev in enumerate(unrelated_after_commit["events"], 1):
         ev["sequence_number"] = i
         ev["parent_event_id"] = (
-            None if i == 1 else unrelated_early_contra["events"][i - 2]["event_id"]
+            None if i == 1 else unrelated_after_commit["events"][i - 2]["event_id"]
         )
     for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
-        res_uec = fn(unrelated_early_contra, strict_cross_run_completion_refs=True)
-        assert res_uec.passed is True, res_uec.failures
+        res_uac = fn(unrelated_after_commit, strict_cross_run_completion_refs=True)
+        assert res_uac.passed is True, res_uac.failures
+
+    # Future settlement cannot retroactively justify an earlier unresolved contradiction (seq=1 < seq=2)
+    future_settlement_contra = copy.deepcopy(strict_env)
+    future_settlement_contra["events"].insert(0, copy.deepcopy(unrel_contra_ev))
+    for i, ev in enumerate(future_settlement_contra["events"], 1):
+        ev["sequence_number"] = i
+        ev["parent_event_id"] = (
+            None if i == 1 else future_settlement_contra["events"][i - 2]["event_id"]
+        )
+    for fn in (validate_trace_envelope, standalone_mod.validate_trace_envelope):
+        res_fsc = fn(future_settlement_contra, strict_cross_run_completion_refs=True)
+        assert res_fsc.passed is False
+        assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_fsc.failure_codes
 
     same_tx_early_contra = copy.deepcopy(strict_env)
     same_contra_ev = copy.deepcopy(orig_rec)
