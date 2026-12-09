@@ -6,6 +6,16 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import uuid4
 
+from .proposal import (
+    PO_TOOL,
+    PROPOSAL_MODEL,
+    ProposalContext,
+    ProposalProvider,
+    ProposalRejection,
+    ProviderFailure,
+    ValidatedProposal,
+    validate_proposal,
+)
 from .trace import AppEvent, EventSink, NullSink
 
 _CHECK_MODE = "STUB_CONTRACT_TEST"
@@ -243,7 +253,14 @@ class _LedgerBinding:
 
 
 class Workflow:
-    def __init__(self, tools: ProcurementTools, sink: EventSink | None = None):
+    def __init__(
+        self,
+        tools: ProcurementTools,
+        sink: EventSink | None = None,
+        *,
+        proposal_provider: ProposalProvider | None = None,
+    ):
+        self._proposal_provider = proposal_provider
         self.tools = tools
         self.sink = sink if sink is not None else NullSink()
         # These process-local records retain bindings and observations of the tool ledger.
@@ -475,10 +492,73 @@ class Workflow:
         )
         return RunResult(state, "RECOVERY_PENDING", "UNKNOWN_PO_OUTCOME")
 
+    def _observe_provider_proposal(
+        self, request: PurchaseRequest, proposal_id: str
+    ) -> ValidatedProposal | ProviderFailure | ProposalRejection:
+        provider = self._proposal_provider
+        assert provider is not None
+        try:
+            reply: object = provider.propose(ProposalContext.from_request(request))
+        except TimeoutError:
+            reply = ProviderFailure.TIMEOUT
+        except Exception:
+            reply = ProviderFailure.UNAVAILABLE
+
+        outcome: ValidatedProposal | ProviderFailure | ProposalRejection
+        if type(reply) is ProviderFailure and any(reply is failure for failure in ProviderFailure):
+            outcome = reply
+        else:
+            # Rebuild the trusted projection independently of the copy sent to the provider.
+            outcome = validate_proposal(reply, ProposalContext.from_request(request))
+
+        provider_outcome = "RESPONSE_RECEIVED"
+        if type(outcome) is ValidatedProposal:
+            validation_outcome = "VALIDATED"
+            reason = None
+        elif type(outcome) is ProviderFailure:
+            provider_outcome = outcome.value
+            validation_outcome = None
+            reason = outcome.value
+        else:
+            validation_outcome = "REJECTED"
+            reason = outcome.value
+
+        self.sink.emit(
+            AppEvent(
+                "proposal_provider",
+                request.request_id,
+                {
+                    "proposal_operation_id": proposal_id,
+                    "proposal_id": proposal_id if type(outcome) is ValidatedProposal else None,
+                    "tool": PO_TOOL,
+                    "request_revision": request.request_revision,
+                    "provider_mode": "MOCKED",
+                    "requested_model": PROPOSAL_MODEL,
+                    "provider_outcome": provider_outcome,
+                    "argument_validation_outcome": validation_outcome,
+                    "suppression_reason": reason,
+                },
+            )
+        )
+        return outcome
+
     def run(self, request: PurchaseRequest, *, idempotency_key: str) -> RunResult:
         if not idempotency_key:
             raise ValueError("Runtime idempotency key required")
         state = State.REQUEST_CAPTURED
+        # Validate the active input before any recovery lookup uses its identity.
+        if type(request.quantity) is not int or any(
+            type(value) is not str
+            for value in (
+                request.request_id,
+                request.request_revision,
+                request.item_description,
+                request.currency,
+                request.supplier_id,
+                request.total_amount,
+            )
+        ):
+            return RunResult(state, "FAILED", "INVALID_REQUEST_BINDING")
 
         def event(kind: str, **details: str | bool | int | None) -> None:
             self.sink.emit(AppEvent(kind, request.request_id, details))
@@ -505,16 +585,30 @@ class Workflow:
             total_amount=request.total_amount,
             currency=request.currency,
         )
-        policy = self.tools.search_policy(request)
+        policy: object = self.tools.search_policy(request)
+        if type(policy) is not PolicyResult:
+            return halt("POLICY_UNAVAILABLE")
+        status = policy.status if type(policy.status) is str else None
+        evidence_ref = policy.evidence_ref if type(policy.evidence_ref) is str else None
+        policy_version = policy.policy_version if type(policy.policy_version) is str else None
         event(
             "tool_result",
             tool="search_policy",
-            status=policy.status,
-            evidence_ref=policy.evidence_ref,
-            policy_version=policy.policy_version,
+            status=status,
+            evidence_ref=evidence_ref,
+            policy_version=policy_version,
         )
-        if policy.status != "MATCHED" or policy.applicability != "APPLICABLE":
+        if (
+            status != "MATCHED"
+            or type(policy.applicability) is not str
+            or policy.applicability != "APPLICABLE"
+        ):
             return halt("POLICY_UNAVAILABLE")
+        if not all(
+            type(value) is str and value.strip()
+            for value in (policy.policy_id, policy_version, evidence_ref)
+        ):
+            return halt("POLICY_EVIDENCE_INCOMPLETE")
         advance(State.POLICY_CHECKED)
 
         supplier = self.tools.get_supplier(request)
@@ -606,9 +700,13 @@ class Workflow:
         advance(State.APPROVED)
 
         # These IDs link local app evidence. The canonical authorization snapshot is separate.
-        tool_name = "create_purchase_order"
+        tool_name = PO_TOOL
         proposal_id = f"proposal-{uuid4().hex}"
         check_id: str | None = None
+        if self._proposal_provider is not None:
+            outcome = self._observe_provider_proposal(request, proposal_id)
+            if type(outcome) is not ValidatedProposal:
+                return halt(outcome.value, "FAILED")
 
         def suppress_proposal(reason: str, source: str = "RUNTIME_BINDING_MISMATCH") -> RunResult:
             event(

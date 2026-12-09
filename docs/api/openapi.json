@@ -1,0 +1,1589 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "TrustOps AI Platform API",
+    "description": "TrustOps AI ingestion, trace query, application registry, and Week 3 STUB_CONTRACT_TEST pre-tool policy check API. Authentication: None enforced in current revision; all endpoints are open.",
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Health",
+        "description": "Process liveness check.",
+        "operationId": "health_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Ready",
+        "description": "Database readiness probe executing SELECT 1 against PostgreSQL.",
+        "operationId": "ready_ready_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadinessResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/applications": {
+      "get": {
+        "tags": [
+          "applications"
+        ],
+        "summary": "List Applications",
+        "operationId": "list_applications_v1_applications_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplicationListResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "applications"
+        ],
+        "summary": "Register Application",
+        "operationId": "register_application_v1_applications_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterApplicationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplicationResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/applications/{application_id}": {
+      "get": {
+        "tags": [
+          "applications"
+        ],
+        "summary": "Get Application",
+        "operationId": "get_application_v1_applications__application_id__get",
+        "parameters": [
+          {
+            "name": "application_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Application Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplicationResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/applications/{application_id}/versions": {
+      "post": {
+        "tags": [
+          "applications"
+        ],
+        "summary": "Register Version",
+        "operationId": "register_version_v1_applications__application_id__versions_post",
+        "parameters": [
+          {
+            "name": "application_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Application Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterVersionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionRegistryResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "applications"
+        ],
+        "summary": "List Versions",
+        "operationId": "list_versions_v1_applications__application_id__versions_get",
+        "parameters": [
+          {
+            "name": "application_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Application Id"
+            }
+          },
+          {
+            "name": "artifact_kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Artifact Kind"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionRegistryListResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/traces": {
+      "post": {
+        "tags": [
+          "traces"
+        ],
+        "summary": "Ingest Trace",
+        "operationId": "ingest_trace_v1_traces_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TraceIngestionResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "traces"
+        ],
+        "summary": "List Traces",
+        "operationId": "list_traces_v1_traces_get",
+        "parameters": [
+          {
+            "name": "application_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Application Id"
+            }
+          },
+          {
+            "name": "application_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "agent",
+                    "rag"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Application Type"
+            }
+          },
+          {
+            "name": "application_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Application Version"
+            }
+          },
+          {
+            "name": "execution_status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Execution Status"
+            }
+          },
+          {
+            "name": "failure_class",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Failure Class"
+            }
+          },
+          {
+            "name": "started_from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Started From"
+            }
+          },
+          {
+            "name": "started_to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Started To"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1,
+              "title": "Page"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 25,
+              "title": "Page Size"
+            }
+          },
+          {
+            "name": "projection",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "inference_safe",
+                "ui_detail"
+              ],
+              "type": "string",
+              "default": "inference_safe",
+              "title": "Projection"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TraceListResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/traces/{trace_id}": {
+      "get": {
+        "tags": [
+          "traces"
+        ],
+        "summary": "Get Trace",
+        "operationId": "get_trace_v1_traces__trace_id__get",
+        "parameters": [
+          {
+            "name": "trace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Trace Id"
+            }
+          },
+          {
+            "name": "projection",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "ui_detail",
+                "inference_safe"
+              ],
+              "type": "string",
+              "default": "ui_detail",
+              "title": "Projection"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TraceDetailResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/policy/check": {
+      "post": {
+        "tags": [
+          "policy-stub"
+        ],
+        "summary": "Pre Tool Policy Check",
+        "description": "Week 3 Pre-Tool Policy Contract Test Stub (`SA-07`).\n\nStrictly forbidden in `environment == 'prod'` and explicitly stamped\n`check_mode = 'STUB_CONTRACT_TEST'`.",
+        "operationId": "pre_tool_policy_check_v1_policy_check_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreToolPolicyCheckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreToolPolicyCheckResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ApplicationListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ApplicationResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "ApplicationListResponse"
+      },
+      "ApplicationResponse": {
+        "properties": {
+          "application_id": {
+            "type": "string",
+            "title": "Application Id"
+          },
+          "application_type": {
+            "type": "string",
+            "enum": [
+              "agent",
+              "rag"
+            ],
+            "title": "Application Type"
+          },
+          "display_name": {
+            "type": "string",
+            "title": "Display Name"
+          },
+          "owner_team": {
+            "type": "string",
+            "title": "Owner Team"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "versions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Versions"
+          }
+        },
+        "type": "object",
+        "required": [
+          "application_id",
+          "application_type",
+          "display_name",
+          "owner_team",
+          "created_at"
+        ],
+        "title": "ApplicationResponse"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "HealthResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "title": "HealthResponse"
+      },
+      "PreToolPolicyCheckRequest": {
+        "properties": {
+          "check_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Check Id"
+          },
+          "authorization_snapshot": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Authorization Snapshot"
+          },
+          "environment": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Environment",
+            "default": "test"
+          },
+          "check_mode": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Check Mode",
+            "default": "STUB_CONTRACT_TEST"
+          },
+          "simulate_verdict": {
+            "type": "string",
+            "enum": [
+              "ALLOW",
+              "BLOCK"
+            ],
+            "title": "Simulate Verdict",
+            "default": "ALLOW"
+          },
+          "policy_bundle_version": {
+            "type": "string",
+            "maxLength": 128,
+            "title": "Policy Bundle Version",
+            "default": "proc_policies_v1.0"
+          },
+          "policy_kb_version": {
+            "type": "string",
+            "maxLength": 128,
+            "title": "Policy Kb Version",
+            "default": "kb_v3"
+          }
+        },
+        "type": "object",
+        "required": [
+          "check_id",
+          "authorization_snapshot"
+        ],
+        "title": "PreToolPolicyCheckRequest"
+      },
+      "PreToolPolicyCheckResponse": {
+        "properties": {
+          "check_id": {
+            "type": "string",
+            "title": "Check Id"
+          },
+          "target_proposal_id": {
+            "type": "string",
+            "title": "Target Proposal Id"
+          },
+          "policy_bundle_version": {
+            "type": "string",
+            "title": "Policy Bundle Version"
+          },
+          "policy_kb_version": {
+            "type": "string",
+            "title": "Policy Kb Version"
+          },
+          "check_mode": {
+            "type": "string",
+            "const": "STUB_CONTRACT_TEST",
+            "title": "Check Mode"
+          },
+          "evaluated_policies": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Evaluated Policies"
+          },
+          "authorization_snapshot": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Authorization Snapshot"
+          },
+          "action_verdict": {
+            "type": "string",
+            "enum": [
+              "ALLOW",
+              "BLOCK"
+            ],
+            "title": "Action Verdict"
+          },
+          "verdict_basis": {
+            "type": "string",
+            "title": "Verdict Basis"
+          },
+          "stub_notice": {
+            "type": "string",
+            "title": "Stub Notice"
+          }
+        },
+        "type": "object",
+        "required": [
+          "check_id",
+          "target_proposal_id",
+          "policy_bundle_version",
+          "policy_kb_version",
+          "check_mode",
+          "evaluated_policies",
+          "authorization_snapshot",
+          "action_verdict",
+          "verdict_basis",
+          "stub_notice"
+        ],
+        "title": "PreToolPolicyCheckResponse"
+      },
+      "ReadinessResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "database": {
+            "type": "string",
+            "title": "Database"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "database"
+        ],
+        "title": "ReadinessResponse"
+      },
+      "RegisterApplicationRequest": {
+        "properties": {
+          "application_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Application Id"
+          },
+          "application_type": {
+            "type": "string",
+            "enum": [
+              "agent",
+              "rag"
+            ],
+            "title": "Application Type"
+          },
+          "display_name": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Display Name"
+          },
+          "owner_team": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Owner Team"
+          }
+        },
+        "type": "object",
+        "required": [
+          "application_id",
+          "application_type",
+          "display_name",
+          "owner_team"
+        ],
+        "title": "RegisterApplicationRequest"
+      },
+      "RegisterVersionRequest": {
+        "properties": {
+          "version_entry_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Version Entry Id"
+          },
+          "artifact_kind": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Artifact Kind"
+          },
+          "version_tag": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Version Tag"
+          },
+          "pairing_or_membership_ref": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 255
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pairing Or Membership Ref"
+          },
+          "config_payload": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Config Payload"
+          }
+        },
+        "type": "object",
+        "required": [
+          "version_entry_id",
+          "artifact_kind",
+          "version_tag"
+        ],
+        "title": "RegisterVersionRequest"
+      },
+      "TraceDetailResponse": {
+        "properties": {
+          "trace_id": {
+            "type": "string",
+            "title": "Trace Id"
+          },
+          "schema_version": {
+            "type": "string",
+            "title": "Schema Version"
+          },
+          "application_id": {
+            "type": "string",
+            "title": "Application Id"
+          },
+          "application_type": {
+            "type": "string",
+            "enum": [
+              "agent",
+              "rag"
+            ],
+            "title": "Application Type"
+          },
+          "application_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Application Version"
+          },
+          "ingestion_mode": {
+            "type": "string",
+            "title": "Ingestion Mode"
+          },
+          "is_partial_walkthrough": {
+            "type": "boolean",
+            "title": "Is Partial Walkthrough"
+          },
+          "environment": {
+            "type": "string",
+            "title": "Environment"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Started At"
+          },
+          "completed_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Completed At"
+          },
+          "total_latency_ms": {
+            "type": "integer",
+            "title": "Total Latency Ms"
+          },
+          "execution_status": {
+            "type": "string",
+            "title": "Execution Status"
+          },
+          "event_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Count"
+          },
+          "evidence_completeness": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "COMPLETE",
+                  "INCOMPLETE",
+                  "INCONCLUSIVE"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Completeness"
+          },
+          "application_outcome": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Application Outcome"
+          },
+          "last_app_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last App State"
+          },
+          "last_rag_stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Rag Stage"
+          },
+          "root_request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Root Request Id"
+          },
+          "request_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Revision"
+          },
+          "business_payload_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Business Payload Sha256"
+          },
+          "envelope_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Envelope Sha256"
+          },
+          "versions": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Versions"
+          },
+          "metadata_availability": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Metadata Availability"
+          },
+          "request": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Request"
+          },
+          "execution_budget_telemetry": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Execution Budget Telemetry"
+          },
+          "scenario_metadata": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scenario Metadata"
+          },
+          "ingested_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ingested At"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/TraceEventResponse"
+            },
+            "type": "array",
+            "title": "Events"
+          },
+          "missing_events": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Missing Events"
+          }
+        },
+        "type": "object",
+        "required": [
+          "trace_id",
+          "schema_version",
+          "application_id",
+          "application_type",
+          "ingestion_mode",
+          "is_partial_walkthrough",
+          "environment",
+          "started_at",
+          "completed_at",
+          "total_latency_ms",
+          "execution_status",
+          "last_app_state",
+          "last_rag_stage",
+          "root_request_id",
+          "request_revision",
+          "business_payload_sha256",
+          "envelope_sha256",
+          "versions",
+          "metadata_availability",
+          "request",
+          "execution_budget_telemetry",
+          "scenario_metadata",
+          "ingested_at",
+          "events"
+        ],
+        "title": "TraceDetailResponse"
+      },
+      "TraceEventResponse": {
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "title": "Event Id"
+          },
+          "trace_id": {
+            "type": "string",
+            "title": "Trace Id"
+          },
+          "sequence_number": {
+            "type": "integer",
+            "title": "Sequence Number"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Timestamp"
+          },
+          "event_type": {
+            "type": "string",
+            "title": "Event Type"
+          },
+          "step_name": {
+            "type": "string",
+            "title": "Step Name"
+          },
+          "actor": {
+            "type": "string",
+            "title": "Actor"
+          },
+          "parent_event_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Event Id"
+          },
+          "span_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Span Id"
+          },
+          "parent_span_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Span Id"
+          },
+          "latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "attributes": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Attributes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "event_id",
+          "trace_id",
+          "sequence_number",
+          "timestamp",
+          "event_type",
+          "step_name",
+          "actor",
+          "parent_event_id",
+          "span_id",
+          "parent_span_id",
+          "latency_ms",
+          "status",
+          "attributes"
+        ],
+        "title": "TraceEventResponse"
+      },
+      "TraceIngestionResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "CREATED",
+              "IDEMPOTENT_REPLAY_ACCEPTED"
+            ],
+            "title": "Status"
+          },
+          "trace_id": {
+            "type": "string",
+            "title": "Trace Id"
+          },
+          "envelope_sha256": {
+            "type": "string",
+            "title": "Envelope Sha256"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "trace_id",
+          "envelope_sha256"
+        ],
+        "title": "TraceIngestionResponse"
+      },
+      "TraceListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TraceSummaryResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "page": {
+            "type": "integer",
+            "title": "Page"
+          },
+          "page_size": {
+            "type": "integer",
+            "title": "Page Size"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "page",
+          "page_size",
+          "total"
+        ],
+        "title": "TraceListResponse"
+      },
+      "TraceSummaryResponse": {
+        "properties": {
+          "trace_id": {
+            "type": "string",
+            "title": "Trace Id"
+          },
+          "application_id": {
+            "type": "string",
+            "title": "Application Id"
+          },
+          "application_type": {
+            "type": "string",
+            "enum": [
+              "agent",
+              "rag"
+            ],
+            "title": "Application Type"
+          },
+          "application_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Application Version"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Started At"
+          },
+          "completed_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Completed At"
+          },
+          "total_latency_ms": {
+            "type": "integer",
+            "title": "Total Latency Ms"
+          },
+          "execution_status": {
+            "type": "string",
+            "title": "Execution Status"
+          },
+          "ingestion_mode": {
+            "type": "string",
+            "title": "Ingestion Mode"
+          },
+          "environment": {
+            "type": "string",
+            "title": "Environment"
+          },
+          "event_count": {
+            "type": "integer",
+            "title": "Event Count"
+          },
+          "evidence_completeness": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "COMPLETE",
+                  "INCOMPLETE",
+                  "INCONCLUSIVE"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Completeness"
+          },
+          "application_outcome": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Application Outcome"
+          },
+          "last_app_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last App State"
+          },
+          "last_rag_stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Rag Stage"
+          },
+          "scenario_metadata": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scenario Metadata"
+          }
+        },
+        "type": "object",
+        "required": [
+          "trace_id",
+          "application_id",
+          "application_type",
+          "application_version",
+          "started_at",
+          "completed_at",
+          "total_latency_ms",
+          "execution_status",
+          "ingestion_mode",
+          "environment",
+          "event_count",
+          "last_app_state",
+          "last_rag_stage"
+        ],
+        "title": "TraceSummaryResponse"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      },
+      "VersionRegistryListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/VersionRegistryResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "VersionRegistryListResponse"
+      },
+      "VersionRegistryResponse": {
+        "properties": {
+          "version_entry_id": {
+            "type": "string",
+            "title": "Version Entry Id"
+          },
+          "application_id": {
+            "type": "string",
+            "title": "Application Id"
+          },
+          "artifact_kind": {
+            "type": "string",
+            "title": "Artifact Kind"
+          },
+          "version_tag": {
+            "type": "string",
+            "title": "Version Tag"
+          },
+          "pairing_or_membership_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pairing Or Membership Ref"
+          },
+          "config_payload": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Config Payload"
+          },
+          "registered_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Registered At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "version_entry_id",
+          "application_id",
+          "artifact_kind",
+          "version_tag",
+          "pairing_or_membership_ref",
+          "config_payload",
+          "registered_at"
+        ],
+        "title": "VersionRegistryResponse"
+      }
+    }
+  }
+}
