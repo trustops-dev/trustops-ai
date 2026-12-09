@@ -28,7 +28,9 @@ from typing import Any, TypeGuard
 VALIDATOR_VERSION = "1.12.0"
 BARE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 PREFIXED_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-MONEY_AMOUNT_RE = re.compile(r"^(?:0|[1-9][0-9]*)\.[0-9]{2}$")
+# \A...\Z (not ^...$): `$` also matches before a trailing newline, which would let
+# '16000.00\n' pass as canonical Money.
+MONEY_AMOUNT_RE = re.compile(r"\A(?:0|[1-9][0-9]*)\.[0-9]{2}\Z")
 UNSANITIZED_FAULT_RE = re.compile(
     r"(?i)(postgresql://|postgres://|password=|api_key=|AIza[0-9A-Za-z\-_]{10,}|Traceback \(most recent call last\))"
 )
@@ -653,7 +655,7 @@ def is_strict_int(val: Any) -> TypeGuard[int]:
 
 
 def is_money_str(val: Any) -> bool:
-    return isinstance(val, str) and bool(re.match(r"^\d+\.\d{2}$", val))
+    return isinstance(val, str) and MONEY_AMOUNT_RE.match(val) is not None
 
 
 def project_trace_for_inference(wt: dict[str, Any]) -> dict[str, Any]:
@@ -1477,6 +1479,38 @@ class SpecValidator:
             and call_auth_ok
         )
 
+    @staticmethod
+    def _original_result_po_id(res_ev: dict[str, Any] | None) -> str | None:
+        """Return the PO identity established by a successful original tool_result, else None."""
+        if not isinstance(res_ev, dict):
+            return None
+        r_attrs = res_ev.get("attributes")
+        if not isinstance(r_attrs, dict):
+            return None
+        rp = r_attrs.get("result_payload")
+        if (
+            r_attrs.get("tool_name") != "create_purchase_order"
+            or not isinstance(rp, dict)
+            or rp.get("status") not in {"CREATED", "ALREADY_EXISTS"}
+            or r_attrs.get("side_effect_state") not in {"COMMITTED", "ALREADY_EXISTING"}
+        ):
+            return None
+        data = rp.get("data")
+        po_id = data.get("po_id") if isinstance(data, dict) else None
+        return po_id if isinstance(po_id, str) and len(po_id.strip()) > 0 else None
+
+    def _same_trace_po_identity_conflict(
+        self, attrs: dict[str, Any], res_ev: dict[str, Any] | None
+    ) -> bool:
+        """True iff recovered po_id differs from the PO identity already established by the exact referenced original result."""
+        established = self._original_result_po_id(res_ev)
+        if established is None:
+            return False
+        env = attrs.get("recovered_result_envelope")
+        data = env.get("data") if isinstance(env, dict) else None
+        rec_po = data.get("po_id") if isinstance(data, dict) else None
+        return rec_po != established
+
     def _recovery_substantiates_committed_completion(
         self,
         wt: dict[str, Any],
@@ -1515,6 +1549,8 @@ class SpecValidator:
             call_ev = calls_by_id.get(raw_cid)
             res_ev = (results_by_id or {}).get(raw_rid) if results_by_id is not None else None
             if call_ev is None or (results_by_id is not None and res_ev is None):
+                return False
+            if self._same_trace_po_identity_conflict(rec_attrs, res_ev):
                 return False
             if seq_by_id is not None and res_ev is not None:
                 rec_eid_s = str(rec_ev.get("event_id", ""))
@@ -4754,6 +4790,13 @@ class SpecValidator:
             )
             seq_map_c = seq_by_id or {}
             cur_seq_c = seq_map_c.get(eid, -1)
+            if ref_scope == "SAME_TRACE" and self._same_trace_po_identity_conflict(attrs, res_ev):
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                    f"{tid}.{eid}: SAME_TRACE RESOLVED_COMMITTED recovery po_id cannot differ from the PO identity established by its exact referenced original tool_result",
+                )
             if ref_scope == "SAME_TRACE" and call_ev is not None and res_ev is not None:
                 if not (
                     seq_map_c.get(call_ev.get("event_id", ""), 10**9)

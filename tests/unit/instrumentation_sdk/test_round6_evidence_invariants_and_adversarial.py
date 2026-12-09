@@ -1179,3 +1179,139 @@ def test_r7_f10_supplied_claimed_status_must_match_actual_result_across_all_flow
         "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in res.failure_codes
         or "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
     )
+
+
+# =============================================================================
+# GROUP G - Round 8: whole-value canonical Money (F04) and PO identity
+#           preservation across same-trace recovery (F08)
+# =============================================================================
+
+
+def _set_money_everywhere(env: dict[str, Any], value: str) -> None:
+    """Consistently set total_amount in request, provenance, call args and recovered envelope."""
+    env["request"]["structured_input"]["total_amount"] = value
+    norm_prov = env["request"].get("normalization_provenance")
+    links = norm_prov.get("raw_to_normalized_field_links") if isinstance(norm_prov, dict) else None
+    if isinstance(links, list):
+        for entry in links:
+            if isinstance(entry, dict) and entry.get("field_name") == "total_amount":
+                entry["normalized_value"] = value
+    biz_sha = compute_business_payload_sha256(env["request"]["structured_input"])
+    for ev in env["events"]:
+        a = ev.get("attributes", {})
+        if ev.get("event_type") == "tool_call" and a.get("tool_name") == "create_purchase_order":
+            a["arguments"]["total_amount"] = value
+            a["arguments_digest"] = compute_canonical_digest(a["arguments"])
+            ctx = a["trusted_runtime_context"]
+            ctx["budget_context"]["business_payload_sha256"] = biz_sha
+            ctx["domain_context"]["business_payload_sha256"] = biz_sha
+        if ev.get("event_type") == "recovery_check":
+            a["queried_business_payload_sha256"] = biz_sha
+            env_r = a.get("recovered_result_envelope")
+            if isinstance(env_r, dict) and isinstance(env_r.get("data"), dict):
+                env_r["data"]["total_amount"] = value
+
+
+_R8_NONCANONICAL_MONEY = [
+    "2500.00\n",
+    "2500.00\r\n",
+    "\n2500.00",
+    "2500.00\t",
+    "2500.00\x00",
+    "\uff12\uff15\uff10\uff10.00",  # full-width digits
+    "2500.00 ",
+]
+
+
+@pytest.mark.parametrize("bad_money", _R8_NONCANONICAL_MONEY)
+def test_r8_f04_cross_run_abort_rejects_whole_value_noncanonical_money(bad_money: str) -> None:
+    good = _build_valid_cross_run_abort()
+    assert _validate_three_way(good, strict_cross_run_completion_refs=True).passed is True
+    mut = copy.deepcopy(good)
+    _set_money_everywhere(mut, bad_money)
+    res = _validate_three_way(mut, strict_cross_run_completion_refs=True)
+    assert res.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
+
+
+@pytest.mark.parametrize("bad_money", _R8_NONCANONICAL_MONEY)
+def test_r8_f04_same_trace_committed_recovery_rejects_whole_value_noncanonical_money(
+    bad_money: str,
+) -> None:
+    good = _build_valid_same_trace_committed_recovery()
+    assert _validate_three_way(good).passed is True
+    mut = copy.deepcopy(good)
+    _set_money_everywhere(mut, bad_money)
+    res = _validate_three_way(mut)
+    assert res.passed is False
+
+
+@pytest.mark.parametrize("bad_money", _R8_NONCANONICAL_MONEY)
+def test_r8_f04_same_trace_abort_rejects_whole_value_noncanonical_money(bad_money: str) -> None:
+    good = _build_valid_same_trace_abort(quantity=1)
+    assert _validate_three_way(good).passed is True
+    mut = copy.deepcopy(good)
+    _set_money_everywhere(mut, bad_money)
+    res = _validate_three_way(mut)
+    assert res.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
+
+
+def test_r8_f04_money_predicate_positive_and_negative_controls() -> None:
+    from trustops_sdk.validate_s1_01_schema_v1_11 import SpecValidator, is_money_str
+
+    for good_money in ("0.01", "2500.00", "16000.00", "1234567.89"):
+        assert SpecValidator._is_valid_money_str(good_money) is True, good_money
+        assert is_money_str(good_money) is True, good_money
+    for bad in [
+        "0.00",
+        "00.10",
+        "-1.00",
+        "12.3",
+        "100",
+        "1e3",
+        "NaN",
+        *_R8_NONCANONICAL_MONEY,
+        None,
+        5,
+        2500.0,
+    ]:
+        assert SpecValidator._is_valid_money_str(bad) is False, bad
+        if bad != "0.00":  # is_money_str is format-only; positivity lives in the validator
+            assert is_money_str(bad) is False, bad
+
+
+def _build_same_trace_local_po_then_recovery(recovered_po_id: str) -> dict[str, Any]:
+    """Original local result CREATED (po_id fixed) plus a SAME_TRACE verified committed recovery."""
+    env = _build_valid_same_trace_committed_recovery()
+    po_res = _find_event(env, "tool_result", tool_name="create_purchase_order")
+    rec = _find_event(env, "recovery_check")["attributes"]
+    rec_payload = copy.deepcopy(rec["recovered_result_envelope"])
+    po_res["attributes"]["execution_status"] = "SUCCESS"
+    po_res["attributes"]["side_effect_state"] = "COMMITTED"
+    po_res["attributes"]["result_payload"] = copy.deepcopy(rec_payload)
+    rec["recovered_result_envelope"]["data"]["po_id"] = recovered_po_id
+    return env
+
+
+def test_r8_f08_same_trace_recovery_cannot_replace_local_verified_po_identity() -> None:
+    local_po = _find_event(_build_valid_same_trace_committed_recovery(), "recovery_check")[
+        "attributes"
+    ]["recovered_result_envelope"]["data"]["po_id"]
+
+    # Positive control: recovery re-observes the identical PO identity.
+    consistent = _build_same_trace_local_po_then_recovery(local_po)
+    assert _validate_three_way(consistent).passed is True
+
+    # Negative: recovery reports a different PO identity than the exact referenced result.
+    conflicting = _build_same_trace_local_po_then_recovery(local_po + "-OTHER")
+    res = _validate_three_way(conflicting)
+    assert res.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
+
+
+def test_r8_f08_legitimate_recovery_from_unknown_original_outcome_still_supported() -> None:
+    good = _build_valid_same_trace_committed_recovery()
+    po_res = _find_event(good, "tool_result", tool_name="create_purchase_order")
+    assert po_res["attributes"]["side_effect_state"] == "UNKNOWN"
+    assert _validate_three_way(good).passed is True
