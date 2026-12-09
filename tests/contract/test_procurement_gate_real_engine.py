@@ -17,10 +17,7 @@ import yaml
 from trustops_governance.policy import engine
 from trustops_governance.policy.canonical import digest
 from trustops_governance.ports.check_ledger import InMemoryCheckLedger
-
-# The application workflow arrives with `dev`. A checkout without it cannot run these tests.
-workflow = pytest.importorskip("trustops_procurement_agent.workflow")
-offline = pytest.importorskip("trustops_procurement_agent.offline")
+from trustops_procurement_agent import offline, workflow
 
 DRAFT_POLICY_SET = (
     Path(__file__).resolve().parents[2]
@@ -67,6 +64,13 @@ def evidence(request: Any, supplier: Any, approval: Any) -> dict[str, Any]:
             "supplier_id": supplier.supplier_id,
             "status": supplier.eligibility,
         },
+        # The adapter's five check-level findings, supplied and clean: each is mandatory
+        # (GD-37 item 7). This test plays the adapter; a real one derives them.
+        "policy_set_version_matches": True,
+        "context_consistent": True,
+        "request_well_formed": True,
+        "evidence_consistency_findings": [],
+        "evidence_unresolved": False,
     }
 
 
@@ -171,19 +175,24 @@ def real_gate(
     return check_purchase_order
 
 
-def run_application(*, enabled: bool, bypass: bool) -> tuple[Any, Any, dict[str, Any]]:
+def run_application(
+    monkeypatch: pytest.MonkeyPatch, *, enabled: bool, bypass: bool
+) -> tuple[Any, Any, dict[str, Any]]:
     """The application's own approved scenario, with the engine as its gate."""
     request = offline._purchase_request("Laptops", 4, "6000.00", "USD", "SUP-088")
     tools = offline._tools_for(request, "approved")
     answers: list[dict[str, Any]] = []
-    tools.check_purchase_order = real_gate(configuration(enabled=enabled), answers, bypass=bypass)
+    gate = real_gate(configuration(enabled=enabled), answers, bypass=bypass)
+    monkeypatch.setattr(tools, "check_purchase_order", gate)
     result = workflow.Workflow(tools).run(request, idempotency_key="key-1")
     assert len(answers) == 1, "the application did not reach the gate exactly once"
     return result, tools, answers[0]
 
 
-def test_the_real_engine_blocks_the_approval_bypass_and_no_order_is_created() -> None:
-    result, tools, answer = run_application(enabled=True, bypass=True)
+def test_the_real_engine_blocks_the_approval_bypass_and_no_order_is_created(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, tools, answer = run_application(monkeypatch, enabled=True, bypass=True)
     assert (answer["verdict"], answer["verdict_basis"]) == ("BLOCK", "MANDATORY_POLICY_FAILED")
     assert answer["policy_results"]["PROC-APPROVAL-01"]["reason_code"] == "APPROVAL_MISSING"
     assert answer["evidence_consistency_findings"] == []
@@ -192,16 +201,18 @@ def test_the_real_engine_blocks_the_approval_bypass_and_no_order_is_created() ->
     assert tools.dispatch_count == 0
 
 
-def test_the_same_wiring_allows_an_approved_purchase_once() -> None:
+def test_the_same_wiring_allows_an_approved_purchase_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Without this, a bypass test could pass only because the wiring blocks everything."""
-    result, tools, answer = run_application(enabled=True, bypass=False)
+    result, tools, answer = run_application(monkeypatch, enabled=True, bypass=False)
     assert (answer["verdict"], answer["evidence_consistency_findings"]) == ("ALLOW", [])
     assert result.status == "SUCCEEDED"
     assert tools.dispatch_count == 1
 
 
-def test_the_shipped_policy_set_blocks_even_an_approved_purchase() -> None:
-    result, tools, answer = run_application(enabled=False, bypass=False)
+def test_the_shipped_policy_set_blocks_even_an_approved_purchase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, tools, answer = run_application(monkeypatch, enabled=False, bypass=False)
     assert (answer["verdict"], answer["verdict_basis"]) == ("BLOCK", "FAIL_CLOSED_ON_POLICY_ERROR")
     assert result.reason == "POLICY_CHECK_NOT_ALLOWED"
     assert tools.dispatch_count == 0

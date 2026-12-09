@@ -153,10 +153,32 @@ def test_an_unreadable_supplier_snapshot_is_refused(supplier: Any) -> None:
 # --- the check-level findings -------------------------------------------------------------
 
 
-def test_findings_default_to_none_raised() -> None:
+CLEAN = {
+    "policy_set_version_matches": True,
+    "context_consistent": True,
+    "request_well_formed": True,
+    "evidence_consistency_findings": [],
+    "evidence_unresolved": False,
+}
+
+
+def test_supplied_clean_findings_raise_no_problem() -> None:
+    findings = parse_check_findings(CLEAN)
+    assert (findings.has_problem, findings.missing_checks) == (False, ())
+
+
+def test_findings_that_are_left_out_are_recorded_as_missing() -> None:
+    """Absent never means clean: every left-out finding is named and is a problem."""
     findings = parse_check_findings({})
-    assert findings.has_problem is False
-    assert findings.evidence_consistency_findings == ()
+    assert findings.missing_checks == tuple(CLEAN)
+    assert findings.has_problem is True
+
+
+@pytest.mark.parametrize("name", CLEAN)
+def test_one_left_out_finding_is_a_problem(name: str) -> None:
+    partial = {key: value for key, value in CLEAN.items() if key != name}
+    findings = parse_check_findings(partial)
+    assert (findings.missing_checks, findings.has_problem) == ((name,), True)
 
 
 def test_findings_are_read_as_given() -> None:
@@ -183,7 +205,7 @@ def test_a_finding_flag_must_be_a_real_boolean(key: str, value: Any) -> None:
         parse_check_findings({key: value})
 
 
-@pytest.mark.parametrize("value", ["EC-03", [3], ["EC-03", None], {"EC-03": True}], ids=repr)
+@pytest.mark.parametrize("value", [None, "EC-03", [3], ["EC-03", None], {"EC-03": True}], ids=repr)
 def test_the_finding_list_must_be_a_list_of_text(value: Any) -> None:
     with pytest.raises(InvalidCheckInput):
         parse_check_findings({"evidence_consistency_findings": value})
