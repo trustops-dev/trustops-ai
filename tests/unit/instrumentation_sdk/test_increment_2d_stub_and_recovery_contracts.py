@@ -2685,7 +2685,7 @@ def test_r5_f10_mixed_trace_confirmation_and_strict_evaluator_fixture_separation
         "parent_event_id": mixed["events"][fr_idx - 1]["event_id"],
         "sequence_number": fr_idx + 1,
         "event_type": "recovery_check",
-        "timestamp": mixed["completed_at"],
+        "timestamp": mixed["events"][fr_idx - 1]["timestamp"],
         "latency_ms": 8,
         "attributes": {
             "recovery_id": "rec_mixed_readonly_1",
@@ -2754,7 +2754,7 @@ def test_r5_f10_mixed_trace_confirmation_and_strict_evaluator_fixture_separation
         "parent_event_id": pc_ev["event_id"],
         "sequence_number": 1,
         "event_type": "tool_suppression",
-        "timestamp": blocked_base["completed_at"],
+        "timestamp": pc_ev["timestamp"],
         "latency_ms": 2,
         "attributes": {
             "suppression_id": "supp_r5_1",

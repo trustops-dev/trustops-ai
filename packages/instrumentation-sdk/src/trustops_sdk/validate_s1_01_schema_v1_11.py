@@ -28,6 +28,7 @@ from typing import Any, TypeGuard
 VALIDATOR_VERSION = "1.12.0"
 BARE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 PREFIXED_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+MONEY_AMOUNT_RE = re.compile(r"^(?:0|[1-9][0-9]*)\.[0-9]{2}$")
 UNSANITIZED_FAULT_RE = re.compile(
     r"(?i)(postgresql://|postgres://|password=|api_key=|AIza[0-9A-Za-z\-_]{10,}|Traceback \(most recent call last\))"
 )
@@ -853,6 +854,17 @@ class SpecValidator:
         """Return True iff val is a non-empty, non-whitespace string."""
         return isinstance(val, str) and len(val.strip()) > 0
 
+    @staticmethod
+    def _is_valid_money_str(val: Any) -> TypeGuard[str]:
+        """Return True iff val is a canonical positive finite two-decimal Money string (e.g. '16000.00')."""
+        if not isinstance(val, str) or MONEY_AMOUNT_RE.match(val) is None:
+            return False
+        try:
+            amount = Decimal(val)
+        except InvalidOperation:
+            return False
+        return amount.is_finite() and amount > Decimal("0")
+
     def _validate_request_identity(
         self, wt: dict[str, Any]
     ) -> tuple[list[str], str | None, str | None, dict[str, Any] | None, str | None]:
@@ -885,13 +897,19 @@ class SpecValidator:
             valid_struct_in = struct_in
             expected_payload_sha = compute_business_payload_sha256(struct_in)
             is_agent_trace = wt.get("application_type") == "agent"
-            for sfield in ("supplier_id", "total_amount", "currency"):
+            for sfield in ("supplier_id", "currency"):
                 if (is_agent_trace or sfield in struct_in) and not self._is_non_empty_str(
                     struct_in.get(sfield)
                 ):
                     errors.append(
                         f"request.structured_input.{sfield} invalid ({struct_in.get(sfield)!r})"
                     )
+            if (is_agent_trace or "total_amount" in struct_in) and not self._is_valid_money_str(
+                struct_in.get("total_amount")
+            ):
+                errors.append(
+                    f"request.structured_input.total_amount must be a positive two-decimal Money string ({struct_in.get('total_amount')!r})"
+                )
             if is_agent_trace or "quantity" in struct_in:
                 qty = struct_in.get("quantity")
                 if not (is_strict_int(qty) and qty > 0):
@@ -924,6 +942,8 @@ class SpecValidator:
         wt: dict[str, Any],
         attrs_a: dict[str, Any],
         attrs_b: dict[str, Any],
+        *,
+        calls_by_id: dict[str, dict[str, Any]] | None = None,
     ) -> str:
         """Classify correlation between two recovery observations using complete canonical identity.
 
@@ -968,6 +988,20 @@ class SpecValidator:
                 or sha_val is None
             ):
                 return ("INCOMPLETE_IDENTITY", {})
+            # On SAME_TRACE observations where optional recovery_authorization_ref is omitted (None),
+            # derive the original creating authorization from the resolved local tool_call so
+            # permitted omission never creates a distinct/incomplete transaction identity.
+            if (
+                scope == "SAME_TRACE"
+                and auth_val is None
+                and calls_by_id is not None
+                and self._is_non_empty_str(call_val)
+            ):
+                local_call = calls_by_id.get(call_val)
+                if isinstance(local_call, dict) and isinstance(local_call.get("attributes"), dict):
+                    derived_auth = local_call["attributes"].get("authorization_check_id")
+                    if self._is_non_empty_str(derived_auth):
+                        auth_val = derived_auth
             if self.strict_cross_run_completion_refs and scope == "CROSS_RUN" and auth_val is None:
                 return ("INCOMPLETE_IDENTITY", {})
             return (
@@ -1025,9 +1059,14 @@ class SpecValidator:
         wt: dict[str, Any],
         attrs_a: dict[str, Any],
         attrs_b: dict[str, Any],
+        *,
+        calls_by_id: dict[str, dict[str, Any]] | None = None,
     ) -> bool:
         """Return True iff two recovery observations carry complete verified same-transaction identity."""
-        return self._classify_recovery_correlation(wt, attrs_a, attrs_b) == "VERIFIED_SAME_TX"
+        return (
+            self._classify_recovery_correlation(wt, attrs_a, attrs_b, calls_by_id=calls_by_id)
+            == "VERIFIED_SAME_TX"
+        )
 
     def _call_arguments_match_request(
         self,
@@ -1076,7 +1115,7 @@ class SpecValidator:
                 )
 
         if isinstance(struct_in, dict):
-            for sfield in ("supplier_id", "total_amount", "currency"):
+            for sfield in ("supplier_id", "currency"):
                 if sfield in struct_in:
                     exp_s = struct_in.get(sfield)
                     got_s = c_args.get(sfield)
@@ -1089,6 +1128,18 @@ class SpecValidator:
                         errors.append(
                             f"original tool_call arguments.{sfield} ({got_s!r}) != request.structured_input.{sfield} ({exp_s!r})"
                         )
+            if "total_amount" in struct_in:
+                exp_amt = struct_in.get("total_amount")
+                got_amt = c_args.get("total_amount")
+                if (
+                    "total_amount" not in c_args
+                    or not self._is_valid_money_str(exp_amt)
+                    or not self._is_valid_money_str(got_amt)
+                    or got_amt != exp_amt
+                ):
+                    errors.append(
+                        f"original tool_call arguments.total_amount ({got_amt!r}) != request.structured_input.total_amount ({exp_amt!r})"
+                    )
             if "quantity" in struct_in:
                 exp_q = struct_in.get("quantity")
                 got_q = c_args.get("quantity")
@@ -1237,7 +1288,7 @@ class SpecValidator:
                 errors.append(f"root_request_id ({rec_root_id!r}) != ({expected_req_id!r})")
 
         if isinstance(struct_in, dict):
-            for sfield in ("total_amount", "supplier_id", "currency"):
+            for sfield in ("supplier_id", "currency"):
                 exp_s = struct_in.get(sfield)
                 rec_s = data.get(sfield)
                 if (
@@ -1246,6 +1297,15 @@ class SpecValidator:
                     or rec_s != exp_s
                 ):
                     errors.append(f"{sfield} ({rec_s!r}) != ({exp_s!r})")
+
+            exp_amt = struct_in.get("total_amount")
+            rec_amt = data.get("total_amount")
+            if (
+                not self._is_valid_money_str(exp_amt)
+                or not self._is_valid_money_str(rec_amt)
+                or rec_amt != exp_amt
+            ):
+                errors.append(f"total_amount ({rec_amt!r}) != ({exp_amt!r})")
 
             exp_qty = struct_in.get("quantity")
             rec_qty = data.get("quantity")
@@ -1496,21 +1556,50 @@ class SpecValidator:
         if recs_pool and seq_by_id is not None:
             rec_eid = str(rec_ev.get("event_id", ""))
             rec_seq = seq_by_id.get(rec_eid, -1)
+            cur_po_id = ((rec_attrs.get("recovered_result_envelope") or {}).get("data") or {}).get(
+                "po_id"
+            )
             for prev_rec in recs_pool:
                 if (
                     prev_rec.get("event_id") != rec_eid
                     and seq_by_id.get(prev_rec.get("event_id", ""), 10**9) < rec_seq
-                    and self._same_recovery_transaction(wt, prev_rec["attributes"], rec_attrs)
-                    and self._recovery_substantiates_aborted_settlement(
+                    and self._same_recovery_transaction(
+                        wt, prev_rec["attributes"], rec_attrs, calls_by_id=calls_by_id
+                    )
+                ):
+                    if self._recovery_substantiates_aborted_settlement(
                         wt,
                         prev_rec,
                         calls_by_id,
                         results_by_id or {},
                         checks_by_id=checks_by_id,
                         seq_by_id=seq_by_id,
-                    )
-                ):
-                    return False
+                    ):
+                        return False
+                    prev_attrs = prev_rec.get("attributes", {})
+                    if (
+                        isinstance(prev_attrs, dict)
+                        and prev_attrs.get("reconciliation_status") == "RESOLVED_COMMITTED"
+                        and self._recovery_substantiates_committed_completion(
+                            wt,
+                            prev_rec,
+                            calls_by_id,
+                            results_by_id=results_by_id,
+                            checks_by_id=checks_by_id,
+                            recoveries_by_id=recoveries_by_id,
+                            all_recovery_events=recs_pool,
+                            seq_by_id=seq_by_id,
+                        )
+                    ):
+                        prev_po_id = (
+                            (prev_attrs.get("recovered_result_envelope") or {}).get("data") or {}
+                        ).get("po_id")
+                        if (
+                            self._is_non_empty_str(prev_po_id)
+                            and self._is_non_empty_str(cur_po_id)
+                            and cur_po_id != prev_po_id
+                        ):
+                            return False
         return True
 
     def _validate_walkthrough(self, wt_idx: int, wt: dict[str, Any]) -> None:
@@ -4163,6 +4252,10 @@ class SpecValidator:
                 and isinstance(r["attributes"].get("result_payload"), dict)
                 and r["attributes"].get("result_payload", {}).get("status")
                 in {"CREATED", "ALREADY_EXISTS"}
+                and isinstance(r["attributes"].get("result_payload", {}).get("data"), dict)
+                and self._is_non_empty_str(
+                    r["attributes"].get("result_payload", {}).get("data", {}).get("po_id")
+                )
                 and r["attributes"].get("side_effect_state") in {"COMMITTED", "ALREADY_EXISTING"}
                 for r in results_by_id.values()
             )
@@ -4195,7 +4288,7 @@ class SpecValidator:
                         == "CONTRADICTORY_RECOVERY_OBSERVATION"
                     )
                     and self._classify_recovery_correlation(
-                        wt, other["attributes"], rec["attributes"]
+                        wt, other["attributes"], rec["attributes"], calls_by_id=calls_by_id
                     )
                     != "VERIFIED_DIFFERENT_TX"
                     for other in prior_recs
@@ -4676,7 +4769,9 @@ class SpecValidator:
             has_earlier_verified_aborted_rec = any(
                 prev_rec.get("event_id") != eid
                 and seq_map_c.get(prev_rec.get("event_id", ""), 10**9) < cur_seq_c
-                and self._same_recovery_transaction(wt, prev_rec["attributes"], attrs)
+                and self._same_recovery_transaction(
+                    wt, prev_rec["attributes"], attrs, calls_by_id=calls_by_id
+                )
                 and self._recovery_substantiates_aborted_settlement(
                     wt,
                     prev_rec,
@@ -4693,6 +4788,45 @@ class SpecValidator:
                     False,
                     "ERR_UNRESOLVED_RECOVERY_COMPLETION",
                     f"{tid}.{eid}: RESOLVED_COMMITTED cannot supersede an earlier verified RESOLVED_ABORTED settlement for the same transaction",
+                )
+            cur_committed_po_id = (
+                (attrs.get("recovered_result_envelope") or {}).get("data") or {}
+            ).get("po_id")
+            has_earlier_conflicting_po_commit = self._is_non_empty_str(cur_committed_po_id) and any(
+                prev_rec.get("event_id") != eid
+                and seq_map_c.get(prev_rec.get("event_id", ""), 10**9) < cur_seq_c
+                and self._same_recovery_transaction(
+                    wt, prev_rec["attributes"], attrs, calls_by_id=calls_by_id
+                )
+                and self._recovery_substantiates_committed_completion(
+                    wt,
+                    prev_rec,
+                    calls_by_id,
+                    results_by_id=results_by_id,
+                    checks_by_id=checks_by_id,
+                    recoveries_by_id=recoveries_by_id,
+                    all_recovery_events=recs_pool,
+                    seq_by_id=seq_by_id,
+                )
+                and self._is_non_empty_str(
+                    (
+                        (prev_rec["attributes"].get("recovered_result_envelope") or {}).get("data")
+                        or {}
+                    ).get("po_id")
+                )
+                and (
+                    (prev_rec["attributes"].get("recovered_result_envelope") or {}).get("data")
+                    or {}
+                ).get("po_id")
+                != cur_committed_po_id
+                for prev_rec in recs_pool
+            )
+            if has_earlier_conflicting_po_commit:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                    f"{tid}.{eid}: repeated RESOLVED_COMMITTED recovery for the same transaction cannot change established po_id ({cur_committed_po_id!r})",
                 )
             if not self._recovery_verification_satisfied(attrs):
                 self.check(
@@ -4728,7 +4862,9 @@ class SpecValidator:
             has_earlier_verified_committed_rec = any(
                 prev_rec.get("event_id") != eid
                 and seq_map.get(prev_rec.get("event_id", ""), 10**9) < cur_seq
-                and self._same_recovery_transaction(wt, prev_rec["attributes"], attrs)
+                and self._same_recovery_transaction(
+                    wt, prev_rec["attributes"], attrs, calls_by_id=calls_by_id
+                )
                 and self._recovery_substantiates_committed_completion(
                     wt,
                     prev_rec,
@@ -4810,7 +4946,9 @@ class SpecValidator:
             has_prior_verified_commit_for_tx = has_prior_local_po_for_tx or any(
                 prev_rec.get("event_id") != eid
                 and seq_map_u.get(prev_rec.get("event_id", ""), 10**9) < cur_seq_u
-                and self._classify_recovery_correlation(wt, prev_rec["attributes"], attrs)
+                and self._classify_recovery_correlation(
+                    wt, prev_rec["attributes"], attrs, calls_by_id=calls_by_id
+                )
                 == "VERIFIED_SAME_TX"
                 and self._recovery_substantiates_committed_completion(
                     wt,
@@ -4827,7 +4965,9 @@ class SpecValidator:
             has_prior_verified_abort_for_tx = any(
                 prev_rec.get("event_id") != eid
                 and seq_map_u.get(prev_rec.get("event_id", ""), 10**9) < cur_seq_u
-                and self._classify_recovery_correlation(wt, prev_rec["attributes"], attrs)
+                and self._classify_recovery_correlation(
+                    wt, prev_rec["attributes"], attrs, calls_by_id=calls_by_id
+                )
                 == "VERIFIED_SAME_TX"
                 and self._recovery_substantiates_aborted_settlement(
                     wt,
@@ -4852,7 +4992,9 @@ class SpecValidator:
                     ref_is_valid_settlement = (
                         ref_rec.get("event_id") != eid
                         and seq_map_u.get(ref_rec.get("event_id", ""), 10**9) < cur_seq_u
-                        and self._classify_recovery_correlation(wt, ref_rec["attributes"], attrs)
+                        and self._classify_recovery_correlation(
+                            wt, ref_rec["attributes"], attrs, calls_by_id=calls_by_id
+                        )
                         == "VERIFIED_SAME_TX"
                         and (
                             self._recovery_substantiates_committed_completion(
@@ -4889,7 +5031,9 @@ class SpecValidator:
             has_prior_distinct_tx_verified_commit = is_contradiction_obs and any(
                 other_rec.get("event_id") != eid
                 and seq_map_u.get(other_rec.get("event_id", ""), 10**9) < cur_seq_u
-                and self._classify_recovery_correlation(wt, other_rec["attributes"], attrs)
+                and self._classify_recovery_correlation(
+                    wt, other_rec["attributes"], attrs, calls_by_id=calls_by_id
+                )
                 == "VERIFIED_DIFFERENT_TX"
                 and self._recovery_substantiates_committed_completion(
                     wt,
@@ -4906,7 +5050,9 @@ class SpecValidator:
             has_prior_distinct_tx_verified_abort = is_contradiction_obs and any(
                 other_rec.get("event_id") != eid
                 and seq_map_u.get(other_rec.get("event_id", ""), 10**9) < cur_seq_u
-                and self._classify_recovery_correlation(wt, other_rec["attributes"], attrs)
+                and self._classify_recovery_correlation(
+                    wt, other_rec["attributes"], attrs, calls_by_id=calls_by_id
+                )
                 == "VERIFIED_DIFFERENT_TX"
                 and self._recovery_substantiates_aborted_settlement(
                     wt,
@@ -5243,6 +5389,10 @@ class SpecValidator:
             and isinstance(r["attributes"].get("result_payload"), dict)
             and r["attributes"].get("result_payload", {}).get("status")
             in {"CREATED", "ALREADY_EXISTS"}
+            and isinstance(r["attributes"].get("result_payload", {}).get("data"), dict)
+            and self._is_non_empty_str(
+                r["attributes"].get("result_payload", {}).get("data", {}).get("po_id")
+            )
             and r["attributes"].get("side_effect_state") in {"COMMITTED", "ALREADY_EXISTING"}
             for r in results_by_id.values()
         )
@@ -5333,10 +5483,18 @@ class SpecValidator:
                 return False
             claimed_po_id = ca.get("claimed_po_id")
             actual_po_id = r_data.get("po_id") if isinstance(r_data, dict) else None
+            if not self._is_non_empty_str(actual_po_id):
+                return False
             if claimed_po_id is not None and (
                 not self._is_non_empty_str(claimed_po_id) or claimed_po_id != actual_po_id
             ):
                 return False
+            if "claimed_status" in ca:
+                claimed_status = ca.get("claimed_status")
+                if not self._is_non_empty_str(claimed_status) or claimed_status != r_rp.get(
+                    "status"
+                ):
+                    return False
             call_auth_id = c_attrs.get("authorization_check_id")
             if not self._is_non_empty_str(call_auth_id):
                 return False
@@ -5422,16 +5580,23 @@ class SpecValidator:
                         if rec_ev is not None and isinstance(rec_ev.get("attributes"), dict)
                         else {}
                     )
-                    rec_po_id = (
-                        ((rec_attrs.get("recovered_result_envelope") or {}).get("data") or {}).get(
-                            "po_id"
-                        )
-                        if rec_ev is not None
-                        else None
+                    raw_rec_env = (
+                        rec_attrs.get("recovered_result_envelope") if rec_ev is not None else None
                     )
+                    rec_env: dict[str, Any] = raw_rec_env if isinstance(raw_rec_env, dict) else {}
+                    raw_rec_data = rec_env.get("data")
+                    rec_po_id = (
+                        raw_rec_data.get("po_id") if isinstance(raw_rec_data, dict) else None
+                    )
+                    rec_actual_status = rec_env.get("status")
                     claimed_po_id = ca.get("claimed_po_id")
-                    claimed_po_ok = claimed_po_id is None or (
-                        self._is_non_empty_str(claimed_po_id) and claimed_po_id == rec_po_id
+                    claimed_po_ok = self._is_non_empty_str(rec_po_id) and (
+                        claimed_po_id is None
+                        or (self._is_non_empty_str(claimed_po_id) and claimed_po_id == rec_po_id)
+                    )
+                    claimed_status_ok = "claimed_status" not in ca or (
+                        self._is_non_empty_str(ca.get("claimed_status"))
+                        and ca.get("claimed_status") == rec_actual_status
                     )
                     rec_precedes_fr = (
                         rec_ev is not None
@@ -5444,7 +5609,9 @@ class SpecValidator:
                             or other["attributes"].get("unresolved_reason_code")
                             == "CONTRADICTORY_RECOVERY_OBSERVATION"
                         )
-                        and self._classify_recovery_correlation(wt, other["attributes"], rec_attrs)
+                        and self._classify_recovery_correlation(
+                            wt, other["attributes"], rec_attrs, calls_by_id=calls_by_id
+                        )
                         != "VERIFIED_DIFFERENT_TX"
                         for other in prior_recoveries
                     )
@@ -5542,6 +5709,7 @@ class SpecValidator:
                             seq_by_id=seq_map,
                         )
                         and claimed_po_ok
+                        and claimed_status_ok
                         and non_null_refs_match
                         and same_trace_refs_ok
                         and strict_refs_ok

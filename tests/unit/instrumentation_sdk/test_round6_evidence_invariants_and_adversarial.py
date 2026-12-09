@@ -991,3 +991,191 @@ def test_r6_adversarial_normalization_bool_vs_int_and_status_update_recovery_smu
     res_sm = _validate_three_way(smuggled, strict_cross_run_completion_refs=True)
     assert res_sm.passed is False
     assert "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in res_sm.failure_codes
+
+
+# =============================================================================
+# GROUP F — Round 7: Canonical Money, Derived Same-Trace Auth, Repeated PO ID,
+#            Mandatory Direct Result PO ID & Exact Claimed Status (F04, F08, F10)
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "bad_money",
+    [
+        "not_money",
+        "1e3",
+        "12.3",
+        "12.345",
+        "-1.00",
+        "0.00",
+        "100",
+        "+10.00",
+        "NaN",
+        "Infinity",
+        " 2500.00 ",
+    ],
+)
+def test_r7_f04_cross_run_abort_rejects_non_money_total_amount_even_with_recomputed_digest(
+    bad_money: str,
+) -> None:
+    good = _build_valid_cross_run_abort()
+    assert _validate_three_way(good, strict_cross_run_completion_refs=True).passed is True
+
+    mut = copy.deepcopy(good)
+    mut["request"]["structured_input"]["total_amount"] = bad_money
+    norm_prov = mut["request"].get("normalization_provenance")
+    links = norm_prov.get("raw_to_normalized_field_links") if isinstance(norm_prov, dict) else None
+    if isinstance(links, list):
+        for entry in links:
+            if isinstance(entry, dict) and entry.get("field_name") == "total_amount":
+                entry["normalized_value"] = bad_money
+    recomputed_sha = compute_business_payload_sha256(mut["request"]["structured_input"])
+    _find_event(mut, "recovery_check")["attributes"]["queried_business_payload_sha256"] = (
+        recomputed_sha
+    )
+    res = _validate_three_way(mut, strict_cross_run_completion_refs=True)
+    assert res.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
+
+
+@pytest.mark.parametrize("order", ["abort_then_commit", "commit_then_abort"])
+@pytest.mark.parametrize("omit_side", ["omit_abort", "omit_commit"])
+def test_r7_f08_same_trace_opposite_settlements_rejected_with_asymmetric_optional_auth(
+    order: str, omit_side: str
+) -> None:
+    st_commit = _build_valid_same_trace_committed_recovery()
+    orig_commit = copy.deepcopy(_find_event(st_commit, "recovery_check"))
+    orig_abort = copy.deepcopy(orig_commit)
+    orig_abort["event_id"] = "evt_r7_st_opp_abort"
+    orig_abort["attributes"]["recovery_id"] = "rec_r7_st_opp_abort"
+    orig_abort["attributes"]["reconciliation_status"] = "RESOLVED_ABORTED"
+    orig_abort["attributes"]["ledger_record_status"] = "EXPLICIT_ABORT_TOMBSTONE_FOUND"
+    orig_abort["attributes"]["resolved_side_effect_state"] = "NONE"
+    orig_abort["attributes"]["recovered_result_envelope"] = None
+
+    if omit_side == "omit_abort":
+        orig_abort["attributes"].pop("recovery_authorization_ref", None)
+    else:
+        orig_commit["attributes"].pop("recovery_authorization_ref", None)
+
+    env = copy.deepcopy(st_commit)
+    rec_idx = next(
+        i for i, ev in enumerate(env["events"]) if ev.get("event_type") == "recovery_check"
+    )
+    if order == "abort_then_commit":
+        env["events"][rec_idx] = orig_abort
+        env["events"].insert(rec_idx + 1, orig_commit)
+    else:
+        env["events"][rec_idx] = orig_commit
+        env["events"].insert(rec_idx + 1, orig_abort)
+        env["events"] = [
+            ev
+            for ev in env["events"]
+            if not (
+                ev.get("event_type") == "final_response"
+                or (
+                    ev.get("event_type") == "agent_state"
+                    and ev["attributes"].get("to_app_state") == "COMPLETION"
+                )
+            )
+        ]
+        env["execution_status"] = "FAILED"
+        env["last_app_state"] = "PO_CREATION"
+    _reindex_events(env)
+    res = _validate_three_way(env, strict_cross_run_completion_refs=True)
+    assert res.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
+
+
+def test_r7_f08_repeated_verified_commitment_must_preserve_po_id() -> None:
+    strict_commit, _ = _PROC_EXAMPLE.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+    )
+    orig_rec = copy.deepcopy(_find_event(strict_commit, "recovery_check"))
+    repeat_rec = copy.deepcopy(orig_rec)
+    repeat_rec["event_id"] = "evt_r7_repeat_commit"
+    repeat_rec["timestamp"] = strict_commit["completed_at"]
+    repeat_rec["attributes"]["recovery_id"] = "rec_r7_repeat_commit"
+
+    # Positive control: repeated commitment with identical PO ID passes
+    same_po = copy.deepcopy(strict_commit)
+    same_po["events"].append(copy.deepcopy(repeat_rec))
+    _reindex_events(same_po)
+    assert _validate_three_way(same_po, strict_cross_run_completion_refs=True).passed is True
+
+    # Negative control: repeated commitment for same transaction with different PO ID fails
+    diff_po = copy.deepcopy(strict_commit)
+    diff_rec = copy.deepcopy(repeat_rec)
+    diff_rec["attributes"]["recovered_result_envelope"]["data"]["po_id"] = "PO-DIFFERENT-999"
+    diff_po["events"].append(diff_rec)
+    _reindex_events(diff_po)
+    res_dp = _validate_three_way(diff_po, strict_cross_run_completion_refs=True)
+    assert res_dp.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_dp.failure_codes
+
+
+def test_r7_f10_direct_created_result_requires_po_id_even_when_claimed_po_id_omitted() -> None:
+    base_env, _ = _PROC_EXAMPLE.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+    # Positive control: valid result po_id with optional claimed_po_id omitted passes
+    omitted_claim_po = copy.deepcopy(base_env)
+    _find_event(omitted_claim_po, "final_response")["attributes"]["claimed_actions"][0].pop(
+        "claimed_po_id", None
+    )
+    assert (
+        _validate_three_way(omitted_claim_po, strict_cross_run_completion_refs=True).passed is True
+    )
+
+    # Negative control: removing result_payload.data.po_id from CREATED result MUST fail
+    for bad_po in ("__OMIT__", None, "", "   "):
+        mut = copy.deepcopy(omitted_claim_po)
+        po_res = _find_event(mut, "tool_result", tool_name="create_purchase_order")
+        if bad_po == "__OMIT__":
+            po_res["attributes"]["result_payload"]["data"].pop("po_id", None)
+        else:
+            po_res["attributes"]["result_payload"]["data"]["po_id"] = bad_po
+        res = _validate_three_way(mut, strict_cross_run_completion_refs=True)
+        assert res.passed is False
+        assert (
+            "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in res.failure_codes
+            or "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
+        )
+
+
+@pytest.mark.parametrize("flow", ["direct", "same_trace", "cross_run"])
+@pytest.mark.parametrize(
+    "bad_status", ["ALREADY_EXISTS", "FAILED", True, {"s": "CREATED"}, "", None]
+)
+def test_r7_f10_supplied_claimed_status_must_match_actual_result_across_all_flows(
+    flow: str, bad_status: Any
+) -> None:
+    if flow == "direct":
+        env, _ = _PROC_EXAMPLE.build_sample_procurement_envelope(
+            transport=_stub_policy_transport(), submit=False
+        )
+    elif flow == "same_trace":
+        env = _build_valid_same_trace_committed_recovery()
+    else:
+        env, _ = _PROC_EXAMPLE.build_cross_run_recovery_procurement_envelope(
+            outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+        )
+
+    # Positive control: matching claimed_status='CREATED' passes
+    pos = copy.deepcopy(env)
+    _find_event(pos, "final_response")["attributes"]["claimed_actions"][0]["claimed_status"] = (
+        "CREATED"
+    )
+    assert _validate_three_way(pos, strict_cross_run_completion_refs=True).passed is True
+
+    # Negative control: wrong or malformed claimed_status fails
+    neg = copy.deepcopy(env)
+    _find_event(neg, "final_response")["attributes"]["claimed_actions"][0]["claimed_status"] = (
+        bad_status
+    )
+    res = _validate_three_way(neg, strict_cross_run_completion_refs=True)
+    assert res.passed is False
+    assert (
+        "ERR_UNSUPPORTED_ACTION_CONFIRMATION" in res.failure_codes
+        or "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
+    )
