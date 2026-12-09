@@ -43,9 +43,38 @@ pnpm build
 
 `Frontend checks` runs these commands on every PR and push targeting `main` or `dev`, with a frozen lockfile. ESLint checks the dashboard and TypeScript test/config files; Next.js generates route types and TypeScript checks both the application and the central test suite. Vitest and React Testing Library run tests under `tests/unit/dashboard`. The build compiles and prerenders the minimal dashboard for production.
 
-The initial rendering smoke test verifies that the entry page mounts with an accessible heading and an empty application state. It validates the frontend harness, not application behavior, API integration, or browser flows. There is no coverage threshold until meaningful dashboard features exist. Add unit tests here as components are implemented; browser flows belong under `tests/e2e/ui` and will need a separate runner. Async Server Components should be tested through integration or browser tests rather than this synchronous rendering harness.
+The initial rendering smoke test verifies that the entry page mounts with an accessible heading and an empty application state. It validates the frontend harness, not application behavior, API integration, or browser flows. There is no coverage threshold until meaningful dashboard features exist. Add unit tests here as components are implemented. Async Server Components should be tested through integration or browser tests rather than this synchronous rendering harness.
+
+### Dashboard browser tests
+
+Browser flows live under `tests/e2e/ui` and run with Playwright (`playwright.config.ts`, Chromium, one worker):
+
+```sh
+pnpm exec playwright install chromium   # once per machine
+pnpm test:e2e                           # builds the dashboard, then runs the browser tests
+```
+
+They cover sign-in and the route guard, the Trace Explorer (filters, pagination, returning from a trace) and Trace Detail (ordered events, RAG retrieval and citations, proposed, blocked, failed and succeeded actions, and malformed or partial responses).
+
+**What they run against.** The tests start the built dashboard and `tests/e2e/support/stub-api.mjs`, a small server that answers the contract in [`docs/api/trace-explorer-contract.md`](../api/trace-explorer-contract.md) from committed trace fixtures. The stub has test-only control endpoints under `/__test__` and is not the live API. These tests therefore prove the dashboard against the contract, not that a real request reaches the dashboard.
+
+**Live checks.** `tests/e2e/ui/full_path.live.spec.ts` is the request → application → trace → database → dashboard check. It skips itself until `TRUSTOPS_LIVE_API_URL` is set, because the API, a runnable reference-application entry point and a database service do not exist yet. Run it with `pnpm test:e2e:live` once they do.
+
+Set `TRUSTOPS_RECORD_VIDEO=1` to record each test as a video under `test-results/`.
 
 `Frontend checks` is already required on both `dev` and `main`, alongside `Python checks` and `Secret scan`. Keep both permanent branches. New workflows are activated in implementation PRs targeting `dev`, then promoted with their implementation to `main`.
+
+## Database migrations and PostgreSQL integration tests
+
+Root [`migrations/`](../../migrations/README.md) is the single authoritative SQL migration directory. Apply and verify migrations against PostgreSQL 17 using:
+
+```sh
+uv run --locked --all-packages python scripts/apply_migrations.py
+uv run --locked --all-packages python scripts/apply_migrations.py --check
+uv run --locked --all-packages pytest -v tests/integration/test_migrations_and_claim_consumption_postgres.py
+```
+
+`PostgreSQL Integration CI` (`.github/workflows/integration-tests.yml`) runs these commands against a disposable PostgreSQL 17 service container on PRs and pushes to `main` and `dev`. Each integration test executes inside a temporary isolated schema and cleans it up on teardown.
 
 ## Remaining stages
 
@@ -53,7 +82,7 @@ Inactive templates are prepared in `.github/workflow-templates/`. Follow the
 [workflow activation guide](workflow-activation.md) to activate each in the same
 PR as its implementation and tests. They do not currently run or count as checks.
 
-- Database, migrations, API integration, and end-to-end tests: add with the first working API and database setup.
+- Full API integration and end-to-end tests (`compose.test.yml`, `tests/e2e/api`): add with the first working FastAPI routes and Compose stack.
 - Container builds and Compose validation: add with real Dockerfiles and Compose services.
 - Prompt-injection, approval-bypass, and redaction tests: add with the features they exercise.
 - AI quality gate: add with an executable evaluation script, versioned evaluation data, and agreed thresholds.

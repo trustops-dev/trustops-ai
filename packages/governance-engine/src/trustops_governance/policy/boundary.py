@@ -89,14 +89,31 @@ def parse_supplier(check_input: Mapping[str, Any]) -> SupplierEvidence | None:
     )
 
 
+# The adapter's findings about the check, in the order of ``CheckFindings``.
+CHECK_FINDINGS = (
+    "policy_set_version_matches",
+    "context_consistent",
+    "request_well_formed",
+    "evidence_consistency_findings",
+    "evidence_unresolved",
+)
+
+
 def parse_check_findings(check_input: Mapping[str, Any]) -> CheckFindings:
-    """Findings about the check itself are optional: absent means that none was raised."""
+    """The adapter's findings about the check. Each one is mandatory (GD-37, amended).
+
+    A finding that is left out was not verified: it is recorded as missing and the check blocks
+    (AG-07). It never stands for a clean result. A finding that is present must be well formed.
+    """
+    missing = tuple(key for key in CHECK_FINDINGS if key not in check_input)
+    present = {key: check_input[key] for key in CHECK_FINDINGS if key in check_input}
     return CheckFindings(
-        policy_set_version_matches=_flag_or(check_input, "policy_set_version_matches", True),
-        context_consistent=_flag_or(check_input, "context_consistent", True),
-        request_well_formed=_flag_or(check_input, "request_well_formed", True),
-        evidence_consistency_findings=_findings(check_input, required=False),
-        evidence_unresolved=_flag_or(check_input, "evidence_unresolved", False),
+        policy_set_version_matches=_flag_or(present, "policy_set_version_matches", True),
+        context_consistent=_flag_or(present, "context_consistent", True),
+        request_well_formed=_flag_or(present, "request_well_formed", True),
+        evidence_consistency_findings=_findings(present, required=False),
+        evidence_unresolved=_flag_or(present, "evidence_unresolved", False),
+        missing_checks=missing,
     )
 
 
@@ -126,9 +143,9 @@ def parse_aggregation_input(
 
 
 def _findings(data: Mapping[str, Any], *, required: bool) -> tuple[str, ...]:
-    raw = data.get("evidence_consistency_findings")
-    if raw is None and not required:
+    if "evidence_consistency_findings" not in data and not required:
         return ()
+    raw = data.get("evidence_consistency_findings")
     if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
         raise InvalidCheckInput("evidence_consistency_findings: must be a list of text")
     return tuple(raw)
@@ -196,7 +213,7 @@ def _flag(parent: Mapping[str, Any], key: str, where: str) -> bool:
 
 
 def _flag_or(parent: Mapping[str, Any], key: str, default: bool) -> bool:
-    """A flag that may be absent. A value that is present must be a real boolean."""
+    """A flag that may be absent from ``parent``. A value that is present must be a boolean."""
     value = parent.get(key, default)
     if not isinstance(value, bool):
         raise InvalidCheckInput(f"{key}: must be true or false")
