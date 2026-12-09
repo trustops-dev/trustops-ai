@@ -7,3 +7,8 @@ c8503cb8075c68105bf66155849b45b411e5b731:docs/architecture/reference-application
 
 # Verified mock idempotency key for the missing-approval gate test; not a credential.
 865c9f746fe4fc40f3389c59e12f8dfdb5d83b45:tests/unit/reference_applications/test_procurement_boundaries.py:generic-api-key:458
+
+# Verified mock idempotency keys in the Procurement STUB_CONTRACT_TEST example; not credentials.
+08882550c1ec4cbd0cb589d92ee7fae7aee5c176:docs/examples/procurement_sdk_example.py:generic-api-key:637
+08882550c1ec4cbd0cb589d92ee7fae7aee5c176:docs/examples/procurement_sdk_example.py:generic-api-key:660
+08882550c1ec4cbd0cb589d92ee7fae7aee5c176:docs/examples/procurement_sdk_example.py:generic-api-key:669

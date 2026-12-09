@@ -64,5 +64,9 @@ jobs:
           uv run --no-sync python scripts/apply_migrations.py
           uv run --no-sync python scripts/apply_migrations.py --check
 
-      - name: Run PostgreSQL migration and claim-consumption integration tests
-        run: uv run --no-sync pytest -vv --tb=short tests/integration/test_migrations_and_claim_consumption_postgres.py
+      - name: Run PostgreSQL migration, ORM, and API vertical-slice integration tests
+        run: >-
+          uv run --no-sync pytest -vv --tb=short
+          tests/integration/test_migrations_and_claim_consumption_postgres.py
+          tests/integration/test_trace_ingestion_postgres.py
+          tests/integration/test_api_vertical_slice_postgres.py
