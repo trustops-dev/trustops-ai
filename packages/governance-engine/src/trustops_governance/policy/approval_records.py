@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from .canonical import canonical_bytes
 from .evidence import ApprovalStatus
 from .input_readers import (
     InvalidCheckInput,
@@ -165,6 +166,10 @@ def _order_arguments(value: object, where: str) -> Mapping[str, Any]:
     arguments = mapping(value, f"{where}.arguments")
     if set(arguments) != _ORDER_ARGUMENTS:
         raise InvalidCheckInput(f"{where}.arguments: must be exactly the six order arguments")
+    try:
+        canonical_bytes(arguments)
+    except (TypeError, ValueError):
+        raise InvalidCheckInput(f"{where}.arguments: cannot be digested") from None
     return arguments
 
 

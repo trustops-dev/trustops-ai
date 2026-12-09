@@ -5,6 +5,7 @@ application supplies none of the decision order, the agreement or the eligibilit
 only.
 """
 
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -263,6 +264,8 @@ def test_an_unreadable_approval_event_is_an_error(check: Any, event: dict[str, A
         {"sequence_number": -1},
         {"arguments": {"currency": "USD"}},
         {"arguments": None},
+        {"arguments": {**proposal_event()["arguments"], "total_amount": Decimal("16000.00")}},
+        {"arguments": {**proposal_event()["arguments"], "quantity": float("nan")}},
     ],
     ids=repr,
 )

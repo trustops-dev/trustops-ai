@@ -16,12 +16,36 @@ from trustops_governance.policy.approval_records import (
 )
 from trustops_governance.policy.source_records import (
     CALCULATION_RESULT_KEY,
+    REQUEST_KEY,
     SUPPLIER_RESULT_KEY,
     Resolved,
     read_calculation_result,
+    read_request,
     read_supplier_result,
     resolve,
 )
+
+# The trustops-canonical-json-v1 digest of the walkthrough arguments (as conftest.SAMPLE_DIGEST).
+SAMPLE_DIGEST = "sha256:ee183ae6305788e796dbfa8d1d4a7d844c79fafd9814ad01da3f46d69630fe64"
+
+
+def request_record() -> dict[str, Any]:
+    return {
+        "source_id": "fixture-requests",
+        "record_version": "req-v1",
+        "synthetic": True,
+        "request_id": "req_9001",
+        "request_revision": "rev_001",
+        "item_description": "16-inch Engineering Laptop",
+        "quantity": 20,
+        "total_amount": "16000.00",
+        "currency": "USD",
+        "supplier_id": "SUP-088",
+    }
+
+
+def resolve_request(record: dict[str, Any]) -> Resolved[Any]:
+    return resolve([record], key(request_record(), REQUEST_KEY), read_request)
 
 
 def supplier_result() -> dict[str, Any]:
@@ -143,7 +167,7 @@ def proposal_event() -> dict[str, Any]:
             "supplier_id": "SUP-088",
             "total_amount": "16000.00",
         },
-        "arguments_digest": "sha256:" + "a" * 64,
+        "arguments_digest": SAMPLE_DIGEST,
     }
 
 

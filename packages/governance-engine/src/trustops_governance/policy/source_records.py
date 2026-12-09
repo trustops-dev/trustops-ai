@@ -4,8 +4,8 @@ A source record is evidence; a value the application copies into the check input
 compare with it. Resolution never picks one of several records: anything but exactly one readable
 record is unresolved, and an unresolved record can never support an ``ALLOW``.
 
-Only the two records governance compares first are read here: the supplier result and the
-calculation result. Where the records come from (GD-24) is not decided, so this module takes the
+The request, the supplier result and the calculation result are read here; the approval and
+proposal records are in ``approval_records``. Where the records come from (GD-24) is not decided, so this module takes the
 records a source returned for a reference and judges them. It reads no file and no database.
 """
 
@@ -23,6 +23,7 @@ from .input_readers import (
     mapping,
     optional_identifier,
     optional_text,
+    positive_number,
     text,
 )
 
@@ -106,6 +107,21 @@ class CalculationResult:
     approval_rule_version: str
 
 
+@dataclass(frozen=True)
+class RequestRecord:
+    """Section 3.1: the request the user made, at one revision."""
+
+    provenance: Provenance
+    request_id: str
+    request_revision: str
+    item_description: str
+    quantity: int
+    total_amount: str
+    currency: str
+    supplier_id: str
+
+
+REQUEST_KEY = ("request_id", "request_revision")
 SUPPLIER_RESULT_KEY = ("trace_id", "supplier_check_result_id")
 CALCULATION_RESULT_KEY = ("trace_id", "calculation_result_id")
 
@@ -142,6 +158,20 @@ def _require_key(record: Mapping[str, Any], reference: Mapping[str, str]) -> Non
     for name, expected in reference.items():
         if record.get(name) != expected:
             raise InvalidCheckInput(f"record.{name}: does not match the reference")
+
+
+def read_request(raw: Mapping[str, Any]) -> RequestRecord:
+    where = "request"
+    return RequestRecord(
+        provenance=read_provenance(raw, where),
+        request_id=identifier(raw, "request_id", where),
+        request_revision=identifier(raw, "request_revision", where),
+        item_description=text(raw, "item_description", where),
+        quantity=positive_number(raw, "quantity", where),
+        total_amount=decimal_text(raw, "total_amount", where),
+        currency=text(raw, "currency", where),
+        supplier_id=identifier(raw, "supplier_id", where),
+    )
 
 
 def read_supplier_result(raw: Mapping[str, Any]) -> SupplierResult:

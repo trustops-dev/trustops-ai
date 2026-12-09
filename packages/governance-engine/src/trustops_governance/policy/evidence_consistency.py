@@ -1,4 +1,4 @@
-"""Supplied copies against their source records (evidence consistency rules EC-01 to EC-03).
+"""Supplied copies against their source records (evidence consistency rules EC-01 to EC-04, EC-07).
 
 The application copies a supplier result and a calculation result into the check input. Those
 copies are claims. Each one is compared, field by field, with the record resolved from source,
@@ -10,25 +10,30 @@ from, wait for the platform owner (GD-24).
 """
 
 from .approval_evidence import ApprovalSources
-from .approval_records import ApprovalEvent, ApprovalSource
+from .approval_records import ApprovalEvent, ApprovalSource, ProposalEvent
 from .authorization_context import (
     ApprovalRecord,
     AuthorizationContext,
     Calculation,
+    RequestSnapshot,
     SupplierRecord,
 )
 from .binding_findings import (
     APPROVAL_SNAPSHOT_MISMATCH,
+    ARGUMENT_MISMATCH,
+    BINDING_FAILED,
     CALCULATION_RECOMPUTE_MISMATCH,
     CALCULATION_SNAPSHOT_MISMATCH,
+    DIGEST_MISMATCH,
     EVIDENCE_UNRESOLVED,
     POLICY_VERSION_MISMATCH,
     STALE_RECORD,
     same_amount,
 )
+from .canonical import digest
 from .evidence import ApprovalEvidence, SupplierEvidence
 from .pre_tool_check import CheckInput
-from .source_records import CalculationResult, Resolved, SupplierResult
+from .source_records import CalculationResult, RequestRecord, Resolved, SupplierResult
 
 SUPPLIER_MISMATCH = "ERR_SNAPSHOT_SUPPLIER_EVIDENCE_MISMATCH"
 
@@ -182,4 +187,71 @@ def _approval_evidence_agrees(record: ApprovalSource, copy: ApprovalEvidence | N
         and same_amount(bound.total_amount, record.total_amount)
         and bound.currency == record.currency
         and bound.approval_level == record.approval_level
+    )
+
+
+def request_findings(
+    request: Resolved[RequestRecord],
+    proposal: Resolved[ProposalEvent],
+    context: AuthorizationContext,
+) -> list[str]:
+    """EC-04: the request the user made, against the proposed arguments and the supplied copy."""
+    source, event = request.record, proposal.record
+    if source is None or event is None:
+        return [EVIDENCE_UNRESOLVED]
+    agrees = _arguments_follow_request(source, event) and _request_copy_agrees(
+        source, context.request_snapshot
+    )
+    return [] if agrees and source.request_id == context.root_request_id else [ARGUMENT_MISMATCH]
+
+
+def _arguments_follow_request(source: RequestRecord, event: ProposalEvent) -> bool:
+    arguments, quantity = event.arguments, event.arguments.get("quantity")
+    return (
+        event.request_id == source.request_id
+        and event.request_revision == source.request_revision
+        and arguments.get("request_id") == source.request_id
+        and arguments.get("item_description") == source.item_description
+        and type(quantity) is int
+        and quantity == source.quantity
+        and arguments.get("supplier_id") == source.supplier_id
+        and same_amount(arguments.get("total_amount"), source.total_amount)
+        and arguments.get("currency") == source.currency
+    )
+
+
+def _request_copy_agrees(source: RequestRecord, copy: RequestSnapshot) -> bool:
+    return (
+        copy.request_revision == source.request_revision
+        and copy.item_description == source.item_description
+        and copy.quantity == source.quantity
+        and same_amount(copy.total_amount, source.total_amount)
+        and copy.currency == source.currency
+        and copy.supplier_id == source.supplier_id
+    )
+
+
+def proposal_findings(
+    proposal: Resolved[ProposalEvent], check_input: CheckInput, context: AuthorizationContext
+) -> list[str]:
+    """EC-07: the recorded proposal is the attempt being checked, with an honest digest."""
+    event = proposal.record
+    if event is None:
+        return [EVIDENCE_UNRESOLVED]
+    found = [] if _proposal_is_the_attempt(event, check_input, context) else [BINDING_FAILED]
+    recomputed = digest(dict(event.arguments))
+    if recomputed != event.arguments_digest or recomputed != context.arguments_digest:
+        found.append(DIGEST_MISMATCH)
+    return found
+
+
+def _proposal_is_the_attempt(
+    event: ProposalEvent, check_input: CheckInput, context: AuthorizationContext
+) -> bool:
+    return (
+        event.trace_id == context.trace_id
+        and event.proposal_id == context.proposal_id
+        and event.tool_name == check_input.proposal.tool
+        and event.request_revision == check_input.proposal.request_revision
+        and dict(event.arguments) == dict(context.validated_arguments)
     )

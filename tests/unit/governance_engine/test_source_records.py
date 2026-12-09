@@ -12,17 +12,30 @@ import pytest
 from tests.unit.governance_engine.source_records_data import (
     calculation_result,
     key,
+    request_record,
     resolve_calculation,
+    resolve_request,
     resolve_supplier,
     supplier_result,
 )
 
+from trustops_governance.policy.approval_records import (
+    APPROVAL_EVENT_KEY,
+    APPROVAL_RECORD_KEY,
+    PROPOSAL_EVENT_KEY,
+    read_approval_event,
+    read_approval_record,
+    read_proposal_event,
+)
+from trustops_governance.policy.canonical import digest
 from trustops_governance.policy.evidence import SupplierLookup
 from trustops_governance.policy.source_records import (
     CALCULATION_RESULT_KEY,
+    REQUEST_KEY,
     SUPPLIER_RESULT_KEY,
     Resolution,
     read_calculation_result,
+    read_request,
     read_supplier_result,
     resolve,
 )
@@ -181,11 +194,56 @@ def test_a_calculation_needs_every_field(name: str) -> None:
 
 
 def test_the_contract_example_records_are_readable() -> None:
-    """Keeps section 7.1 of the contract and the readers in step."""
+    """Keeps section 7.1 of the contract and the readers in step, digest included."""
     example = json.loads(re.findall(r"```json\n(.*?)\n```", CONTRACT.read_text("utf-8"), re.S)[0])
-    supplier, calculation = example["supplier_result"], example["calculation_result"]
-    found = (
-        resolve([supplier], key(supplier, SUPPLIER_RESULT_KEY), read_supplier_result),
-        resolve([calculation], key(calculation, CALCULATION_RESULT_KEY), read_calculation_result),
-    )
-    assert [item.resolution for item in found] == [Resolution.FOUND, Resolution.FOUND]
+    readers = {
+        "request": (REQUEST_KEY, read_request),
+        "supplier_result": (SUPPLIER_RESULT_KEY, read_supplier_result),
+        "calculation_result": (CALCULATION_RESULT_KEY, read_calculation_result),
+        "approval_event": (APPROVAL_EVENT_KEY, read_approval_event),
+        "approval_record": (APPROVAL_RECORD_KEY, read_approval_record),
+        "proposal_event": (PROPOSAL_EVENT_KEY, read_proposal_event),
+    }
+    assert set(example) == set(readers)
+    for kind, (names, read) in readers.items():
+        record = example[kind]
+        assert resolve([record], key(record, names), read).resolution == Resolution.FOUND, kind
+    proposal = example["proposal_event"]
+    assert digest(proposal["arguments"]) == proposal["arguments_digest"]
+
+
+# --- request ------------------------------------------------------------------------------
+
+
+def test_a_consistent_request_is_found() -> None:
+    resolved = resolve_request(request_record())
+    assert resolved.record is not None
+    assert (resolved.record.quantity, resolved.record.total_amount) == (20, "16000.00")
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("total_amount", 16000),
+        ("total_amount", "16,000.00"),
+        ("total_amount", "0.00"),
+        ("quantity", "20"),
+        ("quantity", 0),
+        ("quantity", -1),
+        ("quantity", 20.0),
+        ("quantity", True),
+        ("item_description", None),
+        ("currency", 840),
+        ("supplier_id", " "),
+        ("synthetic", False),
+    ],
+    ids=repr,
+)
+def test_a_request_that_breaks_the_contract_is_unreadable(name: str, value: object) -> None:
+    resolved = resolve_request({**request_record(), name: value})
+    assert resolved.resolution == Resolution.UNREADABLE
+
+
+def test_a_request_filed_under_another_revision_is_unreadable() -> None:
+    resolved = resolve_request({**request_record(), "request_revision": "rev_002"})
+    assert resolved.resolution == Resolution.UNREADABLE

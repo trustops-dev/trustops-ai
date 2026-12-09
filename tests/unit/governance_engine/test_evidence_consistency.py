@@ -9,31 +9,42 @@ from typing import Any
 import pytest
 from tests.unit.governance_engine.source_records_data import (
     calculation_result,
+    key,
+    proposal_event,
+    request_record,
     resolve_calculation,
+    resolve_request,
     resolve_supplier,
     sources,
     supplier_result,
 )
 
+from trustops_governance.policy.approval_records import PROPOSAL_EVENT_KEY, read_proposal_event
 from trustops_governance.policy.authorization_context import parse_authorization_context
 from trustops_governance.policy.binding_findings import (
     APPROVAL_SNAPSHOT_MISMATCH,
+    ARGUMENT_MISMATCH,
+    BINDING_FAILED,
     CALCULATION_RECOMPUTE_MISMATCH,
     CALCULATION_SNAPSHOT_MISMATCH,
+    DIGEST_MISMATCH,
     EVIDENCE_UNRESOLVED,
     POLICY_VERSION_MISMATCH,
     STALE_RECORD,
 )
 from trustops_governance.policy.boundary import parse_check_input
+from trustops_governance.policy.canonical import digest
 from trustops_governance.policy.evidence_consistency import (
     SUPPLIER_MISMATCH,
     approval_copy_findings,
     calculation_findings,
+    proposal_findings,
+    request_findings,
     supplier_evidence,
     supplier_findings,
 )
 from trustops_governance.policy.results import PolicyResult, ReasonCode
-from trustops_governance.policy.source_records import Resolution, Resolved
+from trustops_governance.policy.source_records import Resolution, Resolved, resolve
 from trustops_governance.policy.supplier_rule import evaluate_supplier
 
 RULE_VERSION = "kb_v3"  # the approval rule version of purchase_configuration
@@ -355,3 +366,179 @@ def test_no_approval_copy_blocks(purchase_input: dict[str, Any], missing: str) -
 
 def test_an_unresolved_approval_blocks(purchase_input: dict[str, Any]) -> None:
     assert approval_copy_check(purchase_input, record=[]) == [EVIDENCE_UNRESOLVED]
+
+
+# --- EC-04 request and arguments ----------------------------------------------------------
+
+
+def resolved_proposal(event: dict[str, Any]) -> Resolved[Any]:
+    return resolve([event], key(event, PROPOSAL_EVENT_KEY), read_proposal_event)
+
+
+def request_check(
+    data: dict[str, Any],
+    request: dict[str, Any] | None = None,
+    event: dict[str, Any] | None = None,
+) -> list[str]:
+    return request_findings(
+        resolve_request(request or request_record()),
+        resolved_proposal(event or proposal_event()),
+        parse_authorization_context(data),
+    )
+
+
+def test_a_consistent_request_gives_no_finding(purchase_input: dict[str, Any]) -> None:
+    assert request_check(purchase_input) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("total_amount", "1.00"),
+        ("currency", "EUR"),
+        ("supplier_id", "SUP-077"),
+        ("item_description", "15-inch Laptop"),
+        ("quantity", 21),
+    ],
+)
+def test_a_request_that_differs_from_the_arguments_blocks(
+    purchase_input: dict[str, Any], name: str, value: object
+) -> None:
+    assert request_check(purchase_input, {**request_record(), name: value}) == [ARGUMENT_MISMATCH]
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("total_amount", "1.00"),
+        ("currency", "EUR"),
+        ("supplier_id", "SUP-077"),
+        ("item_description", "15-inch Laptop"),
+        ("quantity", 21),
+        ("quantity", "20"),
+        ("quantity", 20.0),
+        ("request_id", "req_9999"),
+    ],
+)
+def test_arguments_that_differ_from_the_request_block(
+    purchase_input: dict[str, Any], name: str, value: object
+) -> None:
+    event = proposal_event()
+    event["arguments"] = {**event["arguments"], name: value}
+    assert request_check(purchase_input, event=event) == [ARGUMENT_MISMATCH]
+
+
+@pytest.mark.parametrize(
+    ("name", "value"), [("request_id", "req_9999"), ("request_revision", "rev_002")]
+)
+def test_a_proposal_for_another_request_blocks(
+    purchase_input: dict[str, Any], name: str, value: str
+) -> None:
+    assert request_check(purchase_input, event={**proposal_event(), name: value}) == [
+        ARGUMENT_MISMATCH
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("request_revision", "rev_002"),
+        ("item_description", "15-inch Laptop"),
+        ("quantity", 21),
+        ("total_amount", "1.00"),
+        ("currency", "EUR"),
+        ("supplier_id", "SUP-077"),
+    ],
+)
+def test_a_supplied_request_copy_that_differs_blocks(
+    purchase_input: dict[str, Any], name: str, value: object
+) -> None:
+    purchase_input["authorization"]["request_snapshot"][name] = value
+    assert request_check(purchase_input) == [ARGUMENT_MISMATCH]
+
+
+def test_a_request_for_another_root_than_the_attempt_blocks(
+    purchase_input: dict[str, Any],
+) -> None:
+    """Request, arguments and copy agree with each other, but not with the attempt's root."""
+    purchase_input["authorization"]["root_request_id"] = "req_9999"
+    assert request_check(purchase_input) == [ARGUMENT_MISMATCH]
+
+
+def test_equal_amounts_written_differently_agree(purchase_input: dict[str, Any]) -> None:
+    purchase_input["authorization"]["request_snapshot"]["total_amount"] = "16000.0"
+    assert request_check(purchase_input, {**request_record(), "total_amount": "16000.000"}) == []
+
+
+@pytest.mark.parametrize("which", ["request", "proposal"])
+def test_an_unresolved_request_or_proposal_blocks(
+    purchase_input: dict[str, Any], which: str
+) -> None:
+    context = parse_authorization_context(purchase_input)
+    request = (
+        Resolved(Resolution.MISSING) if which == "request" else resolve_request(request_record())
+    )
+    proposal = (
+        Resolved(Resolution.MISSING) if which == "proposal" else resolved_proposal(proposal_event())
+    )
+    assert request_findings(request, proposal, context) == [EVIDENCE_UNRESOLVED]
+
+
+# --- EC-07 the recorded proposal ----------------------------------------------------------
+
+
+def proposal_check(data: dict[str, Any], event: dict[str, Any] | None = None) -> list[str]:
+    return proposal_findings(
+        resolved_proposal(event or proposal_event()),
+        parse_check_input(data),
+        parse_authorization_context(data),
+    )
+
+
+def test_the_recorded_proposal_is_the_attempt(purchase_input: dict[str, Any]) -> None:
+    assert proposal_check(purchase_input) == []
+
+
+def test_a_wrong_but_well_formed_digest_blocks(purchase_input: dict[str, Any]) -> None:
+    event = {**proposal_event(), "arguments_digest": "sha256:" + "0" * 64}
+    assert proposal_check(purchase_input, event) == [DIGEST_MISMATCH]
+
+
+def test_a_supplied_digest_that_differs_from_the_recomputed_one_blocks(
+    purchase_input: dict[str, Any],
+) -> None:
+    purchase_input["authorization"]["arguments_digest"] = "sha256:" + "0" * 64
+    assert proposal_check(purchase_input) == [DIGEST_MISMATCH]
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("trace_id", "trace_other"),
+        ("proposal_id", "prop_po_02"),
+        ("tool_name", "get_supplier"),
+        ("request_revision", "rev_002"),
+    ],
+)
+def test_a_recorded_proposal_for_another_attempt_blocks(
+    purchase_input: dict[str, Any], name: str, value: str
+) -> None:
+    assert proposal_check(purchase_input, {**proposal_event(), name: value}) == [BINDING_FAILED]
+
+
+def test_recorded_arguments_other_than_the_validated_ones_block(
+    purchase_input: dict[str, Any],
+) -> None:
+    """The recorded digest is honest for the recorded arguments, which are not the validated."""
+    event = proposal_event()
+    event["arguments"] = {**event["arguments"], "quantity": 21}
+    event["arguments_digest"] = digest(event["arguments"])
+    assert proposal_check(purchase_input, event) == [BINDING_FAILED, DIGEST_MISMATCH]
+
+
+def test_an_unresolved_proposal_blocks(purchase_input: dict[str, Any]) -> None:
+    context = parse_authorization_context(purchase_input)
+    check_input = parse_check_input(purchase_input)
+    assert proposal_findings(Resolved(Resolution.AMBIGUOUS), check_input, context) == [
+        EVIDENCE_UNRESOLVED
+    ]
