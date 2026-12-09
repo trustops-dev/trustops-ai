@@ -14,10 +14,13 @@
     "lint": "eslint . --max-warnings 0",
     "typecheck": "pnpm --filter @trustops/dashboard typecheck && tsc --project tsconfig.tests.json --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "test:e2e": "pnpm build && playwright test",
+    "test:e2e:live": "playwright test -c playwright.live.config.ts"
   },
   "devDependencies": {
     "@eslint/js": "9.39.5",
+    "@playwright/test": "1.65.1",
     "@testing-library/dom": "10.4.2",
     "@testing-library/jest-dom": "7.0.1",
     "@testing-library/react": "16.3.3",
