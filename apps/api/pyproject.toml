@@ -3,7 +3,15 @@ name = "trustops-api"
 version = "0.1.0"
 description = "FastAPI composition and HTTP adapters for TrustOps AI."
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "fastapi>=0.115.0",
+    "psycopg[binary]>=3.2",
+    "pydantic>=2.9.0",
+    "sqlalchemy>=2.0.35",
+    "trustops-instrumentation-sdk",
+    "trustops-platform-core",
+    "uvicorn>=0.30.0",
+]
 
 [build-system]
 requires = ["hatchling==1.32.4"]

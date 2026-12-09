@@ -247,6 +247,12 @@ def purchase_input() -> dict[str, Any]:
             "approver_level_satisfies_required": True,
         },
         "supplier": {"lookup_outcome": "FOUND", "supplier_id": "SUP-088", "status": "APPROVED"},
+        # The five check-level findings, supplied and clean: each is mandatory (GD-37 item 7).
+        "policy_set_version_matches": True,
+        "context_consistent": True,
+        "request_well_formed": True,
+        "evidence_consistency_findings": [],
+        "evidence_unresolved": False,
         "authorization": sample_authorization(),
     }
 

@@ -40,6 +40,16 @@ ALL_PASSED = "ALL_APPLICABLE_PASSED"
 BUNDLE_VERSION = "test-policy-set-test"  # the policy set id and version of full_configuration
 
 
+# The five adapter findings, supplied and clean. Each one is mandatory (GD-37, amended).
+CLEAN_FINDINGS: dict[str, Any] = {
+    "policy_set_version_matches": True,
+    "context_consistent": True,
+    "request_well_formed": True,
+    "evidence_consistency_findings": [],
+    "evidence_unresolved": False,
+}
+
+
 def request() -> dict[str, Any]:
     """A valid approved purchase above the threshold, in stage APPROVED, supplier approved."""
     return {
@@ -65,6 +75,7 @@ def request() -> dict[str, Any]:
             "approver_level_satisfies_required": True,
         },
         "supplier": {"lookup_outcome": "FOUND", "supplier_id": "sup-1", "status": "APPROVED"},
+        **CLEAN_FINDINGS,
     }
 
 
@@ -226,18 +237,50 @@ def test_a_failed_policy_outranks_a_check_level_problem(
     assert verdict_of(engine.check(failing, full_configuration)) == ("BLOCK", MANDATORY_FAILED)
 
 
-def test_findings_that_are_left_out_mean_that_none_was_raised(
-    full_configuration: dict[str, Any],
+def without(names: tuple[str, ...]) -> dict[str, Any]:
+    """The valid request with the named adapter findings left out."""
+    return {key: value for key, value in request().items() if key not in names}
+
+
+def test_explicit_clean_findings_allow(full_configuration: dict[str, Any]) -> None:
+    """The positive control: the same request with every finding supplied is allowed."""
+    assert verdict_of(engine.check(request(), full_configuration)) == ("ALLOW", ALL_PASSED)
+
+
+def test_leaving_out_every_finding_blocks(full_configuration: dict[str, Any]) -> None:
+    """Nour's case: a check that was not reported was not verified. It is never clean."""
+    outcome = engine.check(without(tuple(CLEAN_FINDINGS)), full_configuration)
+    assert set(results_of(outcome).values()) == {"PASS"}
+    assert verdict_of(outcome) == ("BLOCK", FAIL_CLOSED)
+
+
+@pytest.mark.parametrize("name", CLEAN_FINDINGS)
+def test_leaving_out_any_one_finding_blocks(name: str, full_configuration: dict[str, Any]) -> None:
+    outcome = engine.check(without((name,)), full_configuration)
+    assert verdict_of(outcome) == ("BLOCK", FAIL_CLOSED)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("policy_set_version_matches", "context_consistent"),
+        ("request_well_formed", "evidence_consistency_findings", "evidence_unresolved"),
+        tuple(CLEAN_FINDINGS)[:4],
+    ],
+    ids=["two", "three", "four"],
+)
+def test_leaving_out_some_findings_blocks(
+    names: tuple[str, ...], full_configuration: dict[str, Any]
 ) -> None:
-    explicit = {
-        **request(),
-        "policy_set_version_matches": True,
-        "context_consistent": True,
-        "request_well_formed": True,
-        "evidence_consistency_findings": [],
-        "evidence_unresolved": False,
-    }
-    assert engine.check(explicit, full_configuration) == engine.check(request(), full_configuration)
+    outcome = engine.check(without(names), full_configuration)
+    assert verdict_of(outcome) == ("BLOCK", FAIL_CLOSED)
+
+
+def test_a_failed_policy_outranks_missing_findings(full_configuration: dict[str, Any]) -> None:
+    failing = {**combination("missing", "APPROVED", "approved")}
+    for name in CLEAN_FINDINGS:
+        failing.pop(name, None)
+    assert verdict_of(engine.check(failing, full_configuration)) == ("BLOCK", MANDATORY_FAILED)
 
 
 # --- the policy set and the configuration -------------------------------------------------
