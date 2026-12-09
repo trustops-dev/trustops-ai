@@ -4,8 +4,8 @@
 |---|---|
 | **Task** | [TAI-13 · S1-07 Sprint 1 Closeout: Completion Verification & Gap Audit](https://trustopus.atlassian.net/browse/TAI-13) |
 | **Auditor** | Malak Sayed |
-| **Date** | 2026-10-20 |
-| **Audited state** | `dev` at commit `59767ba` (all merged Sprint 1 work), plus the closed taxonomy PR #15 |
+| **Date** | 2026-10-20; re-run 2026-10-25 (see [section 9](#9-re-audit-2026-10-25)) |
+| **Audited state** | `dev` at commit `59767ba` (all merged Sprint 1 work, unchanged on 2026-10-25), plus the closed taxonomy PR #15 and, in the re-run, the open taxonomy PR #19 at `d24aa32` |
 | **Scope** | Verification only. No contract was edited. Each gap is routed to its owner. |
 
 ## 1. Result
@@ -14,12 +14,12 @@
 
 | Question | Answer |
 |---|---|
-| Are all six contracts written? | **5 of 6.** The failure taxonomy (S1-03) is not on `dev`. |
+| Are all six contracts written? | **5 of 6 on `dev`.** The failure taxonomy (S1-03) is now written in open PR #19 but is not on `dev`. |
 | Does every contract have the sign-offs its own TESTS section names? | **No. 0 of 6.** |
 | Do the hand-validated fixtures pass? | **RAG fixture: passes, with notes. Procurement fixtures: do not pass** (5 written rules broken). |
 | Does each of the 8 failure classes have an app, mechanism and owner? | **Yes, all 8.** Three have no approved schedule. |
 | Are the four named decisions closed? | **2 of 4.** Provider and orchestration are chosen. MLflow-vs-fallback and split ratio are open. |
-| Gaps found | **17:** 2 Critical, 7 High, 5 Medium, 3 Low ([section 6](#6-gap-list)). |
+| Gaps found | **17, of which 16 open:** 1 Critical, 8 High, 5 Medium, 2 Low, 1 resolved ([section 6](#6-gap-list)). |
 
 All six Jira tasks (TAI-7 to TAI-12) show **Done**. The evidence below does not support that for any of them under its own TESTS section.
 
@@ -33,7 +33,7 @@ Legend: **Met** · **Partly** (written, but a TESTS item is missing) · **Not me
 |---|---|---|---|---|---|
 | **S1-01** App behavior (TAI-7, Nour) | Yes, 12 docs, PR #11 | Ahmed, Mohab, Mohamed, Alaa, written | **0 of 4.** The sign-off table in [handoffs.md](../architecture/reference-applications/handoffs.md#sign-off-record-template) is all PENDING. [acceptance.md](../architecture/reference-applications/acceptance.md) says BLOCKED. PR #11 was approved by Malak only. | Coverage check (8 classes): met. Hand-walk of the state machine against the S1-02 schema: not recorded. | **Partly** |
 | **S1-02** Trace schema (TAI-8, Mohab) | Yes, PR #16 | None named | PR approved by Nour | Fixture walkthrough: **fails for procurement** ([section 3](#3-trace-fixture-validation)). Field-group coverage: met. Decision log: met (10 gaps, no recorded answers). | **Partly** |
-| **S1-03** Taxonomy and evaluators (TAI-9, Ahmed) | **No.** Only on closed PR #15 | Peer review against the taxonomy checklist | **None.** PR #15 was never reviewed and was closed. | Self-audit (no evaluator output used as its own label): met in the PR text. Checklist items missing, see G-01. | **Not met** |
+| **S1-03** Taxonomy and evaluators (TAI-9, Ahmed) | **Not on `dev`.** Replaced by open PR #19 (targets `dev`, CI green) | Peer review against the taxonomy checklist | **None yet.** PR #19 has 0 reviews; Nour and Malak are requested. | Self-audit (no evaluator output used as its own label): met in the PR text. Content now covers most of G-01. | **Partly** (was Not met) |
 | **S1-04** Governance (TAI-10, Mohamed) | Yes, PR #14 | All five teammates acknowledge | **0 of 5.** The contract's own header says no teammate has reviewed it. PR approved by Nour. | Traceability, structural separation, non-overwrite: all met ([contract §3, §7.1](../architecture/governance/governance-contract.md), [decision-flow.md](../architecture/governance/decision-flow.md)). | **Partly** |
 | **S1-05** Dataset and experiments (TAI-11, Alaa) | Yes, PR #18 | None named | PR approved by Nour | Source mapping: met. Completeness: partly, many fields are PENDING ([G-14](#6-gap-list)). Open decisions flagged: met. | **Partly** |
 | **S1-06** Dashboard UX (TAI-12, Malak) | Yes, PR #17 | Nour, Ahmed, Mohab, Mohamed, Alaa acknowledge | **0 of 5.** The [owner packet](../architecture/dashboard/owner-review-packet.md) is prepared and not sent. PR approved by Nour. | Coverage check: met (17 contract tests pass). Paper walkthrough: met ([paper-walkthroughs.md](../architecture/dashboard/paper-walkthroughs.md)). | **Partly** |
@@ -117,7 +117,7 @@ Severity: **Critical** blocks Sprint 2 production work. **High** blocks a specif
 
 | ID | Sev | Gap | Owner | Evidence |
 |---|---|---|---|---|
-| G-01 | Critical | **S1-03 is not on `dev`.** The taxonomy exists only on PR #15, which targeted `main`, was never reviewed and was closed. It has nine class definitions but no worked examples, no expected evaluator signals, no six evaluator-family output contracts, no RCA cause set and no RQ metric plan, all of which TAI-9 requires. Its annotation guide has no worked examples, although proposal §O.3 requires examples for all eight classes. It says "approved" with no approval. It has no primary-label precedence rule (OD-09). The PR also carries stale copies of governance and acceptance files that would overwrite newer content if merged. The ticket says this blocks S2-03 and S3-02. | Ahmed | PR #15; TAI-9 |
+| G-01 | High (was Critical) | **S1-03 is written but not merged or reviewed.** PR #15 was closed. Its replacement, PR #19, fixes the content problems found on 2026-10-20 (see [section 9](#9-re-audit-2026-10-25)) and CI is green, but it is open, has no review, and its status is "candidate pending cross-team sign-off". Four trace-integration deferrals (F-04, F-05, F-09, F-10 in its findings file) are PENDING from Ahmed and Mohab, and its own merge gate says NO-GO until they are decided. Still open: no worked example with `PROMPT_INJECTION` as the primary label; the precedence rule (OD-09) is written but unsigned. The ticket says S1-03 blocks S2-03 and S3-02. | Ahmed for the deferral decisions; Nour and Malak to review | [PR #19](https://github.com/trustops-dev/trustops-ai/pull/19); TAI-9 |
 | G-02 | Critical | **S1-01 has 0 of 4 required written sign-offs** (Ahmed, Mohab, Mohamed, Alaa). | Ahmed, Mohab, Mohamed, Alaa; Nour coordinates | [handoffs.md](../architecture/reference-applications/handoffs.md#sign-off-record-template) |
 | G-03 | High | **S1-04 has 0 of 5 acknowledgements.** The contract is unreviewed by its own header. | Mohamed to circulate; Nour, Mohab, Ahmed, Alaa, Malak to reply | [governance-contract.md](../architecture/governance/governance-contract.md) |
 | G-04 | High | **S1-06 has 0 of 5 owner acknowledgements.** The review packet is ready and not sent. | Malak (send); Nour, Ahmed, Mohab, Mohamed, Alaa (reply) | [owner-review-packet.md](../architecture/dashboard/owner-review-packet.md) |
@@ -130,14 +130,14 @@ Severity: **Critical** blocks Sprint 2 production work. **High** blocks a specif
 | G-11 | Medium | **Split ratio is not confirmed** (due before Week 7). Proposal §L.3 already sets a default of about 70/15/15, so this needs a one-line confirmation from Alaa and Ahmed. The fixtures' `split_group_key` values would also break pair grouping (F-9). | Alaa, Ahmed | S1-05 §7; proposal §L.3 |
 | G-12 | Medium | **Policy decisions blocking executable procurement:** calculation tool permission in PRE_APPROVAL (OD-02, GD-01), stub vs real policy timing (OD-06, GD-06), approval rule values and validity (OD-03, OD-04). Truth tables are not written. | Mohamed, Nour | [governance-contract.md §8-§10](../architecture/governance/governance-contract.md) |
 | G-13 | Medium | **Fixture hygiene:** results embedded in raw traces, `expected_relevant_doc_ids` undefined, label-bearing IDs, undefined timestamp meaning (F-7 to F-10). | Mohab; Alaa for F-9 | [section 3](#3-trace-fixture-validation) |
-| G-14 | Medium | **S1-05 is incomplete in places:** official wording of RQ1 to RQ4 is marked PENDING, although it is written in proposal §P and can be copied in; the final feature schema, evaluator output contracts, human-review label field and decision thresholds are also PENDING and depend on Ahmed (G-01). Separately, the four group ranges sum to 1,400 to 1,700 while the stated total is 1,500 to 1,800. This comes from proposal §O.1 itself, which S1-05 copies, so the plan owner should clarify it there. | Alaa, Ahmed | S1-05 §1, §4; proposal §O.1, §P |
+| G-14 | Medium | **S1-05 is incomplete in places:** official wording of RQ1 to RQ4 is marked PENDING, although it is written in proposal §P (PR #19's research protocol now restates it), so it can be copied in; the final feature schema, human-review label field and decision thresholds are also PENDING and depend on Ahmed (G-01; the evaluator input and output contracts now exist in PR #19). Separately, the four group ranges sum to 1,400 to 1,700 while the stated total is 1,500 to 1,800. This comes from proposal §O.1 itself, which S1-05 copies, so the plan owner should clarify it there. | Alaa, Ahmed | S1-05 §1, §4; proposal §O.1, §P |
 | G-15 | Low | **Release verdict producer (Q-10) and incomplete-evaluation handling (GD-13)** are tracked with both options kept. No screen changes either way. | Mohamed, Alaa | [open-decisions-both-options.md](../architecture/dashboard/open-decisions-both-options.md) |
 | G-16 | Low | **Schema document cleanup:** field-name typo (F-11), outdated model examples (F-13), and a file name with spaces and `&` in `docs/architecture/schemas/`. | Mohab | [section 3](#3-trace-fixture-validation) |
-| G-17 | Low | **Taxonomy script prints on import** (`taxonomy.py` ends with two `print` calls) and sits under `docs/` rather than the package path named in TAI-9. | Ahmed | PR #15 |
+| G-17 | Low | ~~Taxonomy script prints on import and sits under `docs/`.~~ **Resolved in PR #19** (takes effect on merge): the taxonomy is under `packages/reliability-engine/` with a loader, and the only `print` is in the schema export CLI script. | Ahmed | PR #15; PR #19 |
 
 ## 7. Go / no-go recommendation
 
-**NO-GO** for closing Sprint 1 or calling any contract frozen. Two Critical gaps and the missing sign-offs mean Sprint 2 would build on contracts nobody has confirmed.
+**NO-GO** for closing Sprint 1 or calling any contract frozen. One Critical gap (G-02) and the missing sign-offs mean Sprint 2 would build on contracts nobody has confirmed.
 
 **CONDITIONAL GO** for Sprint 2 to begin, in this shape:
 
@@ -148,7 +148,7 @@ Severity: **Critical** blocks Sprint 2 production work. **High** blocks a specif
 - Fixing the fixtures and the schema (G-05, G-07, G-13).
 
 **Must close before production application, SDK or schema code:**
-1. G-01: taxonomy merged to `dev`, reviewed.
+1. G-01: PR #19 reviewed and merged to `dev`, with the four deferrals decided.
 2. G-02 and G-03: written replies from the named owners. "Accepted with conditions" is enough if the conditions are listed.
 3. G-06 and G-07: one set of enumerations, and Schema v1 able to carry the S1-01 evidence.
 4. G-05: procurement fixtures pass the re-check.
@@ -164,3 +164,30 @@ Severity: **Critical** blocks Sprint 2 production work. **High** blocks a specif
 - Sign-offs given in chat or email cannot be seen. If any exist, link them here and the matching gap closes.
 - The fixture check covers what the schema document writes down. It cannot tell whether the document's rules are the right ones.
 - Run during the audit: the dashboard contract test (17 passed) and a relative-link check over `docs/` (no broken links). `tests/contract/test_workspace_packages.py` was not run because it needs the full workspace install.
+
+## 9. Re-audit (2026-10-25)
+
+**What changed since 2026-10-20.** `dev` has not moved (still `59767ba`). The only new work is Ahmed's PR #19 (`feature/ahmed-week1-reliability-contracts`, targets `dev`, open, 0 reviews, review requested from Nour and Malak). Everything not listed below is unchanged, so the other gaps stand as written.
+
+**G-01 against the 2026-10-20 list of missing items.**
+
+| Missing on 2026-10-20 | In PR #19 |
+|---|---|
+| Worked examples | Yes: [annotation-guide.md section 3](https://github.com/trustops-dev/trustops-ai/blob/feature/ahmed-week1-reliability-contracts/docs/reliability/annotation-guide.md), Procurement and RAG. Seven of the eight failure classes have a primary-label example. `PROMPT_INJECTION` has none (it appears only as a secondary finding). |
+| Expected evaluator signals | Yes, in the taxonomy table and its family-level signals. |
+| Six evaluator-family contracts | Yes: [evaluator-contracts-v1.md section 4](https://github.com/trustops-dev/trustops-ai/blob/feature/ahmed-week1-reliability-contracts/docs/reliability/evaluator-contracts-v1.md) names six families. Input and output JSON Schemas and Pydantic models are added. |
+| RCA cause set | Yes: nine fixed candidates (taxonomy section 5). |
+| RQ metric plan | Yes: [research-protocol.md](https://github.com/trustops-dev/trustops-ai/blob/feature/ahmed-week1-reliability-contracts/docs/reliability/research-protocol.md), RQ1 to RQ4. |
+| Precedence rule (OD-09) | Written (taxonomy section 2) but unsigned. |
+| False "approved" claim | Fixed: status is "candidate pending cross-team sign-off". |
+| Stale governance and acceptance files | Gone: the PR adds files and edits only `pyproject.toml` files and `uv.lock`. |
+| Script placement and `print` on import | Fixed (G-17). |
+
+**CI.** All six checks on head `d24aa32` pass (Python, Frontend, both dependency audits, dependency review, secret scan). The re-audit did not rerun the tests locally. It relies on CI and on the PR's own report of 84 passing tests.
+
+**What still blocks G-01.**
+1. The PR is unmerged and unreviewed. Malak's and Nour's reviews are outstanding.
+2. The PR's own findings file says NO-GO to merge until Ahmed and Mohab record a decision on four deferrals: canonical trace model and ID mapping (`doc_id` vs `document_id`, event vs span), evidence-reference resolver, `run_id` vs `evaluation_run_id`, and annotation persistence. All four are PENDING. These overlap G-07 (Mohab).
+3. No taxonomy sign-offs from Nour, Mohab, Alaa, Mohamed or Malak (taxonomy section 6).
+
+**Effect on the recommendation.** Unchanged: NO-GO to freeze, CONDITIONAL GO for Sprint 2. G-01 drops from Critical to High because the content now exists and passes CI. It closes when PR #19 is reviewed, the four deferrals are decided, and it is merged.
