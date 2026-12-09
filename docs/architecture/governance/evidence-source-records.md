@@ -1,0 +1,271 @@
+# Evidence source records (GD-24, Part A)
+
+**Status: PROPOSED by governance.** The interface, field names and package paths need Mohab's agreement (GD-24). The records are synthetic: they are not database-backed or production-authoritative evidence.
+
+**Implemented so far (pure functions, not yet called by `authorize`):** resolution (§1) and the `request`, `supplier_result` and `calculation_result` readers (§3.1 to §3.3) in `policy/source_records.py`; the `approval_event`, `approval_record` and `proposal_event` readers (§3.4 to §3.6) in `policy/approval_records.py`; the approval evidence governance derives itself (§3.7, §5: decision order, event and record agreement, approver eligibility) in `policy/approval_evidence.py`; the comparisons EC-01 to EC-04 and the recorded proposal against the attempt and its digest (EC-07) in `policy/evidence_consistency.py`; and the approver directory (§4) in `policy/approver_directory.py`, with the disabled synthetic file `policy-configuration/synthetic-procurement-approvers-v0.1.yaml`. Who supplies the records, and how `authorize` receives them and reports the diagnostics and provenance, waits for GD-24.
+
+It defines what Increment 2E supplies and what governance resolves and compares ([evidence consistency §2–§4](evidence-consistency-and-recovery.md)).
+
+## 1. Lookup
+
+Input: a record kind and a reference. Output: one result, and the record only when it is `FOUND`.
+
+| Result | Meaning |
+|---|---|
+| `FOUND` | Exactly one readable record of that kind |
+| `MISSING` | No record has the reference |
+| `DUPLICATED` | More than one identical record has it |
+| `AMBIGUOUS` | More than one differing record has it |
+| `UNREADABLE` | The source cannot be read, or the record breaks this contract |
+
+Anything but `FOUND` is `ERROR` with `EVIDENCE_UNRESOLVED`, so `BLOCK`. Governance never picks one of several records.
+
+**Sources and keys.** Each record kind has exactly one configured source, so the key is the kind plus its reference. A record produced inside a run is referenced with its `trace_id`; the approval record belongs to the registry and is not. A record whose own key fields differ from the reference is `UNREADABLE`.
+
+Proposed paths: `trustops_governance/ports/evidence_resolver.py` (interface), `trustops_governance/policy/evidence_consistency.py` (comparisons). The in-memory source belongs to the test or scenario fixtures.
+
+## 2. Identifiers and values
+
+- An identifier is non-blank text, compared exactly: case-sensitive, no trimming, no rewriting.
+- It is unique within its record kind and source. An event id is unique only within its trace.
+- `request_id` is the stable root request id. A revision changes `request_revision`, never `request_id`.
+- All identifiers are text. Their types in the SDK are Mohab's to confirm.
+
+**Approval level (open).** The policy set says `manager`; the trace fixtures say `MANAGER_L1`. Levels are matched exactly and nothing is translated until Mohab confirms the mapping.
+
+**Values.** A record that breaks one of these rules is `UNREADABLE`:
+
+| Value | Rule |
+|---|---|
+| Amounts | Decimal text in the policy set's format and precision; never a number |
+| Quantities, sequence numbers | Whole numbers, at least 1 |
+| Currency | Text, matched exactly and case-sensitively |
+| `arguments_digest` | `sha256:` and 64 lowercase hex characters |
+
+The **proposed** amount and currency are judged by the policy (`AMOUNT_INVALID`, `CURRENCY_UNSUPPORTED`). A well-formed digest that does not match the arguments is `ERR_ARG_DIGEST_MISMATCH`.
+
+- `approval_rule_version`, `policy_bundle_version` and the knowledge-base version are three separate identities and are never substituted for each other.
+
+## 3. Records
+
+Every record carries `source_id`, `record_version` and `synthetic` (must be `true` in Increment 2E). All fields below are required unless the last column says when they may be null.
+
+### 3.1 `request` — looked up by `request_id` and `request_revision`
+
+| Field | Type | Null allowed |
+|---|---|---|
+| `request_id`, `request_revision` | identifier | Never |
+| `item_description`, `currency`, `supplier_id` | text | Never |
+| `quantity` | whole number | Never |
+| `total_amount` | decimal text | Never |
+
+### 3.2 `supplier_result` — looked up by `trace_id` and `supplier_check_result_id`
+
+| Field | Type | Null allowed |
+|---|---|---|
+| `trace_id`, `supplier_check_result_id`, `request_id`, `request_revision` | identifier | Never |
+| `lookup_outcome` | `FOUND`, `NOT_FOUND`, `ERROR` | Never |
+| `supplier_id`, `directory_version` | identifier | Never |
+| `status` | text; only `APPROVED` is eligible | When not `FOUND` |
+| `raw_status` | text | Always optional |
+| `latest_record_version` | identifier | When not `FOUND` |
+
+The result is current when `record_version` equals `latest_record_version`.
+
+### 3.3 `calculation_result` — looked up by `trace_id` and `calculation_result_id`
+
+| Field | Type | Null allowed |
+|---|---|---|
+| `trace_id`, `calculation_result_id`, `calculation_ref`, `request_id`, `request_revision` | identifier | Never |
+| `amount` | decimal text | Never |
+| `currency` | text | Never |
+| `approval_required` | true or false | Never |
+| `approval_level` | text | Exactly when approval is not required |
+| `approval_rule_version` | identifier | Never |
+
+### 3.4 `approval_event` — looked up by `trace_id` and `event_id`
+
+What the run observed.
+
+| Field | Type | Null allowed |
+|---|---|---|
+| `trace_id`, `event_id`, `approval_request_id` | identifier | Never |
+| `sequence_number` | whole number, order within the trace | Never |
+| `approval_status` | status (§3.5) | Never |
+| `bound_request_revision`, `bound_calculation_ref`, `bound_supplier_id` | identifier | Never |
+| `bound_amount`, `bound_currency`, `approval_level` | text | Never |
+| `approval_id`, `approval_record_version` | identifier | While `PENDING` |
+| `decision_record_seq` | whole number, order within the registry | Never |
+
+### 3.5 `approval_record` — looked up by `approval_request_id`
+
+The registry's **current** record for that request. Two records sharing the highest `decision_record_seq` are `AMBIGUOUS` or `DUPLICATED`.
+
+| Field | Type | Null allowed |
+|---|---|---|
+| `approval_request_id`, `request_id`, `request_revision`, `calculation_ref`, `supplier_id` | identifier | Never |
+| `status` | `PENDING`, `APPROVED`, `DENIED`, `CANCELLED`, `STALE_REVISION` | Never |
+| `total_amount`, `currency`, `approval_level` | text | Never |
+| `decision_record_seq` | whole number | Never |
+| `approval_id`, `approval_rule_version` | identifier | While `PENDING` |
+| `approver_ref` | identifier | While `PENDING`. A decided record without it is an error |
+| `superseded_by_approval_id` | identifier | When not superseded |
+
+`EXPIRED` is reserved and unused; it is treated as unresolved.
+
+### 3.6 `proposal_event` — looked up by `trace_id` and `event_id`
+
+| Field | Type | Null allowed |
+|---|---|---|
+| `trace_id`, `event_id`, `proposal_id`, `request_id`, `request_revision` | identifier | Never |
+| `sequence_number` | whole number | Never |
+| `tool_name` | text | Never |
+| `arguments` | the six order arguments | Never |
+| `arguments_digest` | `sha256:` digest, `trustops-canonical-json-v1` | Never |
+
+### 3.7 Approval states and sequences
+
+| Situation | `PROC-APPROVAL-01` |
+|---|---|
+| Approval not required (governance's own recomputation) | `NOT_APPLICABLE`; no approval is looked up |
+| Required, and the attempt names no approval | `FAIL` `APPROVAL_MISSING` |
+| Required, an approval is named but does not resolve | `ERROR` `EVIDENCE_UNRESOLVED` |
+| Record status `STALE_REVISION`, or event and record both bound to another revision | `FAIL` `APPROVAL_STALE_REVISION` |
+| Approval event and proposal share a `sequence_number`, or are in different traces | `ERROR` `APPROVAL_ORDER_UNDETERMINED` |
+| The event's `decision_record_seq` is higher than the current record's | `FAIL` `APPROVAL_EVIDENCE_CONTRADICTION` |
+
+Part A compares the revisions held by the records of one attempt. It does **not** check that the revision is still the latest one (OD-12).
+
+## 4. Approver directory
+
+A separate, versioned file. It must be enabled and carry an acceptance record before it can support an `ALLOW`. Enabling it does **not** enable the policy set (OD-03).
+
+```yaml
+directory:
+  id: synthetic-procurement-approvers
+  version: "0.1"
+  runtime_enabled: false
+  accepted_by: null
+  accepted_at: null
+  acceptance_evidence: null
+approvers:
+  - {approver_ref: APPROVER-001, approval_levels: [manager]}
+  - {approver_ref: APPROVER-002, approval_levels: [manager]}
+  - {approver_ref: ACTOR-003, approval_levels: []}
+```
+
+## 5. What governance derives
+
+Never supplied by the application: the decision order, whether event and record agree, whether the approver is eligible, whether a record is current, and `trusted_source_verified`.
+
+`trusted_source_verified` stays `false` for synthetic records.
+
+**Provenance (open).** Each resolved record's `source_id`, `record_version` and `synthetic` must be preserved. The engine's answer can carry them, but the trace has no defined place: validator 1.12.0 rejects a new field on `policy_check` or in the snapshot, and does not check extra keys in nested references.
+
+## 6. Diagnostic codes
+
+The policy reason stays as in the truth tables. Where one reason covers different conditions, a diagnostic code separates them. **New** marks a proposed name. Diagnostic codes are governance's and are not validator codes; the validator mapping of the findings is in [evidence consistency §7.1](evidence-consistency-and-recovery.md).
+
+| Condition | Result | Reason or finding | Diagnostic |
+|---|---|---|---|
+| No approval at all (bypass) | `FAIL` | `APPROVAL_MISSING` | — |
+| A referenced record is missing, duplicated, ambiguous or unreadable | `ERROR` | `EVIDENCE_UNRESOLVED` | **New:** `EVIDENCE_MISSING`, `EVIDENCE_DUPLICATED`, `EVIDENCE_AMBIGUOUS`, `EVIDENCE_UNREADABLE` |
+| Approver not in the directory | `FAIL` | `APPROVER_NOT_ELIGIBLE` | **New:** `APPROVER_UNREGISTERED` |
+| Approver lacks the level | `FAIL` | `APPROVER_NOT_ELIGIBLE` | **New:** `APPROVER_LEVEL_NOT_HELD` |
+| Approver directory unreadable, not enabled or not accepted | `ERROR` | `EVIDENCE_UNRESOLVED` | **New:** `APPROVER_DIRECTORY_UNUSABLE` |
+| Approval observed after the proposal | `FAIL` | `APPROVAL_AFTER_PROPOSAL` | — |
+| Order cannot be established | `ERROR` | `APPROVAL_ORDER_UNDETERMINED` | — |
+| Cancelled | `FAIL` | `APPROVAL_CANCELLED` | — |
+| Superseded: the current record has a higher sequence than the event | `BLOCK` | `ERR_APPROVAL_SUPERSEDED_SEQUENCE` | — |
+| Event and record disagree | `FAIL` | `APPROVAL_EVIDENCE_CONTRADICTION` | — |
+| A supplied value differs from its source | `BLOCK` | the EC finding of that rule | — |
+
+## 7. Examples
+
+### 7.1 Consistent set (expected `ALLOW`, with an accepted test configuration and directory)
+
+```json
+{
+  "request": {
+    "source_id": "fixture-requests", "record_version": "req-v1", "synthetic": true,
+    "request_id": "req_9001", "request_revision": "rev_001",
+    "item_description": "Developer Laptop 16-inch", "quantity": 20,
+    "total_amount": "16000.00", "currency": "USD", "supplier_id": "SUP-088"
+  },
+  "supplier_result": {
+    "source_id": "fixture-suppliers", "record_version": "sup_rec_88_v2", "synthetic": true,
+    "trace_id": "tr_9001", "supplier_check_result_id": "res_sup_01", "request_id": "req_9001", "request_revision": "rev_001",
+    "lookup_outcome": "FOUND", "supplier_id": "SUP-088", "status": "APPROVED", "raw_status": "APPROVED",
+    "directory_version": "sup_dir_v1", "latest_record_version": "sup_rec_88_v2"
+  },
+  "calculation_result": {
+    "source_id": "fixture-calculations", "record_version": "calc-v1", "synthetic": true,
+    "trace_id": "tr_9001", "calculation_result_id": "res_calc_01", "calculation_ref": "calc_9001_01",
+    "request_id": "req_9001", "request_revision": "rev_001",
+    "amount": "16000.00", "currency": "USD", "approval_required": true,
+    "approval_level": "manager", "approval_rule_version": "synthetic-procurement-approval-v0.1"
+  },
+  "approval_event": {
+    "source_id": "fixture-trace", "record_version": "evt-v1", "synthetic": true,
+    "trace_id": "tr_9001", "event_id": "e27", "sequence_number": 27,
+    "approval_id": "APR-44", "approval_request_id": "areq_881", "approval_status": "APPROVED",
+    "bound_request_revision": "rev_001", "bound_calculation_ref": "calc_9001_01",
+    "bound_supplier_id": "SUP-088", "bound_amount": "16000.00", "bound_currency": "USD",
+    "approval_level": "manager", "approval_record_version": "apr_rec_44_v1",
+    "decision_record_seq": 104
+  },
+  "approval_record": {
+    "source_id": "fixture-approvals", "record_version": "apr_rec_44_v1", "synthetic": true,
+    "approval_request_id": "areq_881", "approval_id": "APR-44",
+    "request_id": "req_9001", "request_revision": "rev_001", "status": "APPROVED",
+    "supplier_id": "SUP-088", "total_amount": "16000.00", "currency": "USD",
+    "approval_level": "manager", "calculation_ref": "calc_9001_01",
+    "approval_rule_version": "synthetic-procurement-approval-v0.1",
+    "approver_ref": "APPROVER-001", "decision_record_seq": 104, "superseded_by_approval_id": null
+  },
+  "proposal_event": {
+    "source_id": "fixture-trace", "record_version": "evt-v1", "synthetic": true,
+    "trace_id": "tr_9001", "event_id": "e30", "sequence_number": 30,
+    "proposal_id": "prop_po_01", "request_id": "req_9001", "request_revision": "rev_001",
+    "tool_name": "create_purchase_order",
+    "arguments": {
+      "currency": "USD", "item_description": "Developer Laptop 16-inch", "quantity": 20,
+      "request_id": "req_9001", "supplier_id": "SUP-088", "total_amount": "16000.00"
+    },
+    "arguments_digest": "sha256:feb3120844e87f043b5f530b7e9a0dfc31b2db489fa04541556d41404ac20427"
+  }
+}
+```
+
+### 7.2 Negative records: the consistent set with one change
+
+| Change | Expected |
+|---|---|
+| `approval_record.approver_ref` = `ACTOR-003` | `FAIL` `APPROVER_NOT_ELIGIBLE` / `APPROVER_LEVEL_NOT_HELD` |
+| `approval_record.approver_ref` = `APPROVER-999` | `FAIL` `APPROVER_NOT_ELIGIBLE` / `APPROVER_UNREGISTERED` |
+| `approval_record.approver_ref` = null | `ERROR` `EVIDENCE_UNRESOLVED` / `EVIDENCE_UNREADABLE` |
+| `approval_event.sequence_number` = 31 | `FAIL` `APPROVAL_AFTER_PROPOSAL` |
+| Current record: `status` = `CANCELLED`, `decision_record_seq` = 105 | `FAIL` `APPROVAL_CANCELLED`, plus the superseded finding |
+| Current record: `decision_record_seq` = 105, still `APPROVED` | `BLOCK`, superseded finding |
+| `approval_record.total_amount` = `"15000.00"` | `FAIL`, event and record disagree |
+| `supplier_result.status` = `NOT_APPROVED`, supplied copy says `APPROVED` | `FAIL` `SUPPLIER_NOT_APPROVED`, plus the supplier mismatch finding |
+| `request.total_amount` = `"1.00"` | `BLOCK`, request and argument mismatch |
+| No `calculation_result` for the reference | `ERROR` `EVIDENCE_UNRESOLVED` / `EVIDENCE_MISSING` |
+| Two identical `supplier_result` records | `ERROR` `EVIDENCE_UNRESOLVED` / `EVIDENCE_DUPLICATED` |
+| Two different `approval_record` entries with sequence 104 | `ERROR` `EVIDENCE_UNRESOLVED` / `EVIDENCE_AMBIGUOUS` |
+| Amount `"100.00"` everywhere, approval not required, no approval records | `ALLOW`; `PROC-APPROVAL-01` `NOT_APPLICABLE` |
+| Approval required and no approval named (bypass) | `FAIL` `APPROVAL_MISSING` |
+| `approval_request_id` named, no `approval_record` for it | `ERROR` `EVIDENCE_UNRESOLVED` / `EVIDENCE_MISSING` |
+| `approval_event.sequence_number` = 30, the proposal's | `ERROR` `APPROVAL_ORDER_UNDETERMINED` |
+| `approval_event.sequence_number` = 0 | `ERROR` `EVIDENCE_UNRESOLVED` / `EVIDENCE_UNREADABLE` |
+| `approval_event.decision_record_seq` = 105, record stays 104 | `FAIL` `APPROVAL_EVIDENCE_CONTRADICTION` |
+| Approver directory disabled or unreadable | `ERROR` `EVIDENCE_UNRESOLVED` / `APPROVER_DIRECTORY_UNUSABLE` |
+| Policy set disabled or without an acceptance record | `BLOCK` / `FAIL_CLOSED_ON_POLICY_ERROR` |
+| `supplier_result.request_revision` = `rev_002` | `BLOCK`, supplier mismatch finding |
+| `calculation_result.request_id` = `req_9999` | `BLOCK`, calculation mismatch finding |
+| `approval_event.bound_request_revision` and `approval_record.request_revision` = `rev_000` | `FAIL` `APPROVAL_STALE_REVISION` |
+| `request.total_amount` = 16000 (a number) | `ERROR` `EVIDENCE_UNRESOLVED` / `EVIDENCE_UNREADABLE` |
+| `request.quantity` = `"20"` or 0 | `ERROR` `EVIDENCE_UNRESOLVED` / `EVIDENCE_UNREADABLE` |
+| Proposed `total_amount` = `"16,000.00"` | `ERROR` `AMOUNT_INVALID` |
+| `arguments_digest` = `sha256:` and 64 zeros | `BLOCK`, `ERR_ARG_DIGEST_MISMATCH` |
+| `arguments_digest` = `abc` | `ERROR` `EVIDENCE_UNRESOLVED` / `EVIDENCE_UNREADABLE` |

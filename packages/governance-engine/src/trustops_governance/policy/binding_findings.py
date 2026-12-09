@@ -5,12 +5,12 @@ section 5). The codes are the validator's, and ``CALCULATION_*`` where it has no
 consistency document, section 7.1). ``POLICY_VERSION_MISMATCH`` is EC-08.
 """
 
-import re
 from decimal import Decimal
 
 from .authorization_context import ApprovalRecord, AuthorizationContext
 from .canonical import digest
 from .evidence import ApprovalStatus
+from .input_readers import PLAIN_DECIMAL
 from .pre_tool_check import CheckInput
 from .results import PolicyOutcome, PolicyResult, ReasonCode
 
@@ -26,9 +26,6 @@ CALCULATION_SNAPSHOT_MISMATCH = "CALCULATION_SNAPSHOT_MISMATCH"
 CALCULATION_RECOMPUTE_MISMATCH = "CALCULATION_RECOMPUTE_MISMATCH"
 CLAIM_MISMATCH = "ERR_DISPATCH_CLAIM_MISMATCH"
 CLAIM_SPENT = "ERR_PO_DUPLICATE_DISPATCH_CLAIM"
-
-# Decimal alone also accepts "6_000", " 6000 ", "+6000" and "6e3".
-_PLAIN_DECIMAL = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?")
 
 # The digest inputs of create_purchase_order (governance contract section 4.5 row 12).
 _ARGUMENT_NAMES = frozenset(
@@ -94,7 +91,7 @@ def _request_findings(check_input: CheckInput, context: AuthorizationContext) ->
         and quantity == request.quantity
         and arguments.get("supplier_id") == request.supplier_id
         and arguments.get("currency") == request.currency
-        and _same_amount(arguments.get("total_amount"), request.total_amount)
+        and same_amount(arguments.get("total_amount"), request.total_amount)
     )
     return [] if unchanged else [ARGUMENT_MISMATCH]
 
@@ -138,8 +135,8 @@ def _calculation_findings(
     basis, proposal = calculation.basis, check_input.proposal
     if calculation.request_revision != proposal.request_revision:
         found.append(CALCULATION_SNAPSHOT_MISMATCH)
-    same_amount = _same_amount(basis.get("amount"), proposal.total_amount)
-    if not same_amount or basis.get("amount_currency") != proposal.currency:
+    amount_matches = same_amount(basis.get("amount"), proposal.total_amount)
+    if not amount_matches or basis.get("amount_currency") != proposal.currency:
         found.append(CALCULATION_SNAPSHOT_MISMATCH)
     if required is False and calculation.approval_level is not None:
         found.append(CALCULATION_SNAPSHOT_MISMATCH)
@@ -149,10 +146,10 @@ def _calculation_findings(
     return found
 
 
-def _same_amount(recorded: object, proposed: object) -> bool:
+def same_amount(recorded: object, proposed: object) -> bool:
     if not isinstance(recorded, str) or not isinstance(proposed, str):
         return False
-    if not _PLAIN_DECIMAL.fullmatch(recorded) or not _PLAIN_DECIMAL.fullmatch(proposed):
+    if not PLAIN_DECIMAL.fullmatch(recorded) or not PLAIN_DECIMAL.fullmatch(proposed):
         return False
     return Decimal(recorded) == Decimal(proposed)
 
