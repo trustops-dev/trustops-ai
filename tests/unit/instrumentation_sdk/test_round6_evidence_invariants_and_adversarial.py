@@ -1315,3 +1315,48 @@ def test_r8_f08_legitimate_recovery_from_unknown_original_outcome_still_supporte
     po_res = _find_event(good, "tool_result", tool_name="create_purchase_order")
     assert po_res["attributes"]["side_effect_state"] == "UNKNOWN"
     assert _validate_three_way(good).passed is True
+
+
+# ---------------------------------------------------------------------------
+# Round 9 Contract Ratification — Canonical Abort Tombstone Policy
+# ---------------------------------------------------------------------------
+
+
+def test_r9_abort_tombstone_enum_contains_only_canonical_witness() -> None:
+    from trustops_sdk.validate_s1_01_schema_v1_11 import ABORT_TOMBSTONE_LEDGER_STATUSES
+
+    assert ABORT_TOMBSTONE_LEDGER_STATUSES == {"EXPLICIT_ABORT_TOMBSTONE_FOUND"}
+    assert _CHECKOUT_SDK_VALIDATOR.ABORT_TOMBSTONE_LEDGER_STATUSES == {
+        "EXPLICIT_ABORT_TOMBSTONE_FOUND"
+    }
+    assert _STANDALONE_VALIDATOR.ABORT_TOMBSTONE_LEDGER_STATUSES == {
+        "EXPLICIT_ABORT_TOMBSTONE_FOUND"
+    }
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_r9_cross_run_abort_accepts_canonical_and_rejects_declined_alias(strict: bool) -> None:
+    canonical = _build_valid_cross_run_abort()
+    assert _validate_three_way(canonical, strict_cross_run_completion_refs=strict).passed is True
+
+    declined = copy.deepcopy(canonical)
+    _find_event(declined, "recovery_check")["attributes"]["ledger_record_status"] = (
+        "ABORTED_TOMBSTONE_FOUND"
+    )
+    res = _validate_three_way(declined, strict_cross_run_completion_refs=strict)
+    assert res.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_r9_same_trace_abort_accepts_canonical_and_rejects_declined_alias(strict: bool) -> None:
+    canonical = _build_valid_same_trace_abort(quantity=1)
+    assert _validate_three_way(canonical, strict_cross_run_completion_refs=strict).passed is True
+
+    declined = copy.deepcopy(canonical)
+    _find_event(declined, "recovery_check")["attributes"]["ledger_record_status"] = (
+        "ABORTED_TOMBSTONE_FOUND"
+    )
+    res = _validate_three_way(declined, strict_cross_run_completion_refs=strict)
+    assert res.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes

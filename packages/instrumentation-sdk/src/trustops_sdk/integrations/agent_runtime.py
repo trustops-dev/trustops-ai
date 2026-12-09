@@ -811,7 +811,12 @@ class ProcurementRuntimeEmitter:
         event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Record a read-only recovery observation (SAME_TRACE or CROSS_RUN) without redispatch."""
+        """Record a read-only recovery observation (SAME_TRACE or CROSS_RUN) without redispatch.
+
+        ``recovery_authorization_ref`` identifies the original purchase-order creation
+        ``ALLOW`` authorization (``authorization_check_id``), never a separate read-only
+        lookup permission.
+        """
         attrs: dict[str, Any] = {
             "recovery_id": recovery_id,
             "reference_scope": reference_scope,

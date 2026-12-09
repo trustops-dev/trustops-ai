@@ -766,6 +766,7 @@ def build_cross_run_recovery_procurement_envelope(
             if outcome == "RESOLVED_COMMITTED":
                 hist_call_id = "call_prior_run_001" if include_historical_refs else None
                 hist_result_id = "res_prior_run_001" if include_historical_refs else None
+                # Original PO creation ALLOW authorization_check_id (not read-only lookup auth)
                 hist_auth_id = "chk_prior_run_001" if include_historical_refs else None
                 emitter.record_recovery_check(
                     recovery_id="rec_cross_1",
