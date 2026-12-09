@@ -21,6 +21,7 @@ from trustops_governance.policy.loader import (
     load_policy_set_info,
     load_supplier_policy,
     load_tool_stage_policy,
+    runtime_readiness_fault,
 )
 from trustops_governance.policy.policy_schema import (
     POLICY_APPROVAL,
@@ -63,6 +64,7 @@ Loader = Callable[[Any], object]
 def approval_block() -> dict[str, Any]:
     """Every block has at least two keys, so removing one key never empties the block."""
     return {
+        "version": "test-approval-v1",
         "criticality": "critical",
         "comparator": "GT",
         "currency_rules": [
@@ -83,6 +85,7 @@ def approval_block() -> dict[str, Any]:
 
 def tool_stage_block() -> dict[str, Any]:
     return {
+        "version": "test-tool-stage-v1",
         "match": "EXACT_CASE_SENSITIVE",
         "stage_allowlist": {
             "PRE_APPROVAL": ["search_policy", "get_supplier", "request_approval"],
@@ -94,7 +97,7 @@ def tool_stage_block() -> dict[str, Any]:
 
 
 def supplier_block() -> dict[str, Any]:
-    return {"criticality": "critical", "eligible_status": "APPROVED"}
+    return {"version": "test-supplier-v1", "criticality": "critical", "eligible_status": "APPROVED"}
 
 
 def valid_configuration() -> dict[str, Any]:
@@ -490,6 +493,77 @@ def test_supplier_policy_refuses_an_unusable_eligible_status(value: object) -> N
     assert_refused(load_supplier_policy, configuration, INVALID, f"{SUPPLIER}.eligible_status")
 
 
+# --- the per-policy version ---------------------------------------------------------------
+
+VERSIONED_POLICIES = [
+    pytest.param(load_approval_policy, POLICY_APPROVAL, "test-approval-v1", id="approval"),
+    pytest.param(load_tool_stage_policy, POLICY_TOOL_STAGE, "test-tool-stage-v1", id="tool-stage"),
+    pytest.param(load_supplier_policy, POLICY_SUPPLIER, "test-supplier-v1", id="supplier"),
+]
+
+
+@pytest.mark.parametrize(("loader", "policy_id", "version"), VERSIONED_POLICIES)
+def test_every_policy_loads_its_version_exactly(
+    loader: Loader, policy_id: str, version: str
+) -> None:
+    loaded: Any = loader(valid_configuration())
+    assert loaded.version == version
+    renamed: Any = loader(edited(f"policies.{policy_id}.version", "Any-Version_1.0"))
+    assert renamed.version == "Any-Version_1.0"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [REMOVE, None, "", "  ", 5, True],
+    ids=["absent", "null", "empty", "blank", "number", "boolean"],
+)
+@pytest.mark.parametrize(("loader", "policy_id", "version"), VERSIONED_POLICIES)
+def test_every_policy_refuses_an_unusable_version(
+    loader: Loader, policy_id: str, version: str, value: object
+) -> None:
+    configuration = edited(f"policies.{policy_id}.version", value)
+    assert_refused(loader, configuration, INVALID, f"policies.{policy_id}.version")
+
+
+@pytest.mark.parametrize(
+    ("loader", "path", "value", "error_path"),
+    [
+        pytest.param(
+            load_approval_policy,
+            f"{APPROVAL}.comparator",
+            "GTE",
+            f"{APPROVAL}.comparator",
+            id="approval",
+        ),
+        pytest.param(
+            load_tool_stage_policy,
+            f"{TOOL_STAGE}.stage_allowlist.SHIPPED",
+            ["x"],
+            f"{TOOL_STAGE}.stage_allowlist",
+            id="tool-stage",
+        ),
+        pytest.param(
+            load_supplier_policy,
+            f"{SUPPLIER}.eligible_status",
+            REMOVE,
+            f"{SUPPLIER}.eligible_status",
+            id="supplier",
+        ),
+    ],
+)
+def test_a_structural_fault_is_reported_before_a_missing_version(
+    loader: Loader, path: str, value: object, error_path: str
+) -> None:
+    configuration = edited(path, value)
+    for policy_id in (POLICY_APPROVAL, POLICY_TOOL_STAGE, POLICY_SUPPLIER):
+        apply_edit(configuration, f"policies.{policy_id}.version", REMOVE)
+    assert_refused(loader, configuration, INVALID, error_path)
+
+
+def test_the_bundle_version_is_the_policy_set_id_and_version() -> None:
+    assert load_policy_set_info(valid_configuration()).bundle_version == "test-policy-set-test"
+
+
 # --- the policy set and its runtime gate --------------------------------------------------
 
 
@@ -577,6 +651,39 @@ def test_an_enabled_set_with_an_incomplete_acceptance_record_is_refused(
         load_policy_set(configuration)
     assert caught.value.code is NOT_ENABLED
     assert field in caught.value.detail
+
+
+def test_an_enabled_and_accepted_set_has_no_readiness_fault() -> None:
+    info = load_policy_set_info(runtime_ready_configuration())
+    assert runtime_readiness_fault(info) is None
+
+
+def test_a_set_that_is_not_enabled_has_a_readiness_fault_naming_the_switch() -> None:
+    fault = runtime_readiness_fault(load_policy_set_info(valid_configuration()))
+    assert fault is not None
+    assert (fault.code, fault.path) == (NOT_ENABLED, "policy_set.runtime_enabled")
+
+
+@pytest.mark.parametrize("field", ["accepted_by", "accepted_at", "acceptance_evidence"])
+def test_an_incomplete_acceptance_record_is_a_readiness_fault_naming_the_field(field: str) -> None:
+    configuration = apply_edit(runtime_ready_configuration(), f"policy_set.{field}", None)
+    fault = runtime_readiness_fault(load_policy_set_info(configuration))
+    assert fault is not None
+    assert fault.code is NOT_ENABLED
+    assert field in fault.detail
+
+
+def test_the_readiness_fault_and_the_loader_refusal_are_the_same_fault() -> None:
+    configuration = valid_configuration()
+    fault = runtime_readiness_fault(load_policy_set_info(configuration))
+    with pytest.raises(PolicyConfigError) as caught:
+        load_policy_set(configuration)
+    assert fault is not None
+    assert (caught.value.code, caught.value.path, caught.value.detail) == (
+        fault.code,
+        fault.path,
+        fault.detail,
+    )
 
 
 def test_the_opt_in_does_not_excuse_an_invalid_policy() -> None:
