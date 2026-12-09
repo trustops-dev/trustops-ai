@@ -81,7 +81,7 @@
     }
   },
   "baseline": {
-    "description": "CB-01: a valid approved purchase above the threshold, stage APPROVED, supplier APPROVED.",
+    "description": "CB-01: a valid approved purchase above the threshold, stage APPROVED, supplier APPROVED. The five adapter findings are supplied and clean: each one is mandatory (GD-37, amended 2026-12-09).",
     "proposal": {
       "tool": "create_purchase_order",
       "request_revision": "rev-1",
@@ -104,6 +104,11 @@
       "approver_level_satisfies_required": true
     },
     "supplier": { "lookup_outcome": "FOUND", "supplier_id": "sup-1", "status": "APPROVED" },
+    "policy_set_version_matches": true,
+    "context_consistent": true,
+    "request_well_formed": true,
+    "evidence_consistency_findings": [],
+    "evidence_unresolved": false,
     "configuration_present": true,
     "configuration_edits": []
   },
