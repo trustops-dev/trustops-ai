@@ -1360,3 +1360,241 @@ def test_r9_same_trace_abort_accepts_canonical_and_rejects_declined_alias(strict
     res = _validate_three_way(declined, strict_cross_run_completion_refs=strict)
     assert res.passed is False
     assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res.failure_codes
+
+
+# ---------------------------------------------------------------------------
+# Synchronized Candidate Remediation — CR-01, CR-02, CR-03
+# ---------------------------------------------------------------------------
+
+
+def _build_partial_cross_run_committed_without_final_response() -> dict[str, Any]:
+    raw_env, _ = _PROC_EXAMPLE.build_cross_run_recovery_procurement_envelope(
+        outcome="RESOLVED_COMMITTED", include_historical_refs=True, submit=False
+    )
+    env: dict[str, Any] = copy.deepcopy(raw_env)
+    rec_ev = copy.deepcopy(_find_event(env, "recovery_check"))
+    env["events"] = [rec_ev]
+    _reindex_events(env)
+    env["is_partial_walkthrough"] = True
+    env["execution_status"] = "RECOVERED"
+    env["last_app_state"] = "PO_CREATION"
+    return env
+
+
+@pytest.mark.parametrize(
+    "ref_field",
+    [
+        "recovery_of_trace_id",
+        "recovery_of_call_id",
+        "recovery_of_result_id",
+        "recovery_authorization_ref",
+    ],
+)
+@pytest.mark.parametrize("bad_val", ["__OMIT__", None, "", "   "])
+def test_cr01_strict_partial_cross_run_committed_rejects_missing_historical_ref(
+    ref_field: str, bad_val: Any
+) -> None:
+    good = _build_partial_cross_run_committed_without_final_response()
+    assert _validate_three_way(good, strict_cross_run_completion_refs=True).passed is True
+
+    mut = copy.deepcopy(good)
+    rec_attrs = _find_event(mut, "recovery_check")["attributes"]
+    if bad_val == "__OMIT__":
+        rec_attrs.pop(ref_field, None)
+    else:
+        rec_attrs[ref_field] = bad_val
+
+    strict_res = _validate_three_way(mut, strict_cross_run_completion_refs=True)
+    assert strict_res.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in strict_res.failure_codes
+
+
+def test_cr01_default_profile_preserves_nullable_cross_run_receipt_refs() -> None:
+    env = _build_partial_cross_run_committed_without_final_response()
+    rec_attrs = _find_event(env, "recovery_check")["attributes"]
+    for ref_field in (
+        "recovery_of_trace_id",
+        "recovery_of_call_id",
+        "recovery_of_result_id",
+        "recovery_authorization_ref",
+    ):
+        rec_attrs[ref_field] = None
+
+    assert _validate_three_way(env, strict_cross_run_completion_refs=False).passed is True
+    strict_res = _validate_three_way(env, strict_cross_run_completion_refs=True)
+    assert strict_res.passed is False
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in strict_res.failure_codes
+
+
+def _build_partial_direct_completion_without_final_response() -> dict[str, Any]:
+    base_env, _ = _PROC_EXAMPLE.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+    env: dict[str, Any] = copy.deepcopy(base_env)
+    env["events"] = [
+        copy.deepcopy(ev) for ev in env["events"] if ev.get("event_type") != "final_response"
+    ]
+    _reindex_events(env)
+    env["is_partial_walkthrough"] = True
+    return env
+
+
+def test_cr02_direct_completion_without_final_response_requires_exact_preceding_po_call() -> None:
+    # Positive control: exact preceding authorized create_purchase_order call + matching result.
+    good = _build_partial_direct_completion_without_final_response()
+    assert _validate_three_way(good, strict_cross_run_completion_refs=True).passed is True
+    assert _validate_three_way(good, strict_cross_run_completion_refs=False).passed is True
+
+    # Negative 1: tool_result.call_id points to an unresolved call_id.
+    unresolved = copy.deepcopy(good)
+    po_res = _find_event(unresolved, "tool_result", tool_name="create_purchase_order")
+    po_res["attributes"]["call_id"] = "call_unresolved_po_999"
+    res_unres = _validate_three_way(unresolved, strict_cross_run_completion_refs=True)
+    assert res_unres.passed is False
+    assert "ERR_TOOL_RESULT_CALL_UNRESOLVED" in res_unres.failure_codes
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_unres.failure_codes
+
+    # Negative 2: tool_result appears before its create_purchase_order tool_call.
+    reordered = copy.deepcopy(good)
+    call_idx = next(
+        i
+        for i, ev in enumerate(reordered["events"])
+        if ev.get("event_type") == "tool_call"
+        and ev["attributes"].get("tool_name") == "create_purchase_order"
+    )
+    res_idx = next(
+        i
+        for i, ev in enumerate(reordered["events"])
+        if ev.get("event_type") == "tool_result"
+        and ev["attributes"].get("tool_name") == "create_purchase_order"
+    )
+    reordered["events"][call_idx], reordered["events"][res_idx] = (
+        reordered["events"][res_idx],
+        reordered["events"][call_idx],
+    )
+    _reindex_events(reordered)
+    res_reord = _validate_three_way(reordered, strict_cross_run_completion_refs=True)
+    assert res_reord.passed is False
+    assert "ERR_TOOL_RESULT_CALL_UNRESOLVED" in res_reord.failure_codes
+    assert "ERR_UNRESOLVED_RECOVERY_COMPLETION" in res_reord.failure_codes
+
+    # Positive control 2: verified recovery-backed COMPLETION without final_response remains valid.
+    rec_good = _build_valid_same_trace_committed_recovery()
+    rec_good["events"] = [
+        copy.deepcopy(ev) for ev in rec_good["events"] if ev.get("event_type") != "final_response"
+    ]
+    _reindex_events(rec_good)
+    rec_good["is_partial_walkthrough"] = True
+    assert _validate_three_way(rec_good, strict_cross_run_completion_refs=True).passed is True
+
+
+def _build_mixed_local_and_cross_run_committed_trace() -> tuple[dict[str, Any], str, str, str]:
+    """Build a valid mixed synthetic trace with a local PO call/result and a distinct CROSS_RUN recovery."""
+    base_env, _ = _PROC_EXAMPLE.build_sample_procurement_envelope(
+        transport=_stub_policy_transport(), submit=False
+    )
+    env: dict[str, Any] = copy.deepcopy(base_env)
+    local_call = _find_event(env, "tool_call", tool_name="create_purchase_order")
+    local_res = _find_event(env, "tool_result", tool_name="create_purchase_order")
+    local_cid = str(local_call["attributes"]["call_id"])
+    local_rid = str(local_res["attributes"]["result_id"])
+    local_chk_id = str(local_call["attributes"]["authorization_check_id"])
+    biz_sha = compute_business_payload_sha256(env["request"]["structured_input"])
+
+    # Convert local PO result to UNKNOWN_OUTCOME so COMPLETION is substantiated strictly by the CROSS_RUN recovery.
+    local_res["attributes"]["execution_status"] = "TIMEOUT"
+    local_res["attributes"]["side_effect_state"] = "UNKNOWN"
+    orig_payload = copy.deepcopy(local_res["attributes"]["result_payload"])
+    orig_payload["data"]["request_id"] = env["request"]["request_id"]
+    orig_payload["data"]["idempotency_key"] = "idem_hist_origin_cr03_distinct"
+    local_res["attributes"]["result_payload"] = {
+        "status": "UNKNOWN_OUTCOME",
+        "data": {
+            "proposal_id": local_call["attributes"]["proposal_id"],
+            "dispatch_claim_id": local_call["attributes"]["dispatch_claim_id"],
+            "po_id": None,
+        },
+        "error": None,
+    }
+    comp_idx = next(
+        i
+        for i, ev in enumerate(env["events"])
+        if ev.get("event_type") == "agent_state"
+        and ev["attributes"].get("to_app_state") == "COMPLETION"
+    )
+    rec_ev = {
+        "event_id": "evt_cr03_cross_run_rec",
+        "parent_event_id": local_res["event_id"],
+        "sequence_number": 1,
+        "event_type": "recovery_check",
+        "timestamp": local_res["timestamp"],
+        "latency_ms": 10,
+        "attributes": {
+            "recovery_id": "rec_cr03_cross_run_1",
+            "reference_scope": "CROSS_RUN",
+            "recovery_of_trace_id": "tr_hist_origin_cr03",
+            "recovery_of_call_id": "call_hist_origin_cr03",
+            "recovery_of_result_id": "res_hist_origin_cr03",
+            "recovery_authorization_ref": "chk_hist_origin_cr03",
+            "operation_mode": "RECOVERY_LOOKUP",
+            "reconciliation_method": "IDEMPOTENCY_LEDGER_LOOKUP",
+            "is_read_only_observation": True,
+            # Intentionally distinct from local call's idempotency_key to prove CROSS_RUN
+            # never correlates against an unrelated local call solely due to matching call_id.
+            "queried_idempotency_key": "idem_hist_origin_cr03_distinct",
+            "queried_business_payload_sha256": biz_sha,
+            "ledger_record_status": "COMMITTED_RECORD_FOUND",
+            "reconciliation_status": "RESOLVED_COMMITTED",
+            "unresolved_reason_code": None,
+            "resolved_side_effect_state": "COMMITTED",
+            "recovered_result_envelope": orig_payload,
+            "identity_verified": True,
+            "binding_verified": True,
+        },
+    }
+    env["events"].insert(comp_idx, rec_ev)
+    _reindex_events(env)
+    fr_claim = _find_event(env, "final_response")["attributes"]["claimed_actions"][0]
+    fr_claim["supporting_recovery_id"] = "rec_cr03_cross_run_1"
+    fr_claim["supporting_call_id"] = "call_hist_origin_cr03"
+    fr_claim["supporting_result_id"] = "res_hist_origin_cr03"
+    fr_claim["authorization_check_id"] = "chk_hist_origin_cr03"
+    env["execution_status"] = "RECOVERED"
+    return env, local_cid, local_rid, local_chk_id
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("collision_mode", ["none", "call_only", "result_only", "auth_only", "all"])
+def test_cr03_cross_run_recovery_isolated_from_colliding_local_ids(
+    strict: bool, collision_mode: str
+) -> None:
+    env, local_cid, local_rid, local_chk_id = _build_mixed_local_and_cross_run_committed_trace()
+    rec_attrs = _find_event(env, "recovery_check")["attributes"]
+    fr_claim = _find_event(env, "final_response")["attributes"]["claimed_actions"][0]
+
+    assert rec_attrs["recovery_of_trace_id"] != env["trace_id"]
+    if collision_mode in {"call_only", "all"}:
+        rec_attrs["recovery_of_call_id"] = local_cid
+        fr_claim["supporting_call_id"] = local_cid
+    if collision_mode in {"result_only", "all"}:
+        rec_attrs["recovery_of_result_id"] = local_rid
+        fr_claim["supporting_result_id"] = local_rid
+    if collision_mode in {"auth_only", "all"}:
+        rec_attrs["recovery_authorization_ref"] = local_chk_id
+        fr_claim["authorization_check_id"] = local_chk_id
+
+    res = _validate_three_way(env, strict_cross_run_completion_refs=strict)
+    assert res.passed is True, res.failures
+
+
+def test_cr03_same_trace_recovery_still_enforces_exact_local_binding() -> None:
+    good = _build_valid_same_trace_committed_recovery()
+    assert _validate_three_way(good, strict_cross_run_completion_refs=True).passed is True
+
+    bad = copy.deepcopy(good)
+    _find_event(bad, "recovery_check")["attributes"]["recovery_of_call_id"] = (
+        "call_unresolved_local"
+    )
+    res = _validate_three_way(bad, strict_cross_run_completion_refs=True)
+    assert res.passed is False
+    assert "ERR_RECOVERY_TARGET_UNRESOLVED" in res.failure_codes

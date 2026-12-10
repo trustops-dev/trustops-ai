@@ -1215,7 +1215,11 @@ class SpecValidator:
             )
 
         raw_cid = attrs.get("recovery_of_call_id")
-        call_ev = calls_by_id.get(raw_cid) if self._is_non_empty_str(raw_cid) else None
+        call_ev = (
+            calls_by_id.get(raw_cid)
+            if ref_scope == "SAME_TRACE" and self._is_non_empty_str(raw_cid)
+            else None
+        )
         if isinstance(call_ev, dict):
             c_attrs = call_ev.get("attributes", {})
             c_trc = c_attrs.get("trusted_runtime_context")
@@ -1509,6 +1513,54 @@ class SpecValidator:
         data = env.get("data") if isinstance(env, dict) else None
         rec_po = data.get("po_id") if isinstance(data, dict) else None
         return rec_po != established
+
+    def _is_confirmed_direct_po_result(
+        self,
+        res_ev: dict[str, Any],
+        *,
+        calls_by_id: dict[str, dict[str, Any]],
+        checks_by_id: dict[str, dict[str, Any]],
+        seq_by_id: dict[str, int],
+        before_seq: int,
+    ) -> bool:
+        """Return True iff res_ev is a preceding confirmed PO result bound to a preceding authorized PO call."""
+        r_attrs = res_ev.get("attributes")
+        if not isinstance(r_attrs, dict):
+            return False
+        res_seq = seq_by_id.get(res_ev.get("event_id", ""), 10**9)
+        rp = r_attrs.get("result_payload")
+        r_data = rp.get("data") if isinstance(rp, dict) else None
+        if (
+            res_seq >= before_seq
+            or r_attrs.get("tool_name") != "create_purchase_order"
+            or not isinstance(rp, dict)
+            or rp.get("status") not in {"CREATED", "ALREADY_EXISTS"}
+            or not isinstance(r_data, dict)
+            or not self._is_non_empty_str(r_data.get("po_id"))
+            or r_attrs.get("side_effect_state") not in {"COMMITTED", "ALREADY_EXISTING"}
+        ):
+            return False
+        r_cid = r_attrs.get("call_id")
+        if not self._is_non_empty_str(r_cid):
+            return False
+        call_ev = calls_by_id.get(r_cid)
+        if not isinstance(call_ev, dict) or not isinstance(call_ev.get("attributes"), dict):
+            return False
+        c_attrs = call_ev["attributes"]
+        call_seq = seq_by_id.get(call_ev.get("event_id", ""), 10**9)
+        if c_attrs.get("tool_name") != "create_purchase_order" or call_seq >= res_seq:
+            return False
+        call_auth_id = c_attrs.get("authorization_check_id")
+        if not self._is_non_empty_str(call_auth_id):
+            return False
+        chk_ev = checks_by_id.get(call_auth_id)
+        return (
+            isinstance(chk_ev, dict)
+            and isinstance(chk_ev.get("attributes"), dict)
+            and chk_ev["attributes"].get("action_verdict") == "ALLOW"
+            and seq_by_id.get(chk_ev.get("event_id", ""), 10**9) < call_seq
+            and chk_ev["attributes"].get("target_proposal_id") == c_attrs.get("proposal_id")
+        )
 
     def _recovery_substantiates_committed_completion(
         self,
@@ -2026,7 +2078,9 @@ class SpecValidator:
                     po_dispatch_claims_used,
                 )
             elif et == "tool_result":
-                self._validate_tool_result_event(tid, eid, wt, attrs, calls_by_id)
+                self._validate_tool_result_event(
+                    tid, eid, wt, attrs, calls_by_id, seq_by_id=seq_by_id
+                )
             elif et == "recovery_check":
                 self._validate_recovery_check_event(
                     tid,
@@ -4282,16 +4336,13 @@ class SpecValidator:
         if to_state == "COMPLETION" and accepted is True:
             cur_seq = seq_by_id.get(eid, -1)
             has_confirmed_po = any(
-                seq_by_id.get(r.get("event_id", ""), 10**9) < cur_seq
-                and r["attributes"].get("tool_name") == "create_purchase_order"
-                and isinstance(r["attributes"].get("result_payload"), dict)
-                and r["attributes"].get("result_payload", {}).get("status")
-                in {"CREATED", "ALREADY_EXISTS"}
-                and isinstance(r["attributes"].get("result_payload", {}).get("data"), dict)
-                and self._is_non_empty_str(
-                    r["attributes"].get("result_payload", {}).get("data", {}).get("po_id")
+                self._is_confirmed_direct_po_result(
+                    r,
+                    calls_by_id=calls_by_id,
+                    checks_by_id=checks_by_id,
+                    seq_by_id=seq_by_id,
+                    before_seq=cur_seq,
                 )
-                and r["attributes"].get("side_effect_state") in {"COMMITTED", "ALREADY_EXISTING"}
                 for r in results_by_id.values()
             )
             recs_source = (
@@ -4519,8 +4570,11 @@ class SpecValidator:
         wt: dict[str, Any],
         attrs: dict[str, Any],
         calls_by_id: dict[str, dict[str, Any]],
+        *,
+        seq_by_id: dict[str, int] | None = None,
     ) -> None:
         cat1 = "cat1_envelope_and_syntax"
+        cat2 = "cat2_ordering_and_refs"
         cat4 = "cat4_contracts_snapshots_bindings"
 
         rp = attrs.get("result_payload", {})
@@ -4538,7 +4592,22 @@ class SpecValidator:
         se_state = attrs.get("side_effect_state")
         b_status = rp.get("status")
         t_name = attrs.get("tool_name")
-        call_ev = calls_by_id.get(str(attrs.get("call_id")))
+        raw_cid = attrs.get("call_id")
+        call_ev = calls_by_id.get(raw_cid) if self._is_non_empty_str(raw_cid) else None
+        if t_name == "create_purchase_order" and (
+            call_ev is None
+            or call_ev["attributes"].get("tool_name") != t_name
+            or (
+                seq_by_id is not None
+                and seq_by_id.get(call_ev.get("event_id", ""), 10**9) >= seq_by_id.get(eid, -1)
+            )
+        ):
+            self.check(
+                cat2,
+                False,
+                "ERR_TOOL_RESULT_CALL_UNRESOLVED",
+                f"{tid}.{eid}: create_purchase_order tool_result.call_id {raw_cid!r} must resolve to an earlier matching tool_call",
+            )
 
         if t_name == "search_policy":
             status_ok = b_status in {"MATCHED", "NO_MATCH", "AMBIGUOUS", "ERROR"}
@@ -4696,37 +4765,25 @@ class SpecValidator:
         raw_rid = attrs.get("recovery_of_result_id")
         cid = raw_cid if self._is_non_empty_str(raw_cid) else None
         rid = raw_rid if self._is_non_empty_str(raw_rid) else None
-        call_ev = calls_by_id.get(cid) if cid is not None else None
-        res_ev = results_by_id.get(rid) if rid is not None else None
+        call_ev = calls_by_id.get(cid) if ref_scope == "SAME_TRACE" and cid is not None else None
+        res_ev = results_by_id.get(rid) if ref_scope == "SAME_TRACE" and rid is not None else None
 
         if ref_scope == "CROSS_RUN":
             cid_ok = raw_cid is None or self._is_non_empty_str(raw_cid)
             rid_ok = raw_rid is None or self._is_non_empty_str(raw_rid)
-            local_pair_ok = (
-                call_ev is None or res_ev is None or res_ev["attributes"].get("call_id") == cid
-            )
             self.check(
                 cat4,
                 cid_ok
                 and rid_ok
-                and local_pair_ok
                 and attrs.get("is_read_only_observation") is True
                 and attrs.get("operation_mode") == "RECOVERY_LOOKUP",
                 "ERR_RECOVERY_TARGET_UNRESOLVED",
                 f"{tid}.{eid}: invalid CROSS_RUN recovery target or read-only observation fields",
             )
             q_key = attrs.get("queried_idempotency_key")
-            expected_idem = (
-                call_ev["attributes"]
-                .get("trusted_runtime_context", {})
-                .get("domain_context", {})
-                .get("idempotency_key")
-                if call_ev is not None
-                else None
-            )
             self.check(
                 cat4,
-                self._is_non_empty_str(q_key) and (expected_idem is None or q_key == expected_idem),
+                self._is_non_empty_str(q_key),
                 "ERR_RECOVERY_KEY_MISMATCH",
                 f"{tid}.{eid}: missing or mismatched queried_idempotency_key on CROSS_RUN recovery",
             )
@@ -4774,6 +4831,24 @@ class SpecValidator:
                 f"{tid}.{eid}: invalid reconciliation_status {rec_status!r}",
             )
         if rec_status == "RESOLVED_COMMITTED":
+            if self.strict_cross_run_completion_refs and ref_scope == "CROSS_RUN":
+                missing_strict_refs = [
+                    k
+                    for k in (
+                        "recovery_of_trace_id",
+                        "recovery_of_call_id",
+                        "recovery_of_result_id",
+                        "recovery_authorization_ref",
+                    )
+                    if not self._is_non_empty_str(attrs.get(k))
+                ]
+                if missing_strict_refs:
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                        f"{tid}.{eid}: strict CROSS_RUN RESOLVED_COMMITTED requires non-empty {', '.join(missing_strict_refs)}",
+                    )
             binding_errors = self._recovery_transaction_binding_errors(
                 wt,
                 attrs,
