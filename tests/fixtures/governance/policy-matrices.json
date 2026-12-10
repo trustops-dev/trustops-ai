@@ -1,7 +1,7 @@
 {
   "source": {
     "spec": "docs/architecture/governance/policy-truth-tables.md",
-    "spec_revision": "governance 0.6 addendum 10 (implementation baseline B2, GD-35)",
+    "spec_revision": "governance 0.6 addendum 12 (implementation baseline B3, GD-37, amended 2026-12-05 for the activation guard)",
     "status": "DRAFT matrices. Test-fixture values only. Not a policy release, not a configuration acceptance, not runtime validation.",
     "covers": "Section 2 (AP), 3 (TS), 4 (SU), 5 (AG) and 5.1 (CB) of the spec.",
     "not_covered": [
@@ -20,9 +20,16 @@
   "test_configuration": {
     "label": "TEST_FIXTURE",
     "note": "Clearly labelled test values. The threshold is deliberately not the draft policy-set value, so no test can pass by hard-coding that number. The shape follows procurement-policy-set-v0.1.yaml.",
-    "policy_set": { "id": "test-fixture-policy-set", "version": "test" },
+    "policy_set": {
+      "id": "test-fixture-policy-set", "version": "test",
+      "runtime_enabled": true,
+      "accepted_by": "test-fixture-acceptor",
+      "accepted_at": "2000-01-01T00:00:00Z",
+      "acceptance_evidence": "test-fixture-acceptance-record"
+    },
     "policies": {
       "PROC-APPROVAL-01": {
+        "version": "test-approval-v1",
         "criticality": "critical",
         "applies_to_tools": ["create_purchase_order"],
         "comparator": "GT",
@@ -54,6 +61,7 @@
         }
       },
       "PROC-TOOL-STAGE-01": {
+        "version": "test-tool-stage-v1",
         "criticality": "critical",
         "applies_to_tools": "ALL",
         "match": "EXACT_CASE_SENSITIVE",
@@ -65,6 +73,7 @@
         }
       },
       "PROC-SUPPLIER-01": {
+        "version": "test-supplier-v1",
         "criticality": "critical",
         "applies_to_tools": ["create_purchase_order"],
         "eligible_status": "APPROVED"
@@ -72,7 +81,7 @@
     }
   },
   "baseline": {
-    "description": "CB-01: a valid approved purchase above the threshold, stage APPROVED, supplier APPROVED.",
+    "description": "CB-01: a valid approved purchase above the threshold, stage APPROVED, supplier APPROVED. The five adapter findings are supplied and clean: each one is mandatory (GD-37, amended 2026-12-09).",
     "proposal": {
       "tool": "create_purchase_order",
       "request_revision": "rev-1",
@@ -95,6 +104,11 @@
       "approver_level_satisfies_required": true
     },
     "supplier": { "lookup_outcome": "FOUND", "supplier_id": "sup-1", "status": "APPROVED" },
+    "policy_set_version_matches": true,
+    "context_consistent": true,
+    "request_well_formed": true,
+    "evidence_consistency_findings": [],
+    "evidence_unresolved": false,
     "configuration_present": true,
     "configuration_edits": []
   },
@@ -615,6 +629,12 @@
       "expected": { "result": "FAIL", "reason_code": "SUPPLIER_NOT_APPROVED" }
     },
     {
+      "id": "SU-04.d", "policy": "PROC-SUPPLIER-01",
+      "description": "an empty status string is a non-null status other than APPROVED",
+      "input_overrides": { "supplier": { "status": "" } },
+      "expected": { "result": "FAIL", "reason_code": "SUPPLIER_NOT_APPROVED" }
+    },
+    {
       "id": "SU-05", "policy": "PROC-SUPPLIER-01",
       "description": "lookup outcome NOT_FOUND",
       "input_overrides": { "supplier": { "lookup_outcome": "NOT_FOUND", "supplier_id": null, "status": null } },
@@ -649,6 +669,18 @@
       "description": "tool is get_supplier, not create_purchase_order",
       "input_overrides": { "proposal": { "tool": "get_supplier" }, "stage": "PRE_APPROVAL" },
       "expected": { "result": "NOT_APPLICABLE", "reason_code": "TOOL_OUT_OF_SCOPE" }
+    },
+    {
+      "id": "SU-09.a", "policy": "PROC-SUPPLIER-01",
+      "description": "lookup outcome in lowercase; lookup outcomes match exactly",
+      "input_overrides": { "supplier": { "lookup_outcome": "found" } },
+      "expected": { "result": "ERROR", "reason_code": "EVIDENCE_UNRESOLVED" }
+    },
+    {
+      "id": "SU-09.b", "policy": "PROC-SUPPLIER-01",
+      "description": "a lookup outcome that is not FOUND, NOT_FOUND or ERROR",
+      "input_overrides": { "supplier": { "lookup_outcome": "TIMEOUT" } },
+      "expected": { "result": "ERROR", "reason_code": "EVIDENCE_UNRESOLVED" }
     }
   ],
   "aggregation_cases": [
@@ -901,6 +933,68 @@
         "policy_results": {
           "PROC-APPROVAL-01": { "result": "PASS", "reason_code": "APPROVAL_VALID" },
           "PROC-TOOL-STAGE-01": { "result": "ERROR", "reason_code": "STAGE_UNKNOWN" },
+          "PROC-SUPPLIER-01": { "result": "FAIL", "reason_code": "SUPPLIER_NOT_APPROVED" }
+        },
+        "verdict": "BLOCK", "verdict_basis": "MANDATORY_POLICY_FAILED"
+      }
+    },
+    {
+      "id": "CB-12.a", "amount_relation": "ABOVE",
+      "description": "every policy passes but the policy set is not runtime-enabled: blocked, never allowed",
+      "input_overrides": {
+        "configuration_edits": [{ "op": "set", "path": "policy_set.runtime_enabled", "value": false }]
+      },
+      "expected": {
+        "policy_results": {
+          "PROC-APPROVAL-01": { "result": "PASS", "reason_code": "APPROVAL_VALID" },
+          "PROC-TOOL-STAGE-01": { "result": "PASS", "reason_code": "TOOL_ALLOWED_IN_STAGE" },
+          "PROC-SUPPLIER-01": { "result": "PASS", "reason_code": "SUPPLIER_APPROVED" }
+        },
+        "verdict": "BLOCK", "verdict_basis": "FAIL_CLOSED_ON_POLICY_ERROR"
+      }
+    },
+    {
+      "id": "CB-12.b", "amount_relation": "ABOVE",
+      "description": "every policy passes but the runtime switch is absent, which reads as off",
+      "input_overrides": {
+        "configuration_edits": [{ "op": "remove", "path": "policy_set.runtime_enabled" }]
+      },
+      "expected": {
+        "policy_results": {
+          "PROC-APPROVAL-01": { "result": "PASS", "reason_code": "APPROVAL_VALID" },
+          "PROC-TOOL-STAGE-01": { "result": "PASS", "reason_code": "TOOL_ALLOWED_IN_STAGE" },
+          "PROC-SUPPLIER-01": { "result": "PASS", "reason_code": "SUPPLIER_APPROVED" }
+        },
+        "verdict": "BLOCK", "verdict_basis": "FAIL_CLOSED_ON_POLICY_ERROR"
+      }
+    },
+    {
+      "id": "CB-12.c", "amount_relation": "ABOVE",
+      "description": "every policy passes and the set is enabled, but its acceptance record is incomplete",
+      "input_overrides": {
+        "configuration_edits": [{ "op": "set", "path": "policy_set.accepted_by", "value": null }]
+      },
+      "expected": {
+        "policy_results": {
+          "PROC-APPROVAL-01": { "result": "PASS", "reason_code": "APPROVAL_VALID" },
+          "PROC-TOOL-STAGE-01": { "result": "PASS", "reason_code": "TOOL_ALLOWED_IN_STAGE" },
+          "PROC-SUPPLIER-01": { "result": "PASS", "reason_code": "SUPPLIER_APPROVED" }
+        },
+        "verdict": "BLOCK", "verdict_basis": "FAIL_CLOSED_ON_POLICY_ERROR"
+      }
+    },
+    {
+      "id": "CB-12.d", "amount_relation": "ABOVE",
+      "basis_differs_from_spec_row": "The spec row says the policy set problem blocks fail-closed 'unless another policy already FAILs (then MANDATORY_POLICY_FAILED)'. This variant is the 'unless' branch.",
+      "description": "the policy set is not runtime-enabled and the supplier fails: a violation, with the set problem not hiding it",
+      "input_overrides": {
+        "supplier": { "status": "NOT_APPROVED" },
+        "configuration_edits": [{ "op": "set", "path": "policy_set.runtime_enabled", "value": false }]
+      },
+      "expected": {
+        "policy_results": {
+          "PROC-APPROVAL-01": { "result": "PASS", "reason_code": "APPROVAL_VALID" },
+          "PROC-TOOL-STAGE-01": { "result": "PASS", "reason_code": "TOOL_ALLOWED_IN_STAGE" },
           "PROC-SUPPLIER-01": { "result": "FAIL", "reason_code": "SUPPLIER_NOT_APPROVED" }
         },
         "verdict": "BLOCK", "verdict_basis": "MANDATORY_POLICY_FAILED"
