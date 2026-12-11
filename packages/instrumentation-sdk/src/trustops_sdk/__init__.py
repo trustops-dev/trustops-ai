@@ -30,8 +30,13 @@ from .trustops_sdk import (
     SqliteTransactionalClaimGate,
     run_week2_sdk_self_test,
 )
+from .validate_s1_01_schema_v1_11 import (
+    EnvelopeValidationResult,
+    validate_trace_envelope,
+)
 
 __all__ = [
+    "EnvelopeValidationResult",
     "EventEmitter",
     "HttpExportError",
     "HttpTraceExporter",
@@ -64,4 +69,5 @@ __all__ = [
     "run_week2_sdk_self_test",
     "schema_validator",
     "utc_now_iso",
+    "validate_trace_envelope",
 ]

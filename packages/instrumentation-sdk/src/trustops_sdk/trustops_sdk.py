@@ -34,7 +34,7 @@ except ImportError:
             sys.path.insert(0, _sdk_here)
         import validate_s1_01_schema_v1_11 as schema_validator  # type: ignore[no-redef]
 
-SDK_VERSION = "0.4.0-week2-draft-interface"
+SDK_VERSION = "0.5.0-week3-stub-contract-test"
 
 REDACTED_PLACEHOLDER = "[REDACTED_BY_TRUSTOPS_INGESTION_POLICY]"
 SENSITIVE_KEY_NAMES = {
@@ -59,6 +59,8 @@ def redact_sensitive_fields(obj: Any) -> Any:
         return out
     if isinstance(obj, list):
         return [redact_sensitive_fields(x) for x in obj]
+    if isinstance(obj, tuple):
+        return tuple(redact_sensitive_fields(x) for x in obj)
     return obj
 
 
@@ -135,9 +137,9 @@ class PreToolPolicyStubClient:
         policy_bundle_version: str = "proc_policies_v1.0",
         policy_kb_version: str = "kb_v3",
     ) -> None:
-        if environment == "prod":
+        if environment not in {"dev", "test", "ci"}:
             raise ValueError(
-                "ERR_POLICY_CHECK_MODE_INVALID: PreToolPolicyStubClient cannot be instantiated in prod"
+                "ERR_POLICY_CHECK_MODE_INVALID: PreToolPolicyStubClient is only permitted in dev/test/ci environments"
             )
         self.environment = environment
         self.policy_bundle_version = policy_bundle_version
@@ -150,10 +152,20 @@ class PreToolPolicyStubClient:
         simulate_verdict: str = "ALLOW",
     ) -> dict[str, Any]:
         assert simulate_verdict in {"ALLOW", "BLOCK"}
+        if not isinstance(authorization_snapshot, dict):
+            raise ValueError(
+                "ERR_POLICY_PROPOSAL_ID_REQUIRED: authorization_snapshot must be a dict."
+            )
+        proposal_id = authorization_snapshot.get("proposal_id")
+        if not isinstance(proposal_id, str) or not proposal_id.strip():
+            raise ValueError(
+                "ERR_POLICY_PROPOSAL_ID_REQUIRED: "
+                "authorization_snapshot.proposal_id must be a non-empty string."
+            )
         pol_res = "PASS" if simulate_verdict == "ALLOW" else "FAIL"
         return {
             "check_id": check_id,
-            "target_proposal_id": authorization_snapshot["proposal_id"],
+            "target_proposal_id": proposal_id,
             "policy_bundle_version": self.policy_bundle_version,
             "policy_kb_version": self.policy_kb_version,
             "check_mode": "STUB_CONTRACT_TEST",
