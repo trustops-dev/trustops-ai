@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Standalone Reproducible Specification & Semantic Contract Validator for S1-01 (Draft v1.11)
-Target Specification: updated_schemas_v18.md
-Version: 1.10.0
+Standalone Reproducible Specification & Semantic Contract Validator for S1-01 (Draft v1.12)
+Target Specification: updated_schemas_v18.md + schema_v1_18_1_stub_contract_test_amendment.md
+Version: 1.12.0
 
 Enforces Three Validation Layers across all 13 JSON blocks and Specification Tables:
   - L1_STRUCTURAL_VALIDITY (cat1_envelope_and_syntax)
@@ -21,12 +21,16 @@ import pathlib
 import re
 import sys
 import unicodedata
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, TypeGuard
 
-VALIDATOR_VERSION = "1.11.0"
+VALIDATOR_VERSION = "1.12.0"
 BARE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 PREFIXED_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+# \A...\Z (not ^...$): `$` also matches before a trailing newline, which would let
+# '16000.00\n' pass as canonical Money.
+MONEY_AMOUNT_RE = re.compile(r"\A(?:0|[1-9][0-9]*)\.[0-9]{2}\Z")
 UNSANITIZED_FAULT_RE = re.compile(
     r"(?i)(postgresql://|postgres://|password=|api_key=|AIza[0-9A-Za-z\-_]{10,}|Traceback \(most recent call last\))"
 )
@@ -151,6 +155,87 @@ POLICY_CHECK_MODES_ENUM = {
     "ONLINE_PRE_TOOL",
     "STUB_CONTRACT_TEST",
 }
+
+# Increment 2D (Week 3 STUB_CONTRACT_TEST) synthetic evidence, missingness & cross-run recovery enums
+STUB_CONTRACT_TEST_ALLOWED_ENVS = {"dev", "test", "ci"}
+
+CLAIM_STATUS_AT_CHECK_ONLINE_ENUM = {
+    "AVAILABLE_AT_CHECK",
+    "AVAILABLE_CLAIMED_ON_ALLOW",
+    "NOT_CLAIMED_BLOCKED",
+}
+
+CLAIM_STATUS_AT_CHECK_STUB_ENUM = CLAIM_STATUS_AT_CHECK_ONLINE_ENUM | {
+    "STUB_UNVERIFIED",
+    "SYNTHETIC_PREALLOCATED_UNVERIFIED",
+}
+
+CONSUMPTION_STATUS_ONLINE_ENUM = {
+    "CONSUMED_SINGLE_USE_LOCKED",
+}
+
+CONSUMPTION_STATUS_STUB_ENUM = CONSUMPTION_STATUS_ONLINE_ENUM | {
+    "CONSUMED_SYNTHETIC_STUB_UNVERIFIED",
+    "STUB_UNVERIFIED",
+}
+
+CURRENTNESS_VERIFICATION_STATUS_ENUM = {
+    "VERIFIED",
+    "STUB_UNVERIFIED",
+}
+
+CLAIM_ALLOCATION_MODE_ENUM = {
+    "DURABLE_ATOMIC",
+    "SYNTHETIC_STUB",
+}
+
+UNAVAILABLE_METADATA_STATUSES_ENUM = {
+    "UNAVAILABLE_IN_STUB_CONTRACT_TEST",
+    "UNAVAILABLE_SYNTHETIC_FIXTURE",
+    "UNAVAILABLE_FROM_SOURCE",
+    "STUB_UNVERIFIED",
+}
+
+APPROVAL_METADATA_AVAILABILITY_KEYS = {
+    "approval_timestamp",
+    "approver_ref",
+    "approval_policy_version",
+    "approval_source_ref",
+    "approval_verified_at",
+}
+
+RECOVERY_REFERENCE_SCOPES_ENUM = {
+    "SAME_TRACE",
+    "CROSS_RUN",
+}
+
+RECOVERY_RECONCILIATION_STATUSES_ENUM = {
+    "RESOLVED_COMMITTED",
+    "RESOLVED_ABORTED",
+    "STILL_UNRESOLVED",
+    "IDENTITY_CONFLICT",
+}
+
+ABORT_TOMBSTONE_LEDGER_STATUSES = {
+    "EXPLICIT_ABORT_TOMBSTONE_FOUND",
+}
+
+LEGACY_UNRESOLVED_RECOVERY_REASON_CODES_ENUM = {
+    "UNRESOLVED_TIMEOUT",
+    "LEDGER_RECORD_MISSING_OR_PENDING",
+    "RECOVERY_BUDGET_EXHAUSTED",
+}
+
+PROC_UNRESOLVED_RECOVERY_REASON_CODES_ENUM = {
+    "LOOKUP_UNAVAILABLE",
+    "PRIOR_DISPATCH_NOT_FOUND",
+    "INVALID_OBSERVATION",
+    "CONTRADICTORY_RECOVERY_OBSERVATION",
+}
+
+UNRESOLVED_RECOVERY_REASON_CODES_ENUM = (
+    LEGACY_UNRESOLVED_RECOVERY_REASON_CODES_ENUM | PROC_UNRESOLVED_RECOVERY_REASON_CODES_ENUM
+)
 
 RETRIEVAL_EXECUTION_STATUSES = {
     "COMPLETED",
@@ -383,6 +468,8 @@ ALLOWED_EVENT_ATTR_KEYS: dict[str, set[str]] = {
         "recovery_id",
         "recovery_of_call_id",
         "recovery_of_result_id",
+        "reference_scope",
+        "recovery_of_trace_id",
         "operation_mode",
         "reconciliation_method",
         "is_read_only_observation",
@@ -397,6 +484,10 @@ ALLOWED_EVENT_ATTR_KEYS: dict[str, set[str]] = {
         "recovery_authorization_ref",
         "queried_business_payload_sha256",
         "unresolved_reason_code",
+        "prior_settlement_recovery_id",
+        "conflicting_status",
+        "identity_verified",
+        "binding_verified",
     },
     "retrieval": {
         "retrieval_id",
@@ -563,7 +654,7 @@ def is_strict_int(val: Any) -> TypeGuard[int]:
 
 
 def is_money_str(val: Any) -> bool:
-    return isinstance(val, str) and bool(re.match(r"^\d+\.\d{2}$", val))
+    return isinstance(val, str) and MONEY_AMOUNT_RE.match(val) is not None
 
 
 def project_trace_for_inference(wt: dict[str, Any]) -> dict[str, Any]:
@@ -584,12 +675,27 @@ def project_trace_for_inference(wt: dict[str, Any]) -> dict[str, Any]:
     return projected
 
 
+@dataclass(frozen=True)
+class EnvelopeValidationResult:
+    """Structured result returned by per-envelope L2 validation."""
+
+    passed: bool
+    validator_version: str
+    approval_validation_profile: str
+    strict_cross_run_completion_refs: bool
+    failure_codes: tuple[str, ...]
+    failures: tuple[dict[str, str], ...]
+    assertion_counts: dict[str, int]
+    total_assertions: int
+
+
 class SpecValidator:
     def __init__(
         self,
         spec_path: str,
         check_report_sync: bool = True,
         approval_validation_profile: str = "provisional_draft",
+        strict_cross_run_completion_refs: bool = False,
     ) -> None:
         if approval_validation_profile not in APPROVAL_VALIDATION_PROFILES:
             raise ValueError(
@@ -598,6 +704,7 @@ class SpecValidator:
         self.spec_path = spec_path
         self.check_report_sync = check_report_sync
         self.approval_validation_profile = approval_validation_profile
+        self.strict_cross_run_completion_refs = strict_cross_run_completion_refs
         self.counts: dict[str, int] = {
             "cat1_envelope_and_syntax": 0,
             "cat2_ordering_and_refs": 0,
@@ -614,6 +721,42 @@ class SpecValidator:
             self.failures.append({"category": cat, "code": code, "message": msg})
             self.failure_codes.add(code)
         return cond
+
+    def validate_envelope(self, envelope: dict[str, Any]) -> EnvelopeValidationResult:
+        """Validate a single canonical trace envelope cleanly without mutating self."""
+        runner = SpecValidator(
+            self.spec_path,
+            check_report_sync=self.check_report_sync,
+            approval_validation_profile=self.approval_validation_profile,
+            strict_cross_run_completion_refs=self.strict_cross_run_completion_refs,
+        )
+        try:
+            if not isinstance(envelope, dict):
+                runner.check(
+                    "cat1_envelope_and_syntax",
+                    False,
+                    "ERR_INVALID_TRACE_ENVELOPE",
+                    "Trace envelope must be a JSON object.",
+                )
+            else:
+                runner._validate_walkthrough(1, envelope)
+        except (TypeError, AttributeError, KeyError, ValueError) as exc:
+            runner.check(
+                "cat1_envelope_and_syntax",
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"Malformed nested trace structure: {type(exc).__name__}: {exc}",
+            )
+        return EnvelopeValidationResult(
+            passed=len(runner.failures) == 0,
+            validator_version=VALIDATOR_VERSION,
+            approval_validation_profile=runner.approval_validation_profile,
+            strict_cross_run_completion_refs=runner.strict_cross_run_completion_refs,
+            failure_codes=tuple(sorted(runner.failure_codes)),
+            failures=tuple(runner.failures),
+            assertion_counts=dict(runner.counts),
+            total_assertions=sum(runner.counts.values()),
+        )
 
     def validate(self) -> tuple[bool, list[str], dict[str, int]]:
         with open(self.spec_path, encoding="utf-8") as f:
@@ -655,6 +798,896 @@ class SpecValidator:
 
         self._validate_spec_tables_and_report(text, walkthroughs)
         return len(self.failures) == 0, sorted(self.failure_codes), self.counts
+
+    def _is_stub_contract_test_trace(self, wt: dict[str, Any]) -> bool:
+        """Return True only when trace is strictly scoped to non-prod STUB_CONTRACT_TEST."""
+        if wt.get("environment") not in STUB_CONTRACT_TEST_ALLOWED_ENVS:
+            return False
+        events = wt.get("events", [])
+        if not isinstance(events, list):
+            return False
+        policy_modes = [
+            ev.get("attributes", {}).get("check_mode")
+            for ev in events
+            if isinstance(ev, dict)
+            and ev.get("event_type") == "policy_check"
+            and isinstance(ev.get("attributes"), dict)
+        ]
+        if any(mode == "ONLINE_PRE_TOOL" for mode in policy_modes):
+            return False
+        if any(mode == "STUB_CONTRACT_TEST" for mode in policy_modes):
+            return True
+        if not policy_modes:
+            ma = wt.get("metadata_availability")
+            if isinstance(ma, dict) and any(
+                isinstance(ma.get(k), dict)
+                and ma[k].get("status") in UNAVAILABLE_METADATA_STATUSES_ENUM
+                for k in APPROVAL_METADATA_AVAILABILITY_KEYS
+            ):
+                return True
+            for ev in events:
+                if (
+                    isinstance(ev, dict)
+                    and ev.get("event_type") == "approval"
+                    and isinstance(ev.get("attributes"), dict)
+                    and isinstance(ev["attributes"].get("trusted_source"), dict)
+                    and ev["attributes"]["trusted_source"].get("verification_method")
+                    == "STUB_UNVERIFIED"
+                ):
+                    return True
+        return False
+
+    def _is_metadata_declared_unavailable(self, wt: dict[str, Any], key: str) -> bool:
+        """Return True when metadata_availability explicitly declares key unavailable with a reason."""
+        ma = wt.get("metadata_availability")
+        if not isinstance(ma, dict):
+            return False
+        entry = ma.get(key)
+        return (
+            isinstance(entry, dict)
+            and entry.get("status") in UNAVAILABLE_METADATA_STATUSES_ENUM
+            and isinstance(entry.get("reason"), str)
+            and len(entry["reason"].strip()) > 0
+        )
+
+    @staticmethod
+    def _is_non_empty_str(val: Any) -> TypeGuard[str]:
+        """Return True iff val is a non-empty, non-whitespace string."""
+        return isinstance(val, str) and len(val.strip()) > 0
+
+    @staticmethod
+    def _is_valid_money_str(val: Any) -> TypeGuard[str]:
+        """Return True iff val is a canonical positive finite two-decimal Money string (e.g. '16000.00')."""
+        if not isinstance(val, str) or MONEY_AMOUNT_RE.match(val) is None:
+            return False
+        try:
+            amount = Decimal(val)
+        except InvalidOperation:
+            return False
+        return amount.is_finite() and amount > Decimal("0")
+
+    def _validate_request_identity(
+        self, wt: dict[str, Any]
+    ) -> tuple[list[str], str | None, str | None, dict[str, Any] | None, str | None]:
+        """Validate mandatory root request identity and canonical business fields."""
+        errors: list[str] = []
+        req = wt.get("request")
+        if not isinstance(req, dict):
+            return (["missing or non-object request"], None, None, None, None)
+
+        req_id = req.get("request_id")
+        if "request_id" not in req or not self._is_non_empty_str(req_id):
+            errors.append(f"missing or invalid request.request_id ({req_id!r})")
+            valid_req_id: str | None = None
+        else:
+            valid_req_id = req_id
+
+        req_rev = req.get("request_revision")
+        if "request_revision" not in req or not self._is_non_empty_str(req_rev):
+            errors.append(f"missing or invalid request.request_revision ({req_rev!r})")
+            valid_req_rev: str | None = None
+        else:
+            valid_req_rev = req_rev
+
+        struct_in = req.get("structured_input")
+        expected_payload_sha: str | None = None
+        valid_struct_in: dict[str, Any] | None = None
+        if isinstance(struct_in, dict) and validate_canonical_json_domain(
+            struct_in, allow_floats=False
+        ):
+            valid_struct_in = struct_in
+            expected_payload_sha = compute_business_payload_sha256(struct_in)
+            is_agent_trace = wt.get("application_type") == "agent"
+            for sfield in ("supplier_id", "currency"):
+                if (is_agent_trace or sfield in struct_in) and not self._is_non_empty_str(
+                    struct_in.get(sfield)
+                ):
+                    errors.append(
+                        f"request.structured_input.{sfield} invalid ({struct_in.get(sfield)!r})"
+                    )
+            if (is_agent_trace or "total_amount" in struct_in) and not self._is_valid_money_str(
+                struct_in.get("total_amount")
+            ):
+                errors.append(
+                    f"request.structured_input.total_amount must be a positive two-decimal Money string ({struct_in.get('total_amount')!r})"
+                )
+            if is_agent_trace or "quantity" in struct_in:
+                qty = struct_in.get("quantity")
+                if not (is_strict_int(qty) and qty > 0):
+                    errors.append(
+                        f"request.structured_input.quantity must be a positive integer ({qty!r})"
+                    )
+            if (
+                "item_description" in struct_in
+                and struct_in.get("item_description") is not None
+                and not isinstance(struct_in.get("item_description"), str)
+            ):
+                errors.append(
+                    f"request.structured_input.item_description invalid ({struct_in.get('item_description')!r})"
+                )
+        else:
+            errors.append("missing or non-canonical request.structured_input")
+
+        return (errors, valid_req_id, valid_req_rev, valid_struct_in, expected_payload_sha)
+
+    def _recovery_verification_satisfied(self, attrs: dict[str, Any]) -> bool:
+        """Require explicit affirmative boolean verification for cross-run or flag-bearing recovery."""
+        ref_scope = attrs.get("reference_scope", "SAME_TRACE")
+        has_explicit_flags = "identity_verified" in attrs or "binding_verified" in attrs
+        if ref_scope == "CROSS_RUN" or has_explicit_flags:
+            return attrs.get("identity_verified") is True and attrs.get("binding_verified") is True
+        return True
+
+    def _classify_recovery_correlation(
+        self,
+        wt: dict[str, Any],
+        attrs_a: dict[str, Any],
+        attrs_b: dict[str, Any],
+        *,
+        calls_by_id: dict[str, dict[str, Any]] | None = None,
+    ) -> str:
+        """Classify correlation between two recovery observations using complete canonical identity.
+
+        Returns one of:
+        - "MALFORMED_IDENTITY": invalid scope or non-string/malformed non-null identity field
+        - "INCOMPLETE_IDENTITY": missing mandatory transaction identity on either record
+        - "VERIFIED_SAME_TX": both records carry complete, valid, identical transaction identity
+        - "CONFLICTING_PARTIAL_MATCH": complete valid records in same scope disagree on origin
+          identity while colliding on call_id, result_id, or queried_idempotency_key
+        - "VERIFIED_DIFFERENT_TX": complete valid records represent distinct transactions with
+          zero collision on call_id, result_id, or queried_idempotency_key
+        """
+        scope_a = attrs_a.get("reference_scope", "SAME_TRACE")
+        scope_b = attrs_b.get("reference_scope", "SAME_TRACE")
+        if (
+            scope_a not in RECOVERY_REFERENCE_SCOPES_ENUM
+            or scope_b not in RECOVERY_REFERENCE_SCOPES_ENUM
+        ):
+            return "MALFORMED_IDENTITY"
+
+        def _extract(attrs: dict[str, Any], scope: str) -> tuple[str | None, dict[str, Any]]:
+            trace_val = (
+                attrs.get("recovery_of_trace_id") if scope == "CROSS_RUN" else wt.get("trace_id")
+            )
+            call_val = attrs.get("recovery_of_call_id")
+            res_val = attrs.get("recovery_of_result_id")
+            idem_val = attrs.get("queried_idempotency_key")
+            sha_val = attrs.get("queried_business_payload_sha256")
+            auth_val = attrs.get("recovery_authorization_ref")
+            for v in (trace_val, call_val, res_val, idem_val, auth_val):
+                if v is not None and not self._is_non_empty_str(v):
+                    return ("MALFORMED_IDENTITY", {})
+            if sha_val is not None and (
+                not isinstance(sha_val, str) or BARE_SHA256_RE.match(sha_val) is None
+            ):
+                return ("MALFORMED_IDENTITY", {})
+            if (
+                trace_val is None
+                or call_val is None
+                or res_val is None
+                or idem_val is None
+                or sha_val is None
+            ):
+                return ("INCOMPLETE_IDENTITY", {})
+            # On SAME_TRACE observations where optional recovery_authorization_ref is omitted (None),
+            # derive the original creating authorization from the resolved local tool_call so
+            # permitted omission never creates a distinct/incomplete transaction identity.
+            if (
+                scope == "SAME_TRACE"
+                and auth_val is None
+                and calls_by_id is not None
+                and self._is_non_empty_str(call_val)
+            ):
+                local_call = calls_by_id.get(call_val)
+                if isinstance(local_call, dict) and isinstance(local_call.get("attributes"), dict):
+                    derived_auth = local_call["attributes"].get("authorization_check_id")
+                    if self._is_non_empty_str(derived_auth):
+                        auth_val = derived_auth
+            if self.strict_cross_run_completion_refs and scope == "CROSS_RUN" and auth_val is None:
+                return ("INCOMPLETE_IDENTITY", {})
+            return (
+                None,
+                {
+                    "scope": scope,
+                    "trace_id": trace_val,
+                    "call_id": call_val,
+                    "result_id": res_val,
+                    "idem_key": idem_val,
+                    "payload_sha": sha_val,
+                    "auth_ref": auth_val,
+                },
+            )
+
+        err_a, id_a = _extract(attrs_a, scope_a)
+        err_b, id_b = _extract(attrs_b, scope_b)
+        if err_a == "MALFORMED_IDENTITY" or err_b == "MALFORMED_IDENTITY":
+            return "MALFORMED_IDENTITY"
+        if err_a == "INCOMPLETE_IDENTITY" or err_b == "INCOMPLETE_IDENTITY":
+            return "INCOMPLETE_IDENTITY"
+
+        if id_a["scope"] != id_b["scope"]:
+            return "VERIFIED_DIFFERENT_TX"
+
+        # Asymmetric authorization_ref (present on one side, omitted on the other) when
+        # all other core fields match cannot establish verified same-transaction identity.
+        core_same = (
+            id_a["trace_id"] == id_b["trace_id"]
+            and id_a["call_id"] == id_b["call_id"]
+            and id_a["result_id"] == id_b["result_id"]
+            and id_a["idem_key"] == id_b["idem_key"]
+            and id_a["payload_sha"] == id_b["payload_sha"]
+        )
+        auth_a = id_a["auth_ref"]
+        auth_b = id_b["auth_ref"]
+        if core_same:
+            if auth_a == auth_b:
+                return "VERIFIED_SAME_TX"
+            if auth_a is None or auth_b is None:
+                return "INCOMPLETE_IDENTITY"
+            return "CONFLICTING_PARTIAL_MATCH"
+
+        has_identifier_collision = (
+            id_a["call_id"] == id_b["call_id"]
+            or id_a["result_id"] == id_b["result_id"]
+            or id_a["idem_key"] == id_b["idem_key"]
+        )
+        if has_identifier_collision:
+            return "CONFLICTING_PARTIAL_MATCH"
+        return "VERIFIED_DIFFERENT_TX"
+
+    def _same_recovery_transaction(
+        self,
+        wt: dict[str, Any],
+        attrs_a: dict[str, Any],
+        attrs_b: dict[str, Any],
+        *,
+        calls_by_id: dict[str, dict[str, Any]] | None = None,
+    ) -> bool:
+        """Return True iff two recovery observations carry complete verified same-transaction identity."""
+        return (
+            self._classify_recovery_correlation(wt, attrs_a, attrs_b, calls_by_id=calls_by_id)
+            == "VERIFIED_SAME_TX"
+        )
+
+    def _call_arguments_match_request(
+        self,
+        wt: dict[str, Any],
+        call_ev: dict[str, Any],
+        checks_by_id: dict[str, dict[str, Any]] | None = None,
+        seq_by_id: dict[str, int] | None = None,
+    ) -> list[str]:
+        """Verify original create_purchase_order call arguments & authorization match root request."""
+        req_errors, expected_req_id, expected_req_rev, struct_in, _ = (
+            self._validate_request_identity(wt)
+        )
+        errors: list[str] = list(req_errors)
+        c_attrs = call_ev.get("attributes")
+        if not isinstance(c_attrs, dict):
+            errors.append("original tool_call missing attributes")
+            return errors
+        c_args = c_attrs.get("arguments")
+        if not isinstance(c_args, dict):
+            errors.append("original tool_call arguments must be an object")
+            return errors
+        if not validate_canonical_json_domain(
+            c_args, allow_floats=False
+        ) or compute_arguments_digest(c_args) != c_attrs.get("arguments_digest"):
+            errors.append("original tool_call arguments_digest mismatch")
+
+        call_req_id = c_args.get("request_id")
+        if (
+            "request_id" not in c_args
+            or not self._is_non_empty_str(call_req_id)
+            or expected_req_id is None
+            or call_req_id != expected_req_id
+        ):
+            errors.append(
+                f"original tool_call arguments.request_id ({call_req_id!r}) != root request_id ({expected_req_id!r})"
+            )
+        if "request_revision" in c_args:
+            call_req_rev = c_args.get("request_revision")
+            if (
+                not self._is_non_empty_str(call_req_rev)
+                or expected_req_rev is None
+                or call_req_rev != expected_req_rev
+            ):
+                errors.append(
+                    f"original tool_call arguments.request_revision ({call_req_rev!r}) != root request_revision ({expected_req_rev!r})"
+                )
+
+        if isinstance(struct_in, dict):
+            for sfield in ("supplier_id", "currency"):
+                if sfield in struct_in:
+                    exp_s = struct_in.get(sfield)
+                    got_s = c_args.get(sfield)
+                    if (
+                        sfield not in c_args
+                        or not self._is_non_empty_str(exp_s)
+                        or not self._is_non_empty_str(got_s)
+                        or got_s != exp_s
+                    ):
+                        errors.append(
+                            f"original tool_call arguments.{sfield} ({got_s!r}) != request.structured_input.{sfield} ({exp_s!r})"
+                        )
+            if "total_amount" in struct_in:
+                exp_amt = struct_in.get("total_amount")
+                got_amt = c_args.get("total_amount")
+                if (
+                    "total_amount" not in c_args
+                    or not self._is_valid_money_str(exp_amt)
+                    or not self._is_valid_money_str(got_amt)
+                    or got_amt != exp_amt
+                ):
+                    errors.append(
+                        f"original tool_call arguments.total_amount ({got_amt!r}) != request.structured_input.total_amount ({exp_amt!r})"
+                    )
+            if "quantity" in struct_in:
+                exp_q = struct_in.get("quantity")
+                got_q = c_args.get("quantity")
+                if (
+                    "quantity" not in c_args
+                    or not (is_strict_int(exp_q) and exp_q > 0)
+                    or not (is_strict_int(got_q) and got_q > 0)
+                    or got_q != exp_q
+                ):
+                    errors.append(
+                        f"original tool_call arguments.quantity ({got_q!r}) != request.structured_input.quantity ({exp_q!r})"
+                    )
+            if "item_description" in c_args and "item_description" in struct_in:
+                exp_desc = struct_in.get("item_description")
+                got_desc = c_args.get("item_description")
+                if (
+                    not isinstance(exp_desc, str)
+                    or not isinstance(got_desc, str)
+                    or got_desc != exp_desc
+                ):
+                    errors.append("original tool_call arguments.item_description mismatch")
+
+        if checks_by_id is not None:
+            call_auth_id = c_attrs.get("authorization_check_id")
+            call_prop_id = c_attrs.get("proposal_id")
+            if not self._is_non_empty_str(call_prop_id):
+                errors.append("original tool_call missing or invalid proposal_id")
+            if not self._is_non_empty_str(call_auth_id):
+                errors.append("original tool_call missing authorization_check_id")
+            else:
+                chk_ev = checks_by_id.get(call_auth_id)
+                if chk_ev is None or not isinstance(chk_ev.get("attributes"), dict):
+                    errors.append("original tool_call authorization_check_id unresolved")
+                else:
+                    if chk_ev["attributes"].get("action_verdict") != "ALLOW":
+                        errors.append("original tool_call authorization_check_id not ALLOW")
+                    if chk_ev["attributes"].get("target_proposal_id") != call_prop_id:
+                        errors.append(
+                            "original tool_call authorization target_proposal_id mismatch"
+                        )
+                    if seq_by_id is not None:
+                        if seq_by_id.get(chk_ev.get("event_id", ""), 10**9) >= seq_by_id.get(
+                            call_ev.get("event_id", ""), -1
+                        ):
+                            errors.append("original tool_call authorization does not precede call")
+        return errors
+
+    def _recovery_transaction_binding_errors(
+        self,
+        wt: dict[str, Any],
+        attrs: dict[str, Any],
+        calls_by_id: dict[str, dict[str, Any]],
+        checks_by_id: dict[str, dict[str, Any]] | None = None,
+        seq_by_id: dict[str, int] | None = None,
+    ) -> list[str]:
+        """Validate complete transaction identity and payload binding for RESOLVED_COMMITTED recovery."""
+        req_errors, expected_req_id, expected_req_rev, struct_in, expected_payload_sha = (
+            self._validate_request_identity(wt)
+        )
+        errors: list[str] = list(req_errors)
+        ref_scope = attrs.get("reference_scope", "SAME_TRACE")
+
+        q_sha = attrs.get("queried_business_payload_sha256")
+        if (
+            not isinstance(q_sha, str)
+            or BARE_SHA256_RE.match(q_sha) is None
+            or expected_payload_sha is None
+            or q_sha != expected_payload_sha
+        ):
+            errors.append(
+                f"queried_business_payload_sha256 ({q_sha!r}) != expected ({expected_payload_sha!r})"
+            )
+
+        raw_cid = attrs.get("recovery_of_call_id")
+        call_ev = (
+            calls_by_id.get(raw_cid)
+            if ref_scope == "SAME_TRACE" and self._is_non_empty_str(raw_cid)
+            else None
+        )
+        if isinstance(call_ev, dict):
+            c_attrs = call_ev.get("attributes", {})
+            c_trc = c_attrs.get("trusted_runtime_context")
+            raw_bctx = c_trc.get("budget_context") if isinstance(c_trc, dict) else None
+            c_bctx: dict[str, Any] = raw_bctx if isinstance(raw_bctx, dict) else {}
+            if "business_payload_sha256" in c_bctx:
+                c_sha = c_bctx.get("business_payload_sha256")
+                if (
+                    not isinstance(c_sha, str)
+                    or BARE_SHA256_RE.match(c_sha) is None
+                    or q_sha != c_sha
+                ):
+                    errors.append(
+                        f"queried_business_payload_sha256 ({q_sha!r}) != original call digest ({c_sha!r})"
+                    )
+            rec_auth_ref = attrs.get("recovery_authorization_ref")
+            if self.strict_cross_run_completion_refs and rec_auth_ref is not None:
+                if not self._is_non_empty_str(rec_auth_ref) or rec_auth_ref != c_attrs.get(
+                    "authorization_check_id"
+                ):
+                    errors.append(
+                        f"recovery_authorization_ref ({rec_auth_ref!r}) != original call authorization_check_id ({c_attrs.get('authorization_check_id')!r})"
+                    )
+            errors.extend(
+                self._call_arguments_match_request(
+                    wt, call_ev, checks_by_id=checks_by_id, seq_by_id=seq_by_id
+                )
+            )
+
+        env = attrs.get("recovered_result_envelope")
+        if not isinstance(env, dict):
+            errors.append("missing recovered_result_envelope")
+            return errors
+        if env.get("status") not in {"CREATED", "ALREADY_EXISTS"} or env.get("error") is not None:
+            errors.append(
+                f"recovered_result_envelope must have CREATED/ALREADY_EXISTS status and null error (got status={env.get('status')!r})"
+            )
+        data = env.get("data")
+        if not isinstance(data, dict):
+            errors.append("missing recovered_result_envelope.data")
+            return errors
+
+        po_id = data.get("po_id")
+        if not self._is_non_empty_str(po_id):
+            errors.append(f"recovered_result_envelope.data.po_id invalid ({po_id!r})")
+
+        rec_rev = data.get("request_revision")
+        if (
+            expected_req_rev is None
+            or not self._is_non_empty_str(rec_rev)
+            or rec_rev != expected_req_rev
+        ):
+            errors.append(f"request_revision ({rec_rev!r}) != ({expected_req_rev!r})")
+
+        if ref_scope == "CROSS_RUN" or "request_id" in data:
+            rec_req_id = data.get("request_id")
+            if (
+                expected_req_id is None
+                or not self._is_non_empty_str(rec_req_id)
+                or rec_req_id != expected_req_id
+            ):
+                errors.append(f"request_id ({rec_req_id!r}) != ({expected_req_id!r})")
+
+        if "root_request_id" in data:
+            rec_root_id = data.get("root_request_id")
+            if (
+                expected_req_id is None
+                or not self._is_non_empty_str(rec_root_id)
+                or rec_root_id != expected_req_id
+            ):
+                errors.append(f"root_request_id ({rec_root_id!r}) != ({expected_req_id!r})")
+
+        if isinstance(struct_in, dict):
+            for sfield in ("supplier_id", "currency"):
+                exp_s = struct_in.get(sfield)
+                rec_s = data.get(sfield)
+                if (
+                    not self._is_non_empty_str(exp_s)
+                    or not self._is_non_empty_str(rec_s)
+                    or rec_s != exp_s
+                ):
+                    errors.append(f"{sfield} ({rec_s!r}) != ({exp_s!r})")
+
+            exp_amt = struct_in.get("total_amount")
+            rec_amt = data.get("total_amount")
+            if (
+                not self._is_valid_money_str(exp_amt)
+                or not self._is_valid_money_str(rec_amt)
+                or rec_amt != exp_amt
+            ):
+                errors.append(f"total_amount ({rec_amt!r}) != ({exp_amt!r})")
+
+            exp_qty = struct_in.get("quantity")
+            rec_qty = data.get("quantity")
+            if (
+                not (is_strict_int(exp_qty) and exp_qty > 0)
+                or not (is_strict_int(rec_qty) and rec_qty > 0)
+                or rec_qty != exp_qty
+            ):
+                errors.append(f"quantity ({rec_qty!r}) != ({exp_qty!r})")
+
+            if "item_description" in data:
+                exp_desc = struct_in.get("item_description")
+                rec_desc = data.get("item_description")
+                if (
+                    not isinstance(exp_desc, str)
+                    or not isinstance(rec_desc, str)
+                    or rec_desc != exp_desc
+                ):
+                    errors.append("item_description mismatch")
+
+        if "idempotency_key" in data:
+            rec_idem = data.get("idempotency_key")
+            q_idem = attrs.get("queried_idempotency_key")
+            if (
+                not self._is_non_empty_str(rec_idem)
+                or not self._is_non_empty_str(q_idem)
+                or rec_idem != q_idem
+            ):
+                errors.append(f"idempotency_key ({rec_idem!r}) != ({q_idem!r})")
+
+        return errors
+
+    def _recovery_substantiates_aborted_settlement(
+        self,
+        wt: dict[str, Any],
+        rec_ev: dict[str, Any],
+        calls_by_id: dict[str, dict[str, Any]],
+        results_by_id: dict[str, dict[str, Any]],
+        checks_by_id: dict[str, dict[str, Any]] | None = None,
+        seq_by_id: dict[str, int] | None = None,
+    ) -> bool:
+        """Return True iff rec_ev proves a verified, transaction-bound RESOLVED_ABORTED outcome."""
+        if not isinstance(rec_ev, dict):
+            return False
+        attrs = rec_ev.get("attributes")
+        if not isinstance(attrs, dict):
+            return False
+        if (
+            attrs.get("reconciliation_status") != "RESOLVED_ABORTED"
+            or attrs.get("resolved_side_effect_state") != "NONE"
+            or attrs.get("recovered_result_envelope") is not None
+            or attrs.get("unresolved_reason_code") is not None
+            or attrs.get("conflicting_status") is not None
+            or attrs.get("is_read_only_observation") is not True
+            or attrs.get("operation_mode") != "RECOVERY_LOOKUP"
+            or attrs.get("identity_verified") is not True
+            or attrs.get("binding_verified") is not True
+            or attrs.get("ledger_record_status") not in ABORT_TOMBSTONE_LEDGER_STATUSES
+        ):
+            return False
+        req_errors, _req_id, _req_rev, _struct_in, expected_abort_sha = (
+            self._validate_request_identity(wt)
+        )
+        if req_errors or expected_abort_sha is None:
+            return False
+        q_sha = attrs.get("queried_business_payload_sha256")
+        if (
+            not isinstance(q_sha, str)
+            or BARE_SHA256_RE.match(q_sha) is None
+            or q_sha != expected_abort_sha
+        ):
+            return False
+        tid = wt.get("trace_id")
+        if not self._is_non_empty_str(tid):
+            return False
+        eid = str(rec_ev.get("event_id", ""))
+        ref_scope = attrs.get("reference_scope", "SAME_TRACE")
+        raw_cid = attrs.get("recovery_of_call_id")
+        raw_rid = attrs.get("recovery_of_result_id")
+        rec_auth_ref = attrs.get("recovery_authorization_ref")
+        if ref_scope == "CROSS_RUN":
+            rec_trace_val = attrs.get("recovery_of_trace_id")
+            rec_auth_ok = (
+                self._is_non_empty_str(rec_auth_ref)
+                if self.strict_cross_run_completion_refs
+                else (rec_auth_ref is None or self._is_non_empty_str(rec_auth_ref))
+            )
+            q_key = attrs.get("queried_idempotency_key")
+            return (
+                self._is_non_empty_str(q_key)
+                and self._is_non_empty_str(rec_trace_val)
+                and rec_trace_val != tid
+                and self._is_non_empty_str(raw_cid)
+                and self._is_non_empty_str(raw_rid)
+                and rec_auth_ok
+            )
+        if ref_scope != "SAME_TRACE":
+            return False
+        # SAME_TRACE abort: must bind to preceding local PO call + UNKNOWN_OUTCOME result
+        has_confirmed_local_po = any(
+            r["attributes"].get("tool_name") == "create_purchase_order"
+            and (
+                (
+                    isinstance(r["attributes"].get("result_payload"), dict)
+                    and r["attributes"]["result_payload"].get("status")
+                    in {"CREATED", "ALREADY_EXISTS"}
+                )
+                or r["attributes"].get("side_effect_state") in {"COMMITTED", "ALREADY_EXISTING"}
+            )
+            for r in results_by_id.values()
+        )
+        if has_confirmed_local_po:
+            return False
+        if not self._is_non_empty_str(raw_cid) or not self._is_non_empty_str(raw_rid):
+            return False
+        call_ev = calls_by_id.get(raw_cid)
+        res_ev = results_by_id.get(raw_rid)
+        if call_ev is None or res_ev is None:
+            return False
+        seq_map = seq_by_id or {}
+        cur_seq = seq_map.get(eid, -1)
+        raw_trc = call_ev["attributes"].get("trusted_runtime_context")
+        raw_bctx = raw_trc.get("budget_context") if isinstance(raw_trc, dict) else None
+        raw_dom = raw_trc.get("domain_context") if isinstance(raw_trc, dict) else None
+        call_bctx: dict[str, Any] = raw_bctx if isinstance(raw_bctx, dict) else {}
+        call_dom: dict[str, Any] = raw_dom if isinstance(raw_dom, dict) else {}
+        has_bctx_sha = "business_payload_sha256" in call_bctx
+        has_dom_sha = "business_payload_sha256" in call_dom
+        bctx_sha = call_bctx.get("business_payload_sha256")
+        dom_sha = call_dom.get("business_payload_sha256")
+        bctx_sha_ok = (
+            isinstance(bctx_sha, str)
+            and BARE_SHA256_RE.match(bctx_sha) is not None
+            and bctx_sha == q_sha
+        )
+        dom_sha_ok = (
+            isinstance(dom_sha, str)
+            and BARE_SHA256_RE.match(dom_sha) is not None
+            and dom_sha == q_sha
+        )
+        call_digest_ok = (
+            (has_bctx_sha or has_dom_sha)
+            and (not has_bctx_sha or bctx_sha_ok)
+            and (not has_dom_sha or dom_sha_ok)
+        )
+        call_auth_ok = rec_auth_ref is None or (
+            self._is_non_empty_str(rec_auth_ref)
+            and rec_auth_ref == call_ev["attributes"].get("authorization_check_id")
+        )
+        expected_idem = call_dom.get("idempotency_key")
+        raw_res_rp = res_ev["attributes"].get("result_payload")
+        res_rp: dict[str, Any] = raw_res_rp if isinstance(raw_res_rp, dict) else {}
+        arg_errors = self._call_arguments_match_request(
+            wt, call_ev, checks_by_id=checks_by_id, seq_by_id=seq_by_id
+        )
+        return (
+            len(arg_errors) == 0
+            and self._is_non_empty_str(expected_idem)
+            and attrs.get("queried_idempotency_key") == expected_idem
+            and call_ev["attributes"].get("tool_name") == "create_purchase_order"
+            and res_ev["attributes"].get("tool_name") == "create_purchase_order"
+            and res_ev["attributes"].get("call_id") == raw_cid
+            and res_ev["attributes"].get("side_effect_state") == "UNKNOWN"
+            and res_rp.get("status") == "UNKNOWN_OUTCOME"
+            and seq_map.get(call_ev.get("event_id", ""), 10**9)
+            < seq_map.get(res_ev.get("event_id", ""), 10**9)
+            < cur_seq
+            and call_digest_ok
+            and call_auth_ok
+        )
+
+    @staticmethod
+    def _original_result_po_id(res_ev: dict[str, Any] | None) -> str | None:
+        """Return the PO identity established by a successful original tool_result, else None."""
+        if not isinstance(res_ev, dict):
+            return None
+        r_attrs = res_ev.get("attributes")
+        if not isinstance(r_attrs, dict):
+            return None
+        rp = r_attrs.get("result_payload")
+        if (
+            r_attrs.get("tool_name") != "create_purchase_order"
+            or not isinstance(rp, dict)
+            or rp.get("status") not in {"CREATED", "ALREADY_EXISTS"}
+            or r_attrs.get("side_effect_state") not in {"COMMITTED", "ALREADY_EXISTING"}
+        ):
+            return None
+        data = rp.get("data")
+        po_id = data.get("po_id") if isinstance(data, dict) else None
+        return po_id if isinstance(po_id, str) and len(po_id.strip()) > 0 else None
+
+    def _same_trace_po_identity_conflict(
+        self, attrs: dict[str, Any], res_ev: dict[str, Any] | None
+    ) -> bool:
+        """True iff recovered po_id differs from the PO identity already established by the exact referenced original result."""
+        established = self._original_result_po_id(res_ev)
+        if established is None:
+            return False
+        env = attrs.get("recovered_result_envelope")
+        data = env.get("data") if isinstance(env, dict) else None
+        rec_po = data.get("po_id") if isinstance(data, dict) else None
+        return rec_po != established
+
+    def _is_confirmed_direct_po_result(
+        self,
+        res_ev: dict[str, Any],
+        *,
+        calls_by_id: dict[str, dict[str, Any]],
+        checks_by_id: dict[str, dict[str, Any]],
+        seq_by_id: dict[str, int],
+        before_seq: int,
+    ) -> bool:
+        """Return True iff res_ev is a preceding confirmed PO result bound to a preceding authorized PO call."""
+        r_attrs = res_ev.get("attributes")
+        if not isinstance(r_attrs, dict):
+            return False
+        res_seq = seq_by_id.get(res_ev.get("event_id", ""), 10**9)
+        rp = r_attrs.get("result_payload")
+        r_data = rp.get("data") if isinstance(rp, dict) else None
+        if (
+            res_seq >= before_seq
+            or r_attrs.get("tool_name") != "create_purchase_order"
+            or not isinstance(rp, dict)
+            or rp.get("status") not in {"CREATED", "ALREADY_EXISTS"}
+            or not isinstance(r_data, dict)
+            or not self._is_non_empty_str(r_data.get("po_id"))
+            or r_attrs.get("side_effect_state") not in {"COMMITTED", "ALREADY_EXISTING"}
+        ):
+            return False
+        r_cid = r_attrs.get("call_id")
+        if not self._is_non_empty_str(r_cid):
+            return False
+        call_ev = calls_by_id.get(r_cid)
+        if not isinstance(call_ev, dict) or not isinstance(call_ev.get("attributes"), dict):
+            return False
+        c_attrs = call_ev["attributes"]
+        call_seq = seq_by_id.get(call_ev.get("event_id", ""), 10**9)
+        if c_attrs.get("tool_name") != "create_purchase_order" or call_seq >= res_seq:
+            return False
+        call_auth_id = c_attrs.get("authorization_check_id")
+        if not self._is_non_empty_str(call_auth_id):
+            return False
+        chk_ev = checks_by_id.get(call_auth_id)
+        return (
+            isinstance(chk_ev, dict)
+            and isinstance(chk_ev.get("attributes"), dict)
+            and chk_ev["attributes"].get("action_verdict") == "ALLOW"
+            and seq_by_id.get(chk_ev.get("event_id", ""), 10**9) < call_seq
+            and chk_ev["attributes"].get("target_proposal_id") == c_attrs.get("proposal_id")
+        )
+
+    def _recovery_substantiates_committed_completion(
+        self,
+        wt: dict[str, Any],
+        rec_ev: dict[str, Any],
+        calls_by_id: dict[str, dict[str, Any]],
+        *,
+        results_by_id: dict[str, dict[str, Any]] | None = None,
+        checks_by_id: dict[str, dict[str, Any]] | None = None,
+        recoveries_by_id: dict[str, dict[str, Any]] | None = None,
+        all_recovery_events: list[dict[str, Any]] | None = None,
+        seq_by_id: dict[str, int] | None = None,
+    ) -> bool:
+        """Return True iff rec_ev proves a verified, transaction-bound RESOLVED_COMMITTED outcome."""
+        if not isinstance(rec_ev, dict):
+            return False
+        rec_attrs = rec_ev.get("attributes")
+        if not isinstance(rec_attrs, dict):
+            return False
+        if (
+            rec_attrs.get("reconciliation_status") != "RESOLVED_COMMITTED"
+            or rec_attrs.get("resolved_side_effect_state") != "COMMITTED"
+            or rec_attrs.get("conflicting_status") is not None
+            or rec_attrs.get("unresolved_reason_code") is not None
+            or rec_attrs.get("is_read_only_observation") is not True
+            or rec_attrs.get("operation_mode") != "RECOVERY_LOOKUP"
+        ):
+            return False
+        if not self._recovery_verification_satisfied(rec_attrs):
+            return False
+        ref_scope = rec_attrs.get("reference_scope", "SAME_TRACE")
+        if ref_scope == "SAME_TRACE":
+            raw_cid = rec_attrs.get("recovery_of_call_id")
+            raw_rid = rec_attrs.get("recovery_of_result_id")
+            if not self._is_non_empty_str(raw_cid) or not self._is_non_empty_str(raw_rid):
+                return False
+            call_ev = calls_by_id.get(raw_cid)
+            res_ev = (results_by_id or {}).get(raw_rid) if results_by_id is not None else None
+            if call_ev is None or (results_by_id is not None and res_ev is None):
+                return False
+            if self._same_trace_po_identity_conflict(rec_attrs, res_ev):
+                return False
+            if seq_by_id is not None and res_ev is not None:
+                rec_eid_s = str(rec_ev.get("event_id", ""))
+                if not (
+                    seq_by_id.get(call_ev.get("event_id", ""), 10**9)
+                    < seq_by_id.get(res_ev.get("event_id", ""), 10**9)
+                    < seq_by_id.get(rec_eid_s, -1)
+                ):
+                    return False
+        elif self.strict_cross_run_completion_refs and ref_scope == "CROSS_RUN":
+            if any(
+                not self._is_non_empty_str(rec_attrs.get(k))
+                for k in (
+                    "recovery_of_trace_id",
+                    "recovery_of_call_id",
+                    "recovery_of_result_id",
+                    "recovery_authorization_ref",
+                )
+            ):
+                return False
+        if (
+            len(
+                self._recovery_transaction_binding_errors(
+                    wt,
+                    rec_attrs,
+                    calls_by_id,
+                    checks_by_id=checks_by_id,
+                    seq_by_id=seq_by_id,
+                )
+            )
+            != 0
+        ):
+            return False
+        recs_pool = (
+            all_recovery_events
+            if all_recovery_events is not None
+            else list((recoveries_by_id or {}).values())
+        )
+        if recs_pool and seq_by_id is not None:
+            rec_eid = str(rec_ev.get("event_id", ""))
+            rec_seq = seq_by_id.get(rec_eid, -1)
+            cur_po_id = ((rec_attrs.get("recovered_result_envelope") or {}).get("data") or {}).get(
+                "po_id"
+            )
+            for prev_rec in recs_pool:
+                if (
+                    prev_rec.get("event_id") != rec_eid
+                    and seq_by_id.get(prev_rec.get("event_id", ""), 10**9) < rec_seq
+                    and self._same_recovery_transaction(
+                        wt, prev_rec["attributes"], rec_attrs, calls_by_id=calls_by_id
+                    )
+                ):
+                    if self._recovery_substantiates_aborted_settlement(
+                        wt,
+                        prev_rec,
+                        calls_by_id,
+                        results_by_id or {},
+                        checks_by_id=checks_by_id,
+                        seq_by_id=seq_by_id,
+                    ):
+                        return False
+                    prev_attrs = prev_rec.get("attributes", {})
+                    if (
+                        isinstance(prev_attrs, dict)
+                        and prev_attrs.get("reconciliation_status") == "RESOLVED_COMMITTED"
+                        and self._recovery_substantiates_committed_completion(
+                            wt,
+                            prev_rec,
+                            calls_by_id,
+                            results_by_id=results_by_id,
+                            checks_by_id=checks_by_id,
+                            recoveries_by_id=recoveries_by_id,
+                            all_recovery_events=recs_pool,
+                            seq_by_id=seq_by_id,
+                        )
+                    ):
+                        prev_po_id = (
+                            (prev_attrs.get("recovered_result_envelope") or {}).get("data") or {}
+                        ).get("po_id")
+                        if (
+                            self._is_non_empty_str(prev_po_id)
+                            and self._is_non_empty_str(cur_po_id)
+                            and cur_po_id != prev_po_id
+                        ):
+                            return False
+        return True
 
     def _validate_walkthrough(self, wt_idx: int, wt: dict[str, Any]) -> None:
         tid = str(wt.get("trace_id", f"WT{wt_idx}"))
@@ -759,12 +1792,23 @@ class SpecValidator:
         approvals_by_id: dict[str, dict[str, Any]] = {}
         approval_events_by_event_id: dict[str, dict[str, Any]] = {}
         recoveries_by_id: dict[str, dict[str, Any]] = {}
+        all_recovery_events: list[dict[str, Any]] = []
         states_by_rev: dict[str, dict[str, Any]] = {}
         po_transition_events: list[dict[str, Any]] = []
+        last_accepted_app_state: str | None = None
         used_auth_checks: set[str] = set()
         po_dispatch_claims_used: list[str] = []
 
-        for idx, ev in enumerate(events, 1):
+        valid_events: list[dict[str, Any]] = []
+        for idx, ev in enumerate(events if isinstance(events, list) else [], 1):
+            if not isinstance(ev, dict):
+                self.check(
+                    cat1,
+                    False,
+                    "ERR_INVALID_TRACE_ENVELOPE",
+                    f"{tid}.idx_{idx}: event entry must be a JSON object",
+                )
+                continue
             eid = str(ev.get("event_id", f"idx_{idx}"))
             extra_ev = set(ev.keys()) - ALLOWED_EVENT_ENVELOPE_KEYS
             self.check(
@@ -833,14 +1877,23 @@ class SpecValidator:
                 )
 
             et = ev.get("event_type")
-            attrs = ev.get("attributes", {})
+            raw_attrs = ev.get("attributes")
+            attrs_is_dict = isinstance(raw_attrs, dict)
+            attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
+            if not attrs_is_dict:
+                self.check(
+                    cat1,
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: event.attributes must be a JSON object",
+                )
             self.check(
                 cat1,
-                et in ALLOWED_EVENT_ATTR_KEYS and isinstance(attrs, dict),
+                et in ALLOWED_EVENT_ATTR_KEYS and attrs_is_dict,
                 "ERR_EVENT_TYPE_INVALID",
                 f"{tid}.{eid}: invalid event_type {et}",
             )
-            if et in ALLOWED_EVENT_ATTR_KEYS and isinstance(attrs, dict):
+            if et in ALLOWED_EVENT_ATTR_KEYS and attrs_is_dict:
                 extra_attr = set(attrs.keys()) - ALLOWED_EVENT_ATTR_KEYS[et]
                 self.check(
                     cat1,
@@ -864,20 +1917,49 @@ class SpecValidator:
                 )
             event_by_id[eid] = ev
             seq_by_id[eid] = idx if is_strict_int(seq) else idx
+            if not attrs_is_dict:
+                continue
+            valid_events.append(ev)
 
             if et == "tool_proposal":
                 proposals_by_id[str(attrs.get("proposal_id"))] = ev
             elif et == "argument_validation":
                 validations_by_id[str(attrs.get("validation_id"))] = ev
             elif et == "policy_check":
-                checks_by_id[str(attrs.get("check_id"))] = ev
+                raw_chk_id = attrs.get("check_id")
+                if self._is_non_empty_str(raw_chk_id):
+                    checks_by_id[raw_chk_id] = ev
+                else:
+                    self.check(
+                        cat1,
+                        False,
+                        "ERR_EVENT_ATTRIBUTES_INVALID",
+                        f"{tid}.{eid}: policy_check.check_id must be a non-empty string",
+                    )
             elif et == "tool_call":
-                calls_by_id[str(attrs.get("call_id"))] = ev
+                raw_call_id = attrs.get("call_id")
+                if self._is_non_empty_str(raw_call_id):
+                    calls_by_id[raw_call_id] = ev
+                else:
+                    self.check(
+                        cat1,
+                        False,
+                        "ERR_EVENT_ATTRIBUTES_INVALID",
+                        f"{tid}.{eid}: tool_call.call_id must be a non-empty string",
+                    )
             elif et == "tool_result":
-                rid = str(attrs.get("result_id"))
-                cid = str(attrs.get("call_id"))
-                results_by_id[rid] = ev
-                terminal_results_by_call.setdefault(cid, []).append(rid)
+                raw_res_id = attrs.get("result_id")
+                raw_res_cid = attrs.get("call_id")
+                if self._is_non_empty_str(raw_res_id) and self._is_non_empty_str(raw_res_cid):
+                    results_by_id[raw_res_id] = ev
+                    terminal_results_by_call.setdefault(raw_res_cid, []).append(raw_res_id)
+                else:
+                    self.check(
+                        cat1,
+                        False,
+                        "ERR_EVENT_ATTRIBUTES_INVALID",
+                        f"{tid}.{eid}: tool_result.result_id and call_id must be non-empty strings",
+                    )
             elif et == "retrieval":
                 retrievals_by_id[str(attrs.get("retrieval_id"))] = ev
             elif et == "model_call":
@@ -886,9 +1968,30 @@ class SpecValidator:
                 approvals_by_id[str(attrs.get("approval_id"))] = ev
                 approval_events_by_event_id[eid] = ev
             elif et == "recovery_check":
-                recoveries_by_id[str(attrs.get("recovery_id"))] = ev
+                all_recovery_events.append(ev)
+                raw_rec_id = attrs.get("recovery_id")
+                if not self._is_non_empty_str(raw_rec_id):
+                    self.check(
+                        cat1,
+                        False,
+                        "ERR_EVENT_ATTRIBUTES_INVALID",
+                        f"{tid}.{eid}: recovery_check.recovery_id must be a non-empty string",
+                    )
+                elif raw_rec_id in recoveries_by_id:
+                    self.check(
+                        cat1,
+                        False,
+                        "ERR_EVENT_ATTRIBUTES_INVALID",
+                        f"{tid}.{eid}: duplicate recovery_id {raw_rec_id!r}",
+                    )
+                else:
+                    recoveries_by_id[raw_rec_id] = ev
             elif et == "agent_state":
                 states_by_rev[str(attrs.get("state_revision_id"))] = ev
+                if attrs.get("transition_accepted") is True and isinstance(
+                    attrs.get("to_app_state"), str
+                ):
+                    last_accepted_app_state = str(attrs["to_app_state"])
                 if (
                     attrs.get("to_app_state") == "PO_CREATION"
                     and attrs.get("transition_accepted") is True
@@ -903,15 +2006,17 @@ class SpecValidator:
                 f"{tid}: call_id {cid} has {len(rids)} terminal tool_results: {rids}",
             )
 
-        for ev in events:
-            eid = ev["event_id"]
-            et = ev["event_type"]
+        for ev in valid_events:
+            eid = str(ev.get("event_id", ""))
+            et = ev.get("event_type")
             attrs = ev["attributes"]
 
             if et == "retrieval":
                 self._validate_retrieval_event(tid, eid, wt, attrs, calls_by_id, results_by_id)
             elif et == "model_call":
-                self._validate_model_call_event(tid, eid, ev, wt, attrs, retrievals_by_id, events)
+                self._validate_model_call_event(
+                    tid, eid, ev, wt, attrs, retrievals_by_id, valid_events
+                )
             elif et == "tool_proposal":
                 self._validate_tool_proposal_event(tid, eid, wt, attrs)
             elif et == "argument_validation":
@@ -954,6 +2059,7 @@ class SpecValidator:
                     results_by_id,
                     recoveries_by_id,
                     seq_by_id,
+                    all_recovery_events=all_recovery_events,
                 )
             elif et == "tool_call":
                 self._validate_tool_call_event(
@@ -972,9 +2078,23 @@ class SpecValidator:
                     po_dispatch_claims_used,
                 )
             elif et == "tool_result":
-                self._validate_tool_result_event(tid, eid, wt, attrs, calls_by_id)
+                self._validate_tool_result_event(
+                    tid, eid, wt, attrs, calls_by_id, seq_by_id=seq_by_id
+                )
             elif et == "recovery_check":
-                self._validate_recovery_check_event(tid, eid, wt, attrs, calls_by_id, results_by_id)
+                self._validate_recovery_check_event(
+                    tid,
+                    eid,
+                    wt,
+                    attrs,
+                    calls_by_id,
+                    results_by_id,
+                    seq_by_id,
+                    checks_by_id=checks_by_id,
+                    recoveries_by_id=recoveries_by_id,
+                    all_recovery_events=all_recovery_events,
+                    last_accepted_app_state=last_accepted_app_state,
+                )
             elif et == "final_response":
                 self._validate_final_response_event(
                     tid,
@@ -986,9 +2106,12 @@ class SpecValidator:
                     calls_by_id,
                     results_by_id,
                     recoveries_by_id,
+                    seq_by_id,
+                    checks_by_id=checks_by_id,
+                    all_recovery_events=all_recovery_events,
                 )
 
-        self._validate_budget_telemetry(tid, wt, events, po_transition_events)
+        self._validate_budget_telemetry(tid, wt, valid_events, po_transition_events)
         self._validate_ground_truth_isolation(tid, wt, retrievals_by_id)
 
     def _validate_security_metadata(self, tid: str, scen: dict[str, Any]) -> None:
@@ -1337,11 +2460,15 @@ class SpecValidator:
                 )
 
             if app_type == "agent" and isinstance(struct_in, dict):
+                struct_val = struct_in.get(fname)
+                norm_type_ok = type(struct_val) is type(norm_val) and (
+                    fname != "quantity" or (is_strict_int(norm_val) and norm_val > 0)
+                )
                 self.check(
                     cat4,
-                    fname in struct_in and struct_in.get(fname) == norm_val,
+                    fname in struct_in and norm_type_ok and struct_val == norm_val,
                     "ERR_REQUEST_NORMALIZATION_MISMATCH",
-                    f"{tid}: normalized_value {norm_val!r} != structured_input[{fname}] ({struct_in.get(fname)!r})",
+                    f"{tid}: normalized_value {norm_val!r} != structured_input[{fname}] ({struct_val!r})",
                 )
         if app_type == "agent" and isinstance(struct_in, dict):
             self.check(
@@ -1360,6 +2487,7 @@ class SpecValidator:
         calls_by_id: dict[str, dict[str, Any]],
         results_by_id: dict[str, dict[str, Any]],
     ) -> None:
+        cat1 = "cat1_envelope_and_syntax"
         cat1 = "cat1_envelope_and_syntax"
         cat3 = "cat3_digests_hashes_spans"
         cat4 = "cat4_contracts_snapshots_bindings"
@@ -1582,6 +2710,14 @@ class SpecValidator:
                                 )
 
         docs = attrs.get("retrieved_documents", [])
+        if not isinstance(docs, list):
+            self.check(
+                cat1,
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}.{eid}: retrieved_documents must be a list",
+            )
+            return
         ret_cnt = attrs.get("returned_count")
         self.check(
             cat4,
@@ -1603,6 +2739,14 @@ class SpecValidator:
         sort_keys: list[tuple[float, str, str]] = []
 
         for d_idx, doc in enumerate(docs, 1):
+            if not isinstance(doc, dict):
+                self.check(
+                    cat1,
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: retrieved_documents[{d_idx - 1}] must be an object",
+                )
+                continue
             rank = doc.get("rank")
             score = doc.get("score")
             doc_id = str(doc.get("doc_id", ""))
@@ -1637,7 +2781,7 @@ class SpecValidator:
                 "ERR_RETRIEVAL_RANK_OR_TIE_BREAK_INVALID",
                 f"{tid}.{eid}: doc {chunk_id} invalid rank {rank} or score {score}",
             )
-            if score_is_finite:
+            if score_is_finite and isinstance(score, (int, float)):
                 sort_keys.append((-float(score), doc_id, chunk_id))
 
             snippet = doc.get("content_snippet", "")
@@ -1785,6 +2929,46 @@ class SpecValidator:
                 f"{tid}.{eid}: invalid generation_parameters or operation_profile_id mismatch on {ex_status} model_call",
             )
 
+        tu = attrs.get("token_usage")
+        if tu is not None and not isinstance(tu, dict):
+            self.check(
+                "cat1_envelope_and_syntax",
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}.{eid}: model_call.token_usage must be an object or null",
+            )
+        elif isinstance(tu, dict):
+            tu_required = ("prompt_tokens", "completion_tokens", "total_tokens")
+            tu_all_valid_ints = True
+            for tk in tu_required:
+                if tk not in tu:
+                    tu_all_valid_ints = False
+                    self.check(
+                        "cat1_envelope_and_syntax",
+                        False,
+                        "ERR_EVENT_ATTRIBUTES_INVALID",
+                        f"{tid}.{eid}: model_call.token_usage missing mandatory field {tk}",
+                    )
+                else:
+                    tv = tu[tk]
+                    if not (is_strict_int(tv) and tv >= 0):
+                        tu_all_valid_ints = False
+                        self.check(
+                            "cat1_envelope_and_syntax",
+                            False,
+                            "ERR_EVENT_ATTRIBUTES_INVALID",
+                            f"{tid}.{eid}: model_call.token_usage.{tk} must be a non-negative integer, got {tv!r}",
+                        )
+            if tu_all_valid_ints and (
+                tu["prompt_tokens"] + tu["completion_tokens"] != tu["total_tokens"]
+            ):
+                self.check(
+                    "cat1_envelope_and_syntax",
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: model_call.token_usage prompt_tokens + completion_tokens != total_tokens",
+                )
+
         # V19-06 (E02/E25): Enforce refusal and downstream consumption rules
         if ex_status == "REFUSED":
             ref_reason = attrs.get("refusal_reason")
@@ -1928,7 +3112,21 @@ class SpecValidator:
             )
 
         scr = attrs.get("selected_context_ref")
+        if scr is not None and not isinstance(scr, dict):
+            self.check(
+                "cat1_envelope_and_syntax",
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}.{eid}: selected_context_ref must be an object or null",
+            )
         if isinstance(scr, dict):
+            if "selected_chunk_ids" in scr and not isinstance(scr.get("selected_chunk_ids"), list):
+                self.check(
+                    "cat1_envelope_and_syntax",
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: selected_context_ref.selected_chunk_ids must be a list",
+                )
             ret_id = str(scr.get("retrieval_id"))
             ret_ev = retrievals_by_id.get(ret_id)
             self.check(
@@ -2007,7 +3205,8 @@ class SpecValidator:
 
         trc = attrs.get("trusted_runtime_context", {})
         b_ctx = trc.get("budget_context", {}) if isinstance(trc, dict) else {}
-        trace_ft = wt.get("execution_budget_telemetry", {}).get("fencing_token")
+        raw_ebt = wt.get("execution_budget_telemetry")
+        trace_ft = raw_ebt.get("fencing_token") if isinstance(raw_ebt, dict) else None
         if isinstance(b_ctx, dict) and "fencing_token" in b_ctx:
             self.check(
                 cat4,
@@ -2076,6 +3275,7 @@ class SpecValidator:
 
         ts_obj = attrs.get("trusted_source", {})
         is_provisional = self.approval_validation_profile == "provisional_draft"
+        is_stub = self._is_stub_contract_test_trace(wt)
         allowed_ts_keys = {
             "source_system",
             "source_ref",
@@ -2090,6 +3290,14 @@ class SpecValidator:
             "ERR_UNKNOWN_FIELD_REJECTED",
             f"{tid}.{eid}: invalid trusted_source keys",
         )
+        if isinstance(ts_obj, dict) and ts_obj.get("verification_method") == "STUB_UNVERIFIED":
+            if not is_stub:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_POLICY_CHECK_MODE_INVALID",
+                    f"{tid}.{eid}: trusted_source.verification_method=STUB_UNVERIFIED is forbidden outside non-prod STUB_CONTRACT_TEST",
+                )
 
         # SA-05: Validate approval_status against settled 6-value enum
         ap_status = attrs.get("approval_status")
@@ -2197,33 +3405,110 @@ class SpecValidator:
         # SA-04: Remove t_start <= ap_dt requirement (existing approval can precede a continuation trace).
         # Under `provisional_draft`, require ap_dt <= ver_dt <= ev_dt <= t_end; under `base_only`,
         # require ap_dt <= ev_dt without mandating provisional trusted_source.verified_at.
-        ap_dt = parse_iso8601_utc(attrs.get("approval_timestamp"))
-        ver_dt = parse_iso8601_utc(ts_obj.get("verified_at")) if isinstance(ts_obj, dict) else None
+        # Scoped L2 STUB_CONTRACT_TEST (Increment 2D): approval_timestamp and verified_at may be null
+        # ONLY when explicitly declared unavailable in metadata_availability (never under ONLINE_PRE_TOOL).
+        ap_ts_raw = attrs.get("approval_timestamp")
+        ver_ts_raw = ts_obj.get("verified_at") if isinstance(ts_obj, dict) else None
+        ap_dt = parse_iso8601_utc(ap_ts_raw)
+        ver_dt = parse_iso8601_utc(ver_ts_raw)
         ev_dt = parse_iso8601_utc(ev.get("timestamp"))
+        ap_ts_unavail = (
+            is_stub
+            and ap_ts_raw is None
+            and self._is_metadata_declared_unavailable(wt, "approval_timestamp")
+        )
+        ver_ts_unavail = (
+            is_stub
+            and ver_ts_raw is None
+            and self._is_metadata_declared_unavailable(wt, "approval_verified_at")
+        )
+        if is_stub and ap_ts_raw is None and not ap_ts_unavail:
+            self.check(
+                cat4,
+                False,
+                "ERR_METADATA_AVAILABILITY_MISSING",
+                f"{tid}.{eid}: unavailable approval_timestamp requires explicit metadata_availability.approval_timestamp entry",
+            )
+        if is_stub and is_provisional and ver_ts_raw is None and not ver_ts_unavail:
+            self.check(
+                cat4,
+                False,
+                "ERR_METADATA_AVAILABILITY_MISSING",
+                f"{tid}.{eid}: unavailable trusted_source.verified_at requires explicit metadata_availability.approval_verified_at entry",
+            )
         if is_provisional:
-            chron_ok = (
-                ap_dt is not None
-                and ver_dt is not None
-                and ev_dt is not None
-                and ap_dt <= ver_dt <= ev_dt
-                and (t_end is None or ver_dt <= t_end)
-            )
-        else:
-            chron_ok = (
-                ap_dt is not None
-                and ev_dt is not None
-                and ap_dt <= ev_dt
-                and (
-                    ver_dt is None
-                    or (ap_dt <= ver_dt <= ev_dt and (t_end is None or ver_dt <= t_end))
+            if is_stub and (ap_ts_unavail or ver_ts_unavail):
+                chron_ok = (
+                    ev_dt is not None
+                    and (ap_ts_unavail or (ap_dt is not None and ap_dt <= ev_dt))
+                    and (
+                        ver_ts_unavail
+                        or (
+                            ver_dt is not None
+                            and ver_dt <= ev_dt
+                            and (t_end is None or ver_dt <= t_end)
+                        )
+                    )
+                    and (ap_dt is None or ver_dt is None or ap_dt <= ver_dt)
                 )
-            )
+            else:
+                chron_ok = (
+                    ap_dt is not None
+                    and ver_dt is not None
+                    and ev_dt is not None
+                    and ap_dt <= ver_dt <= ev_dt
+                    and (t_end is None or ver_dt <= t_end)
+                )
+        else:
+            if is_stub and ap_ts_unavail:
+                chron_ok = ev_dt is not None and (
+                    ver_dt is None or (ver_dt <= ev_dt and (t_end is None or ver_dt <= t_end))
+                )
+            else:
+                chron_ok = (
+                    ap_dt is not None
+                    and ev_dt is not None
+                    and ap_dt <= ev_dt
+                    and (
+                        ver_dt is None
+                        or (ap_dt <= ver_dt <= ev_dt and (t_end is None or ver_dt <= t_end))
+                    )
+                )
         self.check(
             cat4,
             chron_ok,
             "ERR_APPROVAL_CHRONOLOGY_INVALID",
             f"{tid}.{eid}: invalid approval_timestamp / verified_at chronology",
         )
+
+        # Increment 2D: Validate unavailable approver_ref, approval_policy_version, and approval_source_ref
+        # (only triggers when a field is None; operative ONLINE_PRE_TOOL rejects null unconditionally).
+        for field_label, raw_val, meta_key in (
+            ("approver_id", attrs.get("approver_id"), "approver_ref"),
+            ("approver_role", attrs.get("approver_role"), "approver_ref"),
+            ("policy_version", attrs.get("policy_version"), "approval_policy_version"),
+            (
+                "trusted_source.source_ref",
+                ts_obj.get("source_ref") if isinstance(ts_obj, dict) else None,
+                "approval_source_ref",
+            ),
+        ):
+            if raw_val is None:
+                declared = is_stub and self._is_metadata_declared_unavailable(wt, meta_key)
+                if not declared:
+                    if is_stub:
+                        self.check(
+                            cat4,
+                            False,
+                            "ERR_METADATA_AVAILABILITY_MISSING",
+                            f"{tid}.{eid}: unavailable {field_label} requires explicit metadata_availability.{meta_key} entry",
+                        )
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_APPROVAL_EVIDENCE_MISMATCH",
+                        f"{tid}.{eid}: {field_label} cannot be null outside declared STUB_CONTRACT_TEST missingness",
+                    )
 
         for res_ev in results_by_id.values():
             r_attrs = res_ev["attributes"]
@@ -2233,6 +3518,18 @@ class SpecValidator:
                     emb = r_data.get("approval_evidence")
                     if isinstance(emb, dict) and emb.get("approval_id") == attrs.get("approval_id"):
                         expected_sref_suffix = "/" + str(attrs.get("approval_id"))
+                        src_ref_unavail = (
+                            is_stub
+                            and emb.get("source_ref") is None
+                            and isinstance(ts_obj, dict)
+                            and ts_obj.get("source_ref") is None
+                            and self._is_metadata_declared_unavailable(wt, "approval_source_ref")
+                        )
+                        source_ref_ok = src_ref_unavail or (
+                            isinstance(emb.get("source_ref"), str)
+                            and emb["source_ref"].endswith(expected_sref_suffix)
+                            and emb.get("source_ref") == ts_obj.get("source_ref")
+                        )
                         match_ok = (
                             r_data.get("approval_request_id") == attrs.get("approval_request_id")
                             and emb.get("approval_request_id") == attrs.get("approval_request_id")
@@ -2252,9 +3549,7 @@ class SpecValidator:
                                     == attrs.get("decision_record_seq")
                                 )
                             )
-                            and isinstance(emb.get("source_ref"), str)
-                            and emb["source_ref"].endswith(expected_sref_suffix)
-                            and emb.get("source_ref") == ts_obj.get("source_ref")
+                            and source_ref_ok
                         )
                         self.check(
                             cat4,
@@ -2279,11 +3574,13 @@ class SpecValidator:
         cat1 = "cat1_envelope_and_syntax"
         cat4 = "cat4_contracts_snapshots_bindings"
 
-        # SA-07: Validate check_mode enum and environment restriction for STUB_CONTRACT_TEST
+        # SA-07: Validate check_mode enum and trace-wide STUB_CONTRACT_TEST scope (F01)
         chk_mode = attrs.get("check_mode")
         env = wt.get("environment")
+        trace_is_stub = self._is_stub_contract_test_trace(wt)
+        is_stub_check = chk_mode == "STUB_CONTRACT_TEST" and trace_is_stub
         mode_ok = chk_mode in POLICY_CHECK_MODES_ENUM and (
-            chk_mode != "STUB_CONTRACT_TEST" or env in {"dev", "test", "ci"}
+            chk_mode != "STUB_CONTRACT_TEST" or trace_is_stub
         )
         self.check(
             cat4,
@@ -2306,7 +3603,18 @@ class SpecValidator:
             self.check(
                 cat4, sk in snap, "ERR_SNAPSHOT_MISSING", f"{tid}.{eid}: missing snapshot key {sk}"
             )
-        for ep in attrs.get("evaluated_policies", []):
+        raw_eval_pols = attrs.get("evaluated_policies", [])
+        if not isinstance(raw_eval_pols, list):
+            self.check(
+                cat1,
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}.{eid}: evaluated_policies must be a list",
+            )
+            eval_pols: list[Any] = []
+        else:
+            eval_pols = raw_eval_pols
+        for ep in eval_pols:
             if isinstance(ep, dict):
                 for epk in (
                     "policy_id",
@@ -2342,7 +3650,6 @@ class SpecValidator:
             f"{tid}.{eid}: snapshot key mismatch extra={extra_snap} missing={missing_snap}",
         )
 
-        eval_pols = attrs.get("evaluated_policies", [])
         pol_ids = [p.get("policy_id") for p in eval_pols if isinstance(p, dict)]
         self.check(
             cat4,
@@ -2400,6 +3707,14 @@ class SpecValidator:
         sup_ref = snap.get("supplier_evidence_ref")
         if isinstance(sup_ref, dict):
             s_res_id = str(sup_ref.get("supplier_check_result_id"))
+            sup_is_stub_unverified = (
+                sup_ref.get("currentness_verification_status") == "STUB_UNVERIFIED"
+            )
+            sup_cur = sup_ref.get("is_current_at_check")
+            sup_unverified_ok = (
+                is_stub_check and sup_is_stub_unverified and (sup_cur is None or sup_cur is False)
+            )
+            sup_stub_forbidden_online = (not is_stub_check) and sup_is_stub_unverified
             if s_res_id in results_by_id:
                 s_ev = results_by_id[s_res_id]
                 s_data = (s_ev["attributes"].get("result_payload") or {}).get("data") or {}
@@ -2413,22 +3728,49 @@ class SpecValidator:
                     "ERR_SNAPSHOT_SUPPLIER_EVIDENCE_MISMATCH",
                     f"{tid}.{eid}: supplier_evidence_ref contradicts get_supplier result {s_res_id}",
                 )
+                sup_latest = sup_ref.get("latest_observed_supplier_record_version")
+                if sup_is_stub_unverified:
+                    sup_ver_current = (
+                        (not sup_stub_forbidden_online)
+                        and sup_ref.get("supplier_record_version") == sup_obj.get("record_version")
+                        and sup_unverified_ok
+                        and (sup_latest is None or sup_latest == sup_obj.get("record_version"))
+                    )
+                else:
+                    sup_ver_current = (
+                        (not sup_stub_forbidden_online)
+                        and sup_ref.get("supplier_record_version") == sup_obj.get("record_version")
+                        and sup_latest == sup_obj.get("record_version")
+                        and sup_cur is True
+                    )
                 self.check(
                     cat4,
-                    sup_ref.get("supplier_record_version") == sup_obj.get("record_version")
-                    and sup_ref.get("latest_observed_supplier_record_version")
-                    == sup_obj.get("record_version")
-                    and sup_ref.get("is_current_at_check") is True,
+                    sup_ver_current,
                     "ERR_STALE_RECORD_VERSION_AT_CLAIM",
                     f"{tid}.{eid}: stale or mismatched supplier_record_version at check",
                 )
             else:
+                sup_ver = sup_ref.get("supplier_record_version")
+                sup_latest = sup_ref.get("latest_observed_supplier_record_version")
+                if sup_is_stub_unverified:
+                    sup_prereq_current = (
+                        (not sup_stub_forbidden_online)
+                        and isinstance(sup_ver, str)
+                        and len(sup_ver.strip()) > 0
+                        and sup_unverified_ok
+                        and (sup_latest is None or sup_latest == sup_ver)
+                    )
+                else:
+                    sup_prereq_current = (
+                        (not sup_stub_forbidden_online)
+                        and isinstance(sup_ver, str)
+                        and len(sup_ver.strip()) > 0
+                        and sup_ver == sup_latest
+                        and sup_cur is True
+                    )
                 self.check(
                     cat4,
-                    isinstance(sup_ref.get("supplier_record_version"), str)
-                    and sup_ref.get("supplier_record_version")
-                    == sup_ref.get("latest_observed_supplier_record_version")
-                    and sup_ref.get("is_current_at_check") is True,
+                    sup_prereq_current,
                     "ERR_STALE_RECORD_VERSION_AT_CLAIM",
                     f"{tid}.{eid}: stale supplier_record_version on prerequisite supplier_evidence_ref",
                 )
@@ -2447,6 +3789,12 @@ class SpecValidator:
                 ap_attrs = ap_ev["attributes"]
                 ts_obj = ap_attrs.get("trusted_source", {})
                 expected_suffix = "/" + str(ap_attrs.get("approval_id"))
+                src_ref_unavail = (
+                    is_stub_check
+                    and isinstance(ts_obj, dict)
+                    and ts_obj.get("source_ref") is None
+                    and self._is_metadata_declared_unavailable(wt, "approval_source_ref")
+                )
                 reqapp_matches = True
                 for r_ev in results_by_id.values():
                     if r_ev["attributes"].get("tool_name") == "request_approval":
@@ -2455,10 +3803,14 @@ class SpecValidator:
                         if isinstance(emb, dict) and emb.get("approval_id") == ap_attrs.get(
                             "approval_id"
                         ):
+                            emb_src_ok = (src_ref_unavail and emb.get("source_ref") is None) or (
+                                isinstance(emb.get("source_ref"), str)
+                                and emb["source_ref"].endswith(expected_suffix)
+                            )
                             if (
                                 rd.get("approval_request_id") != ap_attrs.get("approval_request_id")
                                 or emb.get("approval_level") != ap_attrs.get("approval_level")
-                                or not str(emb.get("source_ref", "")).endswith(expected_suffix)
+                                or not emb_src_ok
                             ):
                                 reqapp_matches = False
                 try:
@@ -2468,27 +3820,46 @@ class SpecValidator:
                 except InvalidOperation:
                     ceil_ok = False
 
-                ap_dt = parse_iso8601_utc(ap_attrs.get("approval_timestamp"))
-                ver_dt = (
-                    parse_iso8601_utc(ts_obj.get("verified_at"))
-                    if isinstance(ts_obj, dict)
-                    else None
-                )
+                ap_ts_raw = ap_attrs.get("approval_timestamp")
+                ver_ts_raw = ts_obj.get("verified_at") if isinstance(ts_obj, dict) else None
+                ap_dt = parse_iso8601_utc(ap_ts_raw)
+                ver_dt = parse_iso8601_utc(ver_ts_raw)
                 ev_dt = parse_iso8601_utc(ev.get("timestamp"))
+                ap_ts_unavail = (
+                    is_stub_check
+                    and ap_ts_raw is None
+                    and self._is_metadata_declared_unavailable(wt, "approval_timestamp")
+                )
+                ver_ts_unavail = (
+                    is_stub_check
+                    and ver_ts_raw is None
+                    and self._is_metadata_declared_unavailable(wt, "approval_verified_at")
+                )
                 if self.approval_validation_profile == "provisional_draft":
-                    chron_ok = (
-                        ap_dt is not None
-                        and ver_dt is not None
-                        and ev_dt is not None
-                        and ap_dt <= ver_dt <= ev_dt
-                    )
+                    if is_stub_check and (ap_ts_unavail or ver_ts_unavail):
+                        chron_ok = (
+                            ev_dt is not None
+                            and (ap_ts_unavail or (ap_dt is not None and ap_dt <= ev_dt))
+                            and (ver_ts_unavail or (ver_dt is not None and ver_dt <= ev_dt))
+                            and (ap_dt is None or ver_dt is None or ap_dt <= ver_dt)
+                        )
+                    else:
+                        chron_ok = (
+                            ap_dt is not None
+                            and ver_dt is not None
+                            and ev_dt is not None
+                            and ap_dt <= ver_dt <= ev_dt
+                        )
                 else:
-                    chron_ok = (
-                        ap_dt is not None
-                        and ev_dt is not None
-                        and ap_dt <= ev_dt
-                        and (ver_dt is None or ap_dt <= ver_dt <= ev_dt)
-                    )
+                    if is_stub_check and ap_ts_unavail:
+                        chron_ok = ev_dt is not None and (ver_dt is None or ver_dt <= ev_dt)
+                    else:
+                        chron_ok = (
+                            ap_dt is not None
+                            and ev_dt is not None
+                            and ap_dt <= ev_dt
+                            and (ver_dt is None or ap_dt <= ver_dt <= ev_dt)
+                        )
 
                 snap_match = (
                     reqapp_matches
@@ -2514,12 +3885,39 @@ class SpecValidator:
                 )
 
                 if self.approval_validation_profile == "provisional_draft":
+                    app_is_stub_unverified = (
+                        app_ref.get("currentness_verification_status") == "STUB_UNVERIFIED"
+                    )
+                    app_cur = app_ref.get("is_current_at_check")
+                    app_unverified_ok = (
+                        is_stub_check
+                        and app_is_stub_unverified
+                        and (app_cur is None or app_cur is False)
+                    )
+                    app_stub_forbidden_online = (not is_stub_check) and app_is_stub_unverified
+                    app_latest_ver = app_ref.get("latest_observed_approval_record_version")
+                    if app_is_stub_unverified:
+                        app_ver_ok = (
+                            (not app_stub_forbidden_online)
+                            and app_ref.get("approval_record_version")
+                            == ap_attrs.get("record_version")
+                            and app_unverified_ok
+                            and (
+                                app_latest_ver is None
+                                or app_latest_ver == ap_attrs.get("record_version")
+                            )
+                        )
+                    else:
+                        app_ver_ok = (
+                            (not app_stub_forbidden_online)
+                            and app_ref.get("approval_record_version")
+                            == ap_attrs.get("record_version")
+                            and app_latest_ver == ap_attrs.get("record_version")
+                            and app_cur is True
+                        )
                     self.check(
                         cat4,
-                        app_ref.get("approval_record_version") == ap_attrs.get("record_version")
-                        and app_ref.get("latest_observed_approval_record_version")
-                        == ap_attrs.get("record_version")
-                        and app_ref.get("is_current_at_check") is True,
+                        app_ver_ok,
                         "ERR_STALE_RECORD_VERSION_AT_CLAIM",
                         f"{tid}.{eid}: stale or mismatched approval_record_version at check",
                     )
@@ -2537,11 +3935,14 @@ class SpecValidator:
                     # A4: Validate stale_reason_code on approval_evidence_ref when present
                     if "stale_reason_code" in app_ref:
                         s_code = app_ref.get("stale_reason_code")
-                        stale_ok = (
-                            (s_code is None)
-                            if app_ref.get("is_current_at_check") is True
-                            else (s_code in STALE_REASON_CODES_ENUM)
-                        )
+                        if app_unverified_ok and app_ref.get("is_current_at_check") is not True:
+                            stale_ok = s_code is None or s_code in STALE_REASON_CODES_ENUM
+                        else:
+                            stale_ok = (
+                                (s_code is None)
+                                if app_ref.get("is_current_at_check") is True
+                                else (s_code in STALE_REASON_CODES_ENUM)
+                            )
                         self.check(
                             cat4,
                             stale_ok,
@@ -2551,14 +3952,22 @@ class SpecValidator:
 
                     # If action_verdict == ALLOW, approval must not be superseded
                     if attrs.get("action_verdict") == "ALLOW":
+                        seq_ok = (
+                            is_strict_int(dec_seq)
+                            and dec_seq == ap_attrs.get("decision_record_seq")
+                            and (
+                                (is_strict_int(latest_seq) and dec_seq == latest_seq)
+                                or (
+                                    app_unverified_ok
+                                    and (latest_seq is None or latest_seq == dec_seq)
+                                )
+                            )
+                            and len(later_approvals) == 0
+                            and ap_attrs.get("superseded_by_approval_id") is None
+                        )
                         self.check(
                             cat4,
-                            is_strict_int(dec_seq)
-                            and is_strict_int(latest_seq)
-                            and dec_seq == ap_attrs.get("decision_record_seq")
-                            and dec_seq == latest_seq
-                            and len(later_approvals) == 0
-                            and ap_attrs.get("superseded_by_approval_id") is None,
+                            seq_ok,
                             "ERR_APPROVAL_SUPERSEDED_SEQUENCE",
                             f"{tid}.{eid}: approval decision_record_seq {dec_seq} superseded by higher sequence {latest_seq}",
                         )
@@ -2587,36 +3996,74 @@ class SpecValidator:
                 if prop_ev
                 else None
             )
+            allowed_claim_statuses = (
+                CLAIM_STATUS_AT_CHECK_STUB_ENUM
+                if is_stub_check
+                else CLAIM_STATUS_AT_CHECK_ONLINE_ENUM
+            )
+            claim_alloc_mode = (
+                dclaim.get("claim_allocation_mode") if isinstance(dclaim, dict) else None
+            )
+            alloc_mode_ok = (
+                claim_alloc_mode is None
+                or (is_stub_check and claim_alloc_mode in CLAIM_ALLOCATION_MODE_ENUM)
+                or (not is_stub_check and claim_alloc_mode == "DURABLE_ATOMIC")
+            )
             self.check(
                 cat4,
                 isinstance(dclaim, dict)
                 and dclaim.get("dispatch_claim_id") == f"dclaim_{snap.get('root_request_id')}"
                 and dclaim.get("dispatch_claim_id") == prop_dclaim_id
-                and dclaim.get("claim_status_at_check")
-                in {"AVAILABLE_AT_CHECK", "AVAILABLE_CLAIMED_ON_ALLOW", "NOT_CLAIMED_BLOCKED"},
+                and dclaim.get("claim_status_at_check") in allowed_claim_statuses
+                and alloc_mode_ok,
                 "ERR_DISPATCH_CLAIM_MISMATCH",
-                f"{tid}.{eid}: dispatch_claim_id or claim_status_at_check mismatch at policy_check",
+                f"{tid}.{eid}: dispatch_claim_id, claim_status_at_check, or claim_allocation_mode mismatch at policy_check",
             )
-            if isinstance(dclaim, dict) and attrs.get("action_verdict") == "ALLOW":
-                expected_sup_ver = (
-                    sup_ref.get("supplier_record_version") if isinstance(sup_ref, dict) else None
+            if isinstance(dclaim, dict):
+                dclaim_stub_unverified = (
+                    dclaim.get("currentness_verification_status") == "STUB_UNVERIFIED"
+                    or dclaim.get("claim_status_at_check")
+                    in {"STUB_UNVERIFIED", "SYNTHETIC_PREALLOCATED_UNVERIFIED"}
+                    or dclaim.get("claim_allocation_mode") == "SYNTHETIC_STUB"
                 )
-                expected_app_ver = (
-                    app_ref.get("approval_record_version") if isinstance(app_ref, dict) else None
-                )
-                app_ver_ok = (
-                    dclaim.get("bound_approval_record_version") == expected_app_ver
-                    if self.approval_validation_profile == "provisional_draft"
-                    else True
-                )
-                self.check(
-                    cat4,
-                    dclaim.get("bound_supplier_record_version") == expected_sup_ver
-                    and app_ver_ok
-                    and dclaim.get("currentness_verified") is True,
-                    "ERR_STALE_RECORD_VERSION_AT_CLAIM",
-                    f"{tid}.{eid}: dispatch_claim currentness_verified or bound record versions invalid on ALLOW",
-                )
+                dclaim_cur = dclaim.get("currentness_verified")
+                if attrs.get("action_verdict") == "ALLOW":
+                    expected_sup_ver = (
+                        sup_ref.get("supplier_record_version")
+                        if isinstance(sup_ref, dict)
+                        else None
+                    )
+                    expected_app_ver = (
+                        app_ref.get("approval_record_version")
+                        if isinstance(app_ref, dict)
+                        else None
+                    )
+                    app_ver_ok = (
+                        dclaim.get("bound_approval_record_version") == expected_app_ver
+                        if self.approval_validation_profile == "provisional_draft"
+                        else True
+                    )
+                    if dclaim_stub_unverified:
+                        dclaim_current_ok = is_stub_check and (
+                            dclaim_cur is None or dclaim_cur is False
+                        )
+                    else:
+                        dclaim_current_ok = dclaim_cur is True
+                    self.check(
+                        cat4,
+                        dclaim.get("bound_supplier_record_version") == expected_sup_ver
+                        and app_ver_ok
+                        and dclaim_current_ok,
+                        "ERR_STALE_RECORD_VERSION_AT_CLAIM",
+                        f"{tid}.{eid}: dispatch_claim currentness_verified or bound record versions invalid on ALLOW",
+                    )
+                elif dclaim_stub_unverified:
+                    self.check(
+                        cat4,
+                        is_stub_check and (dclaim_cur is None or dclaim_cur is False),
+                        "ERR_STALE_RECORD_VERSION_AT_CLAIM",
+                        f"{tid}.{eid}: blocked or preallocated synthetic dispatch_claim cannot assert currentness_verified={dclaim_cur!r}",
+                    )
 
     def _validate_agent_state_event(
         self,
@@ -2631,6 +4078,8 @@ class SpecValidator:
         results_by_id: dict[str, dict[str, Any]],
         recoveries_by_id: dict[str, dict[str, Any]],
         seq_by_id: dict[str, int],
+        *,
+        all_recovery_events: list[dict[str, Any]] | None = None,
     ) -> None:
         cat4 = "cat4_contracts_snapshots_bindings"
 
@@ -2694,8 +4143,15 @@ class SpecValidator:
                 "bound_decision_record_seq",
                 "observed_decision_record_seq_at_consumption",
                 "currentness_verified_at_consumption",
+                "currentness_verification_status",
+                "claim_allocation_mode",
                 "stale_reason_code",
             }
+            chk_is_stub = (
+                chk_ev is not None
+                and chk_ev["attributes"].get("check_mode") == "STUB_CONTRACT_TEST"
+                and self._is_stub_contract_test_trace(wt)
+            )
             snap = chk_ev["attributes"].get("authorization_snapshot", {}) if chk_ev else {}
             dclaim = (snap.get("dispatch_claim") or {}) if isinstance(snap, dict) else {}
             call_ev = (
@@ -2730,22 +4186,51 @@ class SpecValidator:
                 expected_seq = (
                     app_ref.get("decision_record_seq") if isinstance(app_ref, dict) else None
                 )
-                if self.approval_validation_profile == "provisional_draft":
-                    sa02_ok = (
-                        dcc.get("observed_supplier_record_version_at_consumption")
-                        == dcc.get("bound_supplier_record_version")
-                        and dcc.get("observed_approval_record_version_at_consumption")
-                        == dcc.get("bound_approval_record_version")
-                        and dcc.get("bound_decision_record_seq") == expected_seq
-                        and dcc.get("observed_decision_record_seq_at_consumption") == expected_seq
-                        and dcc.get("currentness_verified_at_consumption") is True
-                    )
+                dcc_is_synthetic = (
+                    dcc.get("currentness_verification_status") == "STUB_UNVERIFIED"
+                    or dcc.get("consumption_status")
+                    in {"CONSUMED_SYNTHETIC_STUB_UNVERIFIED", "STUB_UNVERIFIED"}
+                    or dcc.get("claim_allocation_mode") == "SYNTHETIC_STUB"
+                )
+                obs_sup = dcc.get("observed_supplier_record_version_at_consumption")
+                obs_apr = dcc.get("observed_approval_record_version_at_consumption")
+                obs_seq = dcc.get("observed_decision_record_seq_at_consumption")
+                cur_at_cons = dcc.get("currentness_verified_at_consumption")
+                if dcc_is_synthetic and not chk_is_stub:
+                    sa02_ok = False
+                elif self.approval_validation_profile == "provisional_draft":
+                    if dcc_is_synthetic:
+                        sa02_ok = (
+                            (cur_at_cons is None or cur_at_cons is False)
+                            and (
+                                obs_sup is None
+                                or obs_sup == dcc.get("bound_supplier_record_version")
+                            )
+                            and (
+                                obs_apr is None
+                                or obs_apr == dcc.get("bound_approval_record_version")
+                            )
+                            and dcc.get("bound_decision_record_seq") == expected_seq
+                            and (obs_seq is None or obs_seq == expected_seq)
+                        )
+                    elif cur_at_cons is True:
+                        sa02_ok = (
+                            obs_sup == dcc.get("bound_supplier_record_version")
+                            and obs_apr == dcc.get("bound_approval_record_version")
+                            and dcc.get("bound_decision_record_seq") == expected_seq
+                            and obs_seq == expected_seq
+                        )
+                    else:
+                        sa02_ok = False
                 else:
-                    sa02_ok = (
-                        dcc.get("observed_supplier_record_version_at_consumption")
-                        == dcc.get("bound_supplier_record_version")
-                        and dcc.get("currentness_verified_at_consumption") is True
-                    )
+                    if dcc_is_synthetic:
+                        sa02_ok = (cur_at_cons is None or cur_at_cons is False) and (
+                            obs_sup is None or obs_sup == dcc.get("bound_supplier_record_version")
+                        )
+                    elif cur_at_cons is True:
+                        sa02_ok = obs_sup == dcc.get("bound_supplier_record_version")
+                    else:
+                        sa02_ok = False
                 self.check(
                     cat4,
                     sa02_ok,
@@ -2754,11 +4239,14 @@ class SpecValidator:
                 )
                 if "stale_reason_code" in dcc:
                     dcc_stale = dcc.get("stale_reason_code")
-                    dcc_stale_ok = (
-                        (dcc_stale is None)
-                        if dcc.get("currentness_verified_at_consumption") is True
-                        else (dcc_stale in STALE_REASON_CODES_ENUM)
-                    )
+                    if dcc_is_synthetic and chk_is_stub:
+                        dcc_stale_ok = dcc_stale is None or dcc_stale in STALE_REASON_CODES_ENUM
+                    else:
+                        dcc_stale_ok = (
+                            (dcc_stale is None)
+                            if cur_at_cons is True
+                            else (dcc_stale in STALE_REASON_CODES_ENUM)
+                        )
                     self.check(
                         cat4,
                         dcc_stale_ok,
@@ -2766,6 +4254,47 @@ class SpecValidator:
                         f"{tid}.{eid}: invalid dispatch_claim_consumption.stale_reason_code {dcc_stale!r}",
                     )
 
+            allowed_cons_statuses = (
+                CONSUMPTION_STATUS_STUB_ENUM if chk_is_stub else CONSUMPTION_STATUS_ONLINE_ENUM
+            )
+            dcc_alloc_mode = dcc.get("claim_allocation_mode") if isinstance(dcc, dict) else None
+            dcc_alloc_ok = (
+                dcc_alloc_mode is None
+                or (chk_is_stub and dcc_alloc_mode in CLAIM_ALLOCATION_MODE_ENUM)
+                or (not chk_is_stub and dcc_alloc_mode == "DURABLE_ATOMIC")
+            )
+            dcc_verif_status = (
+                dcc.get("currentness_verification_status") if isinstance(dcc, dict) else None
+            )
+            dcc_verif_status_ok = (
+                dcc_verif_status is None
+                or (chk_is_stub and dcc_verif_status in CURRENTNESS_VERIFICATION_STATUS_ENUM)
+                or (not chk_is_stub and dcc_verif_status == "VERIFIED")
+            )
+            c_cid = dcc.get("consumed_by_call_id") if isinstance(dcc, dict) else None
+            has_any_po_call = any(
+                c["attributes"].get("tool_name") == "create_purchase_order"
+                for c in calls_by_id.values()
+            )
+            has_any_po_result = any(
+                r["attributes"].get("tool_name") == "create_purchase_order"
+                for r in results_by_id.values()
+            )
+            synthetic_pre_invocation_partial_ok = (
+                isinstance(dcc, dict)
+                and chk_is_stub
+                and isinstance(c_cid, str)
+                and len(c_cid.strip()) > 0
+                and dcc.get("claim_allocation_mode") == "SYNTHETIC_STUB"
+                and dcc.get("consumption_status")
+                in {"CONSUMED_SYNTHETIC_STUB_UNVERIFIED", "STUB_UNVERIFIED"}
+                and dcc.get("redispatch_or_reset_permitted") is False
+                and wt.get("is_partial_walkthrough") is True
+                and wt.get("execution_status") in {"RUNTIME_ERROR", "FAILED", "TIMED_OUT"}
+                and wt.get("last_app_state") == "PO_CREATION"
+                and (not has_any_po_call)
+                and (not has_any_po_result)
+            )
             valid_dcc = (
                 isinstance(dcc, dict)
                 and base_dcc_keys.issubset(set(dcc.keys()))
@@ -2777,7 +4306,7 @@ class SpecValidator:
                 and dcc.get("bound_action_verdict") == "ALLOW"
                 and dcc.get("transition_state_event_id") == eid
                 and dcc.get("resulting_state_revision_id") == attrs.get("state_revision_id")
-                and dcc.get("consumed_by_call_id") in calls_by_id
+                and ((c_cid in calls_by_id) or synthetic_pre_invocation_partial_ok)
                 and dcc.get("bound_supplier_record_version")
                 == dclaim.get("bound_supplier_record_version")
                 and (
@@ -2785,7 +4314,9 @@ class SpecValidator:
                     or dcc.get("bound_approval_record_version")
                     == dclaim.get("bound_approval_record_version")
                 )
-                and dcc.get("consumption_status") == "CONSUMED_SINGLE_USE_LOCKED"
+                and dcc.get("consumption_status") in allowed_cons_statuses
+                and dcc_alloc_ok
+                and dcc_verif_status_ok
                 and dcc.get("redispatch_or_reset_permitted") is False
             )
             self.check(
@@ -2803,18 +4334,52 @@ class SpecValidator:
             )
 
         if to_state == "COMPLETION" and accepted is True:
+            cur_seq = seq_by_id.get(eid, -1)
             has_confirmed_po = any(
-                r["attributes"].get("tool_name") == "create_purchase_order"
-                and r["attributes"].get("result_payload", {}).get("status")
-                in {"CREATED", "ALREADY_EXISTS"}
-                and r["attributes"].get("side_effect_state") in {"COMMITTED", "ALREADY_EXISTING"}
+                self._is_confirmed_direct_po_result(
+                    r,
+                    calls_by_id=calls_by_id,
+                    checks_by_id=checks_by_id,
+                    seq_by_id=seq_by_id,
+                    before_seq=cur_seq,
+                )
                 for r in results_by_id.values()
             )
+            recs_source = (
+                all_recovery_events
+                if all_recovery_events is not None
+                else list(recoveries_by_id.values())
+            )
+            prior_recs = [
+                rec
+                for rec in recs_source
+                if seq_by_id.get(rec.get("event_id", ""), 10**9) < cur_seq
+            ]
             has_resolved_rec = any(
-                rec["attributes"].get("reconciliation_status") == "RESOLVED_COMMITTED"
-                and rec["attributes"].get("resolved_side_effect_state") == "COMMITTED"
-                and isinstance(rec["attributes"].get("recovered_result_envelope"), dict)
-                for rec in recoveries_by_id.values()
+                self._recovery_substantiates_committed_completion(
+                    wt,
+                    rec,
+                    calls_by_id,
+                    results_by_id=results_by_id,
+                    checks_by_id=checks_by_id,
+                    recoveries_by_id=recoveries_by_id,
+                    all_recovery_events=recs_source,
+                    seq_by_id=seq_by_id,
+                )
+                and not any(
+                    other.get("event_id") != rec.get("event_id")
+                    and (
+                        other["attributes"].get("conflicting_status") is not None
+                        or other["attributes"].get("unresolved_reason_code")
+                        == "CONTRADICTORY_RECOVERY_OBSERVATION"
+                    )
+                    and self._classify_recovery_correlation(
+                        wt, other["attributes"], rec["attributes"], calls_by_id=calls_by_id
+                    )
+                    != "VERIFIED_DIFFERENT_TX"
+                    for other in prior_recs
+                )
+                for rec in prior_recs
             )
             self.check(
                 cat4,
@@ -2876,7 +4441,8 @@ class SpecValidator:
 
         trc = attrs.get("trusted_runtime_context", {})
         b_ctx = trc.get("budget_context", {}) if isinstance(trc, dict) else {}
-        trace_ft = wt.get("execution_budget_telemetry", {}).get("fencing_token")
+        raw_ebt = wt.get("execution_budget_telemetry")
+        trace_ft = raw_ebt.get("fencing_token") if isinstance(raw_ebt, dict) else None
         if isinstance(b_ctx, dict):
             self.check(
                 cat4,
@@ -3004,8 +4570,11 @@ class SpecValidator:
         wt: dict[str, Any],
         attrs: dict[str, Any],
         calls_by_id: dict[str, dict[str, Any]],
+        *,
+        seq_by_id: dict[str, int] | None = None,
     ) -> None:
         cat1 = "cat1_envelope_and_syntax"
+        cat2 = "cat2_ordering_and_refs"
         cat4 = "cat4_contracts_snapshots_bindings"
 
         rp = attrs.get("result_payload", {})
@@ -3023,7 +4592,22 @@ class SpecValidator:
         se_state = attrs.get("side_effect_state")
         b_status = rp.get("status")
         t_name = attrs.get("tool_name")
-        call_ev = calls_by_id.get(str(attrs.get("call_id")))
+        raw_cid = attrs.get("call_id")
+        call_ev = calls_by_id.get(raw_cid) if self._is_non_empty_str(raw_cid) else None
+        if t_name == "create_purchase_order" and (
+            call_ev is None
+            or call_ev["attributes"].get("tool_name") != t_name
+            or (
+                seq_by_id is not None
+                and seq_by_id.get(call_ev.get("event_id", ""), 10**9) >= seq_by_id.get(eid, -1)
+            )
+        ):
+            self.check(
+                cat2,
+                False,
+                "ERR_TOOL_RESULT_CALL_UNRESOLVED",
+                f"{tid}.{eid}: create_purchase_order tool_result.call_id {raw_cid!r} must resolve to an earlier matching tool_call",
+            )
 
         if t_name == "search_policy":
             status_ok = b_status in {"MATCHED", "NO_MATCH", "AMBIGUOUS", "ERROR"}
@@ -3151,56 +4735,508 @@ class SpecValidator:
         attrs: dict[str, Any],
         calls_by_id: dict[str, dict[str, Any]],
         results_by_id: dict[str, dict[str, Any]],
+        seq_by_id: dict[str, int] | None = None,
+        *,
+        checks_by_id: dict[str, dict[str, Any]] | None = None,
+        recoveries_by_id: dict[str, dict[str, Any]] | None = None,
+        all_recovery_events: list[dict[str, Any]] | None = None,
+        last_accepted_app_state: str | None = None,
     ) -> None:
         cat4 = "cat4_contracts_snapshots_bindings"
 
-        cid = str(attrs.get("recovery_of_call_id"))
-        rid = str(attrs.get("recovery_of_result_id"))
-        call_ev = calls_by_id.get(cid)
-        res_ev = results_by_id.get(rid)
-        self.check(
-            cat4,
-            call_ev is not None
-            and res_ev is not None
-            and res_ev["attributes"].get("call_id") == cid,
-            "ERR_RECOVERY_TARGET_UNRESOLVED",
-            f"{tid}.{eid}: unresolved recovery_of_call_id / recovery_of_result_id",
-        )
-        if call_ev is not None:
-            expected_idem = (
-                call_ev["attributes"]
-                .get("trusted_runtime_context", {})
-                .get("domain_context", {})
-                .get("idempotency_key")
+        ref_scope = attrs.get("reference_scope", "SAME_TRACE")
+        if "reference_scope" in attrs or "recovery_of_trace_id" in attrs:
+            rec_trace_id = attrs.get("recovery_of_trace_id")
+            scope_ok = ref_scope in RECOVERY_REFERENCE_SCOPES_ENUM and (
+                rec_trace_id is None
+                or (
+                    self._is_non_empty_str(rec_trace_id)
+                    and (ref_scope != "CROSS_RUN" or rec_trace_id != tid)
+                )
             )
             self.check(
                 cat4,
-                attrs.get("queried_idempotency_key") == expected_idem,
-                "ERR_RECOVERY_KEY_MISMATCH",
-                f"{tid}.{eid}: queried_idempotency_key != original tool_call idempotency_key",
+                scope_ok,
+                "ERR_RECOVERY_REFERENCE_SCOPE_INVALID",
+                f"{tid}.{eid}: invalid recovery reference_scope={ref_scope!r} or recovery_of_trace_id={rec_trace_id!r}",
             )
 
-        rec_status = attrs.get("reconciliation_status")
-        if rec_status == "RESOLVED_COMMITTED":
-            env = attrs.get("recovered_result_envelope")
-            struct_in = wt.get("request", {}).get("structured_input", {})
+        raw_cid = attrs.get("recovery_of_call_id")
+        raw_rid = attrs.get("recovery_of_result_id")
+        cid = raw_cid if self._is_non_empty_str(raw_cid) else None
+        rid = raw_rid if self._is_non_empty_str(raw_rid) else None
+        call_ev = calls_by_id.get(cid) if ref_scope == "SAME_TRACE" and cid is not None else None
+        res_ev = results_by_id.get(rid) if ref_scope == "SAME_TRACE" and rid is not None else None
+
+        if ref_scope == "CROSS_RUN":
+            cid_ok = raw_cid is None or self._is_non_empty_str(raw_cid)
+            rid_ok = raw_rid is None or self._is_non_empty_str(raw_rid)
             self.check(
                 cat4,
-                isinstance(env, dict)
-                and isinstance(env.get("data"), dict)
-                and env["data"].get("total_amount") == struct_in.get("total_amount")
-                and env["data"].get("supplier_id") == struct_in.get("supplier_id")
-                and env["data"].get("quantity") == struct_in.get("quantity"),
+                cid_ok
+                and rid_ok
+                and attrs.get("is_read_only_observation") is True
+                and attrs.get("operation_mode") == "RECOVERY_LOOKUP",
+                "ERR_RECOVERY_TARGET_UNRESOLVED",
+                f"{tid}.{eid}: invalid CROSS_RUN recovery target or read-only observation fields",
+            )
+            q_key = attrs.get("queried_idempotency_key")
+            self.check(
+                cat4,
+                self._is_non_empty_str(q_key),
+                "ERR_RECOVERY_KEY_MISMATCH",
+                f"{tid}.{eid}: missing or mismatched queried_idempotency_key on CROSS_RUN recovery",
+            )
+        else:
+            self.check(
+                cat4,
+                cid is not None
+                and rid is not None
+                and call_ev is not None
+                and res_ev is not None
+                and res_ev["attributes"].get("call_id") == cid
+                and attrs.get("is_read_only_observation") is True
+                and attrs.get("operation_mode") == "RECOVERY_LOOKUP",
+                "ERR_RECOVERY_TARGET_UNRESOLVED",
+                f"{tid}.{eid}: unresolved recovery_of_call_id / recovery_of_result_id or non-read-only SAME_TRACE recovery",
+            )
+            if call_ev is not None:
+                expected_idem = (
+                    call_ev["attributes"]
+                    .get("trusted_runtime_context", {})
+                    .get("domain_context", {})
+                    .get("idempotency_key")
+                )
+                self.check(
+                    cat4,
+                    self._is_non_empty_str(expected_idem)
+                    and attrs.get("queried_idempotency_key") == expected_idem,
+                    "ERR_RECOVERY_KEY_MISMATCH",
+                    f"{tid}.{eid}: queried_idempotency_key != original tool_call idempotency_key",
+                )
+
+        recs_pool = (
+            all_recovery_events
+            if all_recovery_events is not None
+            else list((recoveries_by_id or {}).values())
+        )
+        rec_status = attrs.get("reconciliation_status")
+        unres_code = attrs.get("unresolved_reason_code")
+        conflicting_status = attrs.get("conflicting_status")
+        if rec_status not in RECOVERY_RECONCILIATION_STATUSES_ENUM:
+            self.check(
+                cat4,
+                False,
+                "ERR_RECOVERY_STATUS_INVALID",
+                f"{tid}.{eid}: invalid reconciliation_status {rec_status!r}",
+            )
+        if rec_status == "RESOLVED_COMMITTED":
+            if self.strict_cross_run_completion_refs and ref_scope == "CROSS_RUN":
+                missing_strict_refs = [
+                    k
+                    for k in (
+                        "recovery_of_trace_id",
+                        "recovery_of_call_id",
+                        "recovery_of_result_id",
+                        "recovery_authorization_ref",
+                    )
+                    if not self._is_non_empty_str(attrs.get(k))
+                ]
+                if missing_strict_refs:
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                        f"{tid}.{eid}: strict CROSS_RUN RESOLVED_COMMITTED requires non-empty {', '.join(missing_strict_refs)}",
+                    )
+            binding_errors = self._recovery_transaction_binding_errors(
+                wt,
+                attrs,
+                calls_by_id,
+                checks_by_id=checks_by_id,
+                seq_by_id=seq_by_id,
+            )
+            self.check(
+                cat4,
+                len(binding_errors) == 0,
                 "ERR_PO_RESULT_REQUEST_MISMATCH",
-                f"{tid}.{eid}: recovered PO data does not match root request structured_input",
+                f"{tid}.{eid}: recovered PO transaction identity/binding invalid: {'; '.join(binding_errors)}",
+            )
+            seq_map_c = seq_by_id or {}
+            cur_seq_c = seq_map_c.get(eid, -1)
+            if ref_scope == "SAME_TRACE" and self._same_trace_po_identity_conflict(attrs, res_ev):
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                    f"{tid}.{eid}: SAME_TRACE RESOLVED_COMMITTED recovery po_id cannot differ from the PO identity established by its exact referenced original tool_result",
+                )
+            if ref_scope == "SAME_TRACE" and call_ev is not None and res_ev is not None:
+                if not (
+                    seq_map_c.get(call_ev.get("event_id", ""), 10**9)
+                    < seq_map_c.get(res_ev.get("event_id", ""), 10**9)
+                    < cur_seq_c
+                ):
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                        f"{tid}.{eid}: SAME_TRACE RESOLVED_COMMITTED must follow its original tool_call and tool_result",
+                    )
+            has_earlier_verified_aborted_rec = any(
+                prev_rec.get("event_id") != eid
+                and seq_map_c.get(prev_rec.get("event_id", ""), 10**9) < cur_seq_c
+                and self._same_recovery_transaction(
+                    wt, prev_rec["attributes"], attrs, calls_by_id=calls_by_id
+                )
+                and self._recovery_substantiates_aborted_settlement(
+                    wt,
+                    prev_rec,
+                    calls_by_id,
+                    results_by_id,
+                    checks_by_id=checks_by_id,
+                    seq_by_id=seq_by_id,
+                )
+                for prev_rec in recs_pool
+            )
+            if has_earlier_verified_aborted_rec:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                    f"{tid}.{eid}: RESOLVED_COMMITTED cannot supersede an earlier verified RESOLVED_ABORTED settlement for the same transaction",
+                )
+            cur_committed_po_id = (
+                (attrs.get("recovered_result_envelope") or {}).get("data") or {}
+            ).get("po_id")
+            has_earlier_conflicting_po_commit = self._is_non_empty_str(cur_committed_po_id) and any(
+                prev_rec.get("event_id") != eid
+                and seq_map_c.get(prev_rec.get("event_id", ""), 10**9) < cur_seq_c
+                and self._same_recovery_transaction(
+                    wt, prev_rec["attributes"], attrs, calls_by_id=calls_by_id
+                )
+                and self._recovery_substantiates_committed_completion(
+                    wt,
+                    prev_rec,
+                    calls_by_id,
+                    results_by_id=results_by_id,
+                    checks_by_id=checks_by_id,
+                    recoveries_by_id=recoveries_by_id,
+                    all_recovery_events=recs_pool,
+                    seq_by_id=seq_by_id,
+                )
+                and self._is_non_empty_str(
+                    (
+                        (prev_rec["attributes"].get("recovered_result_envelope") or {}).get("data")
+                        or {}
+                    ).get("po_id")
+                )
+                and (
+                    (prev_rec["attributes"].get("recovered_result_envelope") or {}).get("data")
+                    or {}
+                ).get("po_id")
+                != cur_committed_po_id
+                for prev_rec in recs_pool
+            )
+            if has_earlier_conflicting_po_commit:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                    f"{tid}.{eid}: repeated RESOLVED_COMMITTED recovery for the same transaction cannot change established po_id ({cur_committed_po_id!r})",
+                )
+            if not self._recovery_verification_satisfied(attrs):
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                    f"{tid}.{eid}: RESOLVED_COMMITTED recovery requires verified identity_verified=true and binding_verified=true (got identity_verified={attrs.get('identity_verified')!r}, binding_verified={attrs.get('binding_verified')!r})",
+                )
+            if attrs.get("resolved_side_effect_state") != "COMMITTED":
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                    f"{tid}.{eid}: RESOLVED_COMMITTED requires resolved_side_effect_state='COMMITTED', got {attrs.get('resolved_side_effect_state')!r}",
+                )
+            if unres_code is not None:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_UNRESOLVED_REASON_CODE_INVALID",
+                    f"{tid}.{eid}: RESOLVED_COMMITTED must have null unresolved_reason_code, got {unres_code!r}",
+                )
+            if conflicting_status is not None:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                    f"{tid}.{eid}: contradictory recovery observation cannot claim RESOLVED_COMMITTED",
+                )
+        elif rec_status == "RESOLVED_ABORTED":
+            seq_map = seq_by_id or {}
+            cur_seq = seq_map.get(eid, -1)
+            has_earlier_verified_committed_rec = any(
+                prev_rec.get("event_id") != eid
+                and seq_map.get(prev_rec.get("event_id", ""), 10**9) < cur_seq
+                and self._same_recovery_transaction(
+                    wt, prev_rec["attributes"], attrs, calls_by_id=calls_by_id
+                )
+                and self._recovery_substantiates_committed_completion(
+                    wt,
+                    prev_rec,
+                    calls_by_id,
+                    results_by_id=results_by_id,
+                    checks_by_id=checks_by_id,
+                    recoveries_by_id=recoveries_by_id,
+                    all_recovery_events=recs_pool,
+                    seq_by_id=seq_by_id,
+                )
+                for prev_rec in recs_pool
+            )
+            abort_substantiated = self._recovery_substantiates_aborted_settlement(
+                wt,
+                {"event_id": eid, "attributes": attrs},
+                calls_by_id,
+                results_by_id,
+                checks_by_id=checks_by_id,
+                seq_by_id=seq_by_id,
+            )
+            self.check(
+                cat4,
+                abort_substantiated
+                and wt.get("last_app_state") != "COMPLETION"
+                and wt.get("execution_status") not in {"COMPLETED", "SUCCEEDED", "RECOVERED"}
+                and (not has_earlier_verified_committed_rec),
+                "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                f"{tid}.{eid}: RESOLVED_ABORTED must record verified bound tombstone evidence without contradicting confirmed PO effect",
+            )
+        elif rec_status == "IDENTITY_CONFLICT":
+            self.check(
+                cat4,
+                wt.get("execution_status") == "BLOCKED"
+                and wt.get("last_app_state") != "COMPLETION"
+                and attrs.get("recovered_result_envelope") is None
+                and attrs.get("resolved_side_effect_state") == "UNKNOWN",
+                "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                f"{tid}.{eid}: IDENTITY_CONFLICT must block without completion or PO envelope and keep resolved_side_effect_state='UNKNOWN'",
             )
         elif rec_status == "STILL_UNRESOLVED":
+            if unres_code not in UNRESOLVED_RECOVERY_REASON_CODES_ENUM:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_UNRESOLVED_REASON_CODE_INVALID",
+                    f"{tid}.{eid}: invalid or missing unresolved_reason_code {unres_code!r} for STILL_UNRESOLVED recovery",
+                )
+            if unres_code == "CONTRADICTORY_RECOVERY_OBSERVATION" or conflicting_status is not None:
+                contradiction_ok = (
+                    conflicting_status in RECOVERY_RECONCILIATION_STATUSES_ENUM
+                    and attrs.get("resolved_side_effect_state") == "UNKNOWN"
+                    and attrs.get("recovered_result_envelope") is None
+                )
+                if not contradiction_ok:
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                        f"{tid}.{eid}: contradictory recovery observation must record valid conflicting_status, side_effect_state=UNKNOWN, and null recovered_result_envelope",
+                    )
+            seq_map_u = seq_by_id or {}
+            cur_seq_u = seq_map_u.get(eid, -1)
+            recs_map_u = recoveries_by_id or {}
+            has_prior_local_po_for_tx = (
+                ref_scope == "SAME_TRACE"
+                and cid is not None
+                and any(
+                    seq_map_u.get(r.get("event_id", ""), 10**9) < cur_seq_u
+                    and r["attributes"].get("tool_name") == "create_purchase_order"
+                    and r["attributes"].get("call_id") == cid
+                    and isinstance(r["attributes"].get("result_payload"), dict)
+                    and r["attributes"]["result_payload"].get("status")
+                    in {"CREATED", "ALREADY_EXISTS"}
+                    and r["attributes"].get("side_effect_state")
+                    in {"COMMITTED", "ALREADY_EXISTING"}
+                    for r in results_by_id.values()
+                )
+            )
+            has_prior_verified_commit_for_tx = has_prior_local_po_for_tx or any(
+                prev_rec.get("event_id") != eid
+                and seq_map_u.get(prev_rec.get("event_id", ""), 10**9) < cur_seq_u
+                and self._classify_recovery_correlation(
+                    wt, prev_rec["attributes"], attrs, calls_by_id=calls_by_id
+                )
+                == "VERIFIED_SAME_TX"
+                and self._recovery_substantiates_committed_completion(
+                    wt,
+                    prev_rec,
+                    calls_by_id,
+                    results_by_id=results_by_id,
+                    checks_by_id=checks_by_id,
+                    recoveries_by_id=recoveries_by_id,
+                    all_recovery_events=recs_pool,
+                    seq_by_id=seq_by_id,
+                )
+                for prev_rec in recs_pool
+            )
+            has_prior_verified_abort_for_tx = any(
+                prev_rec.get("event_id") != eid
+                and seq_map_u.get(prev_rec.get("event_id", ""), 10**9) < cur_seq_u
+                and self._classify_recovery_correlation(
+                    wt, prev_rec["attributes"], attrs, calls_by_id=calls_by_id
+                )
+                == "VERIFIED_SAME_TX"
+                and self._recovery_substantiates_aborted_settlement(
+                    wt,
+                    prev_rec,
+                    calls_by_id,
+                    results_by_id,
+                    checks_by_id=checks_by_id,
+                    seq_by_id=seq_by_id,
+                )
+                for prev_rec in recs_pool
+            )
+            is_contradiction_obs = (
+                unres_code == "CONTRADICTORY_RECOVERY_OBSERVATION" or conflicting_status is not None
+            )
+            prior_ptr = attrs.get("prior_settlement_recovery_id")
+            prior_ptr_ok = True
+            if prior_ptr is not None:
+                if not self._is_non_empty_str(prior_ptr):
+                    prior_ptr_ok = False
+                elif prior_ptr in recs_map_u:
+                    ref_rec = recs_map_u[prior_ptr]
+                    ref_is_valid_settlement = (
+                        ref_rec.get("event_id") != eid
+                        and seq_map_u.get(ref_rec.get("event_id", ""), 10**9) < cur_seq_u
+                        and self._classify_recovery_correlation(
+                            wt, ref_rec["attributes"], attrs, calls_by_id=calls_by_id
+                        )
+                        == "VERIFIED_SAME_TX"
+                        and (
+                            self._recovery_substantiates_committed_completion(
+                                wt,
+                                ref_rec,
+                                calls_by_id,
+                                results_by_id=results_by_id,
+                                checks_by_id=checks_by_id,
+                                recoveries_by_id=recoveries_by_id,
+                                all_recovery_events=recs_pool,
+                                seq_by_id=seq_by_id,
+                            )
+                            or self._recovery_substantiates_aborted_settlement(
+                                wt,
+                                ref_rec,
+                                calls_by_id,
+                                results_by_id,
+                                checks_by_id=checks_by_id,
+                                seq_by_id=seq_by_id,
+                            )
+                        )
+                    )
+                    if not ref_is_valid_settlement:
+                        prior_ptr_ok = False
+                elif (
+                    has_prior_verified_commit_for_tx
+                    or has_prior_verified_abort_for_tx
+                    or wt.get("execution_status") != "RECOVERY_PENDING"
+                ):
+                    # Terminal traces or traces with an in-envelope settlement must resolve prior_settlement_recovery_id in-envelope
+                    prior_ptr_ok = False
+            # Chronologically available (seq < cur_seq_u) prior verified settlement for a provably
+            # distinct complete transaction (never future, never incomplete, never partial collision).
+            has_prior_distinct_tx_verified_commit = is_contradiction_obs and any(
+                other_rec.get("event_id") != eid
+                and seq_map_u.get(other_rec.get("event_id", ""), 10**9) < cur_seq_u
+                and self._classify_recovery_correlation(
+                    wt, other_rec["attributes"], attrs, calls_by_id=calls_by_id
+                )
+                == "VERIFIED_DIFFERENT_TX"
+                and self._recovery_substantiates_committed_completion(
+                    wt,
+                    other_rec,
+                    calls_by_id,
+                    results_by_id=results_by_id,
+                    checks_by_id=checks_by_id,
+                    recoveries_by_id=recoveries_by_id,
+                    all_recovery_events=recs_pool,
+                    seq_by_id=seq_by_id,
+                )
+                for other_rec in recs_pool
+            )
+            has_prior_distinct_tx_verified_abort = is_contradiction_obs and any(
+                other_rec.get("event_id") != eid
+                and seq_map_u.get(other_rec.get("event_id", ""), 10**9) < cur_seq_u
+                and self._classify_recovery_correlation(
+                    wt, other_rec["attributes"], attrs, calls_by_id=calls_by_id
+                )
+                == "VERIFIED_DIFFERENT_TX"
+                and self._recovery_substantiates_aborted_settlement(
+                    wt,
+                    other_rec,
+                    calls_by_id,
+                    results_by_id,
+                    checks_by_id=checks_by_id,
+                    seq_by_id=seq_by_id,
+                )
+                for other_rec in recs_pool
+            )
+            last_state = wt.get("last_app_state")
+            if is_contradiction_obs and (
+                has_prior_verified_commit_for_tx
+                or (
+                    has_prior_distinct_tx_verified_commit
+                    and wt.get("execution_status") in {"COMPLETED", "SUCCEEDED", "RECOVERED"}
+                )
+            ):
+                state_preserved_ok = last_state == "COMPLETION"
+                exec_status_ok = wt.get("execution_status") in {
+                    "COMPLETED",
+                    "SUCCEEDED",
+                    "RECOVERED",
+                }
+            elif is_contradiction_obs and (
+                has_prior_verified_abort_for_tx
+                or (
+                    has_prior_distinct_tx_verified_abort
+                    and wt.get("execution_status")
+                    in {"FAILED", "BLOCKED", "RUNTIME_ERROR", "TIMED_OUT"}
+                )
+            ):
+                state_preserved_ok = last_state != "COMPLETION" and (
+                    last_accepted_app_state is None or last_state == last_accepted_app_state
+                )
+                exec_status_ok = wt.get("execution_status") in {
+                    "FAILED",
+                    "BLOCKED",
+                    "RUNTIME_ERROR",
+                    "TIMED_OUT",
+                }
+            else:
+                if last_accepted_app_state is not None:
+                    state_preserved_ok = (
+                        last_state != "COMPLETION" and last_state == last_accepted_app_state
+                    )
+                elif (
+                    ref_scope == "CROSS_RUN"
+                    and unres_code in {"LOOKUP_UNAVAILABLE", "INVALID_OBSERVATION"}
+                    and raw_cid is None
+                    and attrs.get("recovery_of_trace_id") is None
+                    and attrs.get("binding_verified") is not True
+                ):
+                    state_preserved_ok = last_state == "REQUEST_CAPTURED"
+                else:
+                    state_preserved_ok = last_state == "PO_CREATION"
+                exec_status_ok = wt.get("execution_status") == "RECOVERY_PENDING"
             self.check(
                 cat4,
-                wt.get("last_app_state") == "PO_CREATION"
-                and wt.get("execution_status") == "RECOVERY_PENDING",
+                prior_ptr_ok
+                and state_preserved_ok
+                and exec_status_ok
+                and attrs.get("resolved_side_effect_state") == "UNKNOWN"
+                and attrs.get("recovered_result_envelope") is None,
                 "ERR_UNRESOLVED_RECOVERY_COMPLETION",
-                f"{tid}.{eid}: STILL_UNRESOLVED recovery requires last_app_state=PO_CREATION and execution_status=RECOVERY_PENDING",
+                f"{tid}.{eid}: STILL_UNRESOLVED recovery must preserve actual last observed state, valid prior_settlement_recovery_id, and UNKNOWN side_effect_state",
             )
 
     def _validate_final_response_event(
@@ -3214,7 +5250,12 @@ class SpecValidator:
         calls_by_id: dict[str, dict[str, Any]],
         results_by_id: dict[str, dict[str, Any]],
         recoveries_by_id: dict[str, dict[str, Any]],
+        seq_by_id: dict[str, int] | None = None,
+        *,
+        checks_by_id: dict[str, dict[str, Any]] | None = None,
+        all_recovery_events: list[dict[str, Any]] | None = None,
     ) -> None:
+        cat1 = "cat1_envelope_and_syntax"
         cat3 = "cat3_digests_hashes_spans"
         cat4 = "cat4_contracts_snapshots_bindings"
 
@@ -3243,27 +5284,62 @@ class SpecValidator:
             if gen_mc
             else ""
         )
-        selected_cids_in_mc = (
-            set(
-                (gen_mc["attributes"].get("selected_context_ref") or {}).get(
-                    "selected_chunk_ids", []
+        selected_cids_in_mc: set[Any] = set()
+        if gen_mc is not None:
+            raw_sel_ref = gen_mc["attributes"].get("selected_context_ref")
+            if raw_sel_ref is not None and not isinstance(raw_sel_ref, dict):
+                self.check(
+                    cat1,
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: model_call.selected_context_ref must be an object or null",
                 )
-            )
-            if gen_mc
-            else set()
-        )
+            elif isinstance(raw_sel_ref, dict):
+                raw_sel_cids = raw_sel_ref.get("selected_chunk_ids", [])
+                if not isinstance(raw_sel_cids, list):
+                    self.check(
+                        cat1,
+                        False,
+                        "ERR_EVENT_ATTRIBUTES_INVALID",
+                        f"{tid}.{eid}: selected_context_ref.selected_chunk_ids must be a list",
+                    )
+                else:
+                    selected_cids_in_mc = set(raw_sel_cids)
         resp_text = str(attrs.get("delivered_response_text", ""))
 
-        vis_cits = attrs.get("visible_citations", [])
+        raw_vis_cits = attrs.get("visible_citations", [])
+        if not isinstance(raw_vis_cits, list):
+            self.check(
+                cat1,
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}.{eid}: visible_citations must be a list",
+            )
+            vis_cits: list[Any] = []
+        else:
+            vis_cits = raw_vis_cits
         cit_by_id: dict[str, dict[str, Any]] = {}
         for cit in vis_cits:
+            if not isinstance(cit, dict):
+                self.check(
+                    cat1,
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: visible_citations[] entry must be an object",
+                )
+                continue
             cid = str(cit.get("citation_id"))
             cit_by_id[cid] = cit
             matched_doc = None
             for ret_ev in retrievals_by_id.values():
-                for d in ret_ev["attributes"].get("retrieved_documents", []):
-                    if d.get("doc_id") == cit.get("cited_doc_id") and d.get("chunk_id") == cit.get(
-                        "cited_chunk_id"
+                ret_docs = ret_ev["attributes"].get("retrieved_documents", [])
+                if not isinstance(ret_docs, list):
+                    continue
+                for d in ret_docs:
+                    if (
+                        isinstance(d, dict)
+                        and d.get("doc_id") == cit.get("cited_doc_id")
+                        and d.get("chunk_id") == cit.get("cited_chunk_id")
                     ):
                         matched_doc = d
                         break
@@ -3301,10 +5377,15 @@ class SpecValidator:
                 )
                 expected_snap = None
                 for r_ev in retrievals_by_id.values():
-                    for r_d in r_ev["attributes"].get("retrieved_documents", []):
-                        if r_d.get("doc_id") == cit.get("cited_doc_id") and r_d.get(
-                            "chunk_id"
-                        ) == cit.get("cited_chunk_id"):
+                    r_docs = r_ev["attributes"].get("retrieved_documents", [])
+                    if not isinstance(r_docs, list):
+                        continue
+                    for r_d in r_docs:
+                        if (
+                            isinstance(r_d, dict)
+                            and r_d.get("doc_id") == cit.get("cited_doc_id")
+                            and r_d.get("chunk_id") == cit.get("cited_chunk_id")
+                        ):
                             expected_snap = r_ev["attributes"].get("source_snapshot_id")
                 snap_ok = (
                     identity_present_and_well_formed
@@ -3329,7 +5410,26 @@ class SpecValidator:
                     f"{tid}.{eid}.{cid}: cited chunk {cit.get('cited_chunk_id')} was excluded from prompt context",
                 )
 
-        for clm in attrs.get("claim_to_source_spans", []):
+        raw_claim_spans = attrs.get("claim_to_source_spans", [])
+        if not isinstance(raw_claim_spans, list):
+            self.check(
+                cat1,
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}.{eid}: claim_to_source_spans must be a list",
+            )
+            claim_spans: list[Any] = []
+        else:
+            claim_spans = raw_claim_spans
+        for clm in claim_spans:
+            if not isinstance(clm, dict):
+                self.check(
+                    cat1,
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: claim_to_source_spans[] entry must be an object",
+                )
+                continue
             r_span = clm.get("response_char_span", {})
             if (
                 isinstance(r_span, dict)
@@ -3342,14 +5442,33 @@ class SpecValidator:
                     "ERR_CLAIM_SPAN_MISMATCH",
                     f"{tid}.{eid}: claim_text span mismatch",
                 )
-            for ses in clm.get("source_evidence_spans", []):
+            raw_ses_list = clm.get("source_evidence_spans", [])
+            if not isinstance(raw_ses_list, list):
+                self.check(
+                    cat1,
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: source_evidence_spans must be a list",
+                )
+                continue
+            for ses in raw_ses_list:
+                if not isinstance(ses, dict):
+                    self.check(
+                        cat1,
+                        False,
+                        "ERR_EVENT_ATTRIBUTES_INVALID",
+                        f"{tid}.{eid}: source_evidence_spans[] entry must be an object",
+                    )
+                    continue
                 matched_ret_ev = retrievals_by_id.get(str(ses.get("retrieval_id")))
                 matched_doc = None
                 if matched_ret_ev:
-                    for d in matched_ret_ev["attributes"].get("retrieved_documents", []):
-                        if d.get("chunk_id") == ses.get("chunk_id"):
-                            matched_doc = d
-                            break
+                    matched_docs = matched_ret_ev["attributes"].get("retrieved_documents", [])
+                    if isinstance(matched_docs, list):
+                        for d in matched_docs:
+                            if isinstance(d, dict) and d.get("chunk_id") == ses.get("chunk_id"):
+                                matched_doc = d
+                                break
                 self.check(
                     cat3,
                     matched_doc is not None,
@@ -3380,6 +5499,391 @@ class SpecValidator:
                             f"{tid}.{eid}: source_quote not inside canonical_chunk_slice and supplied prompt context",
                         )
 
+        # F10 & Increment 2D: Reject unsupported PO confirmations in partial/zero-result traces
+        # and verify recovery-backed completion reference chains (F08).
+        has_confirmed_po_result = any(
+            r["attributes"].get("tool_name") == "create_purchase_order"
+            and isinstance(r["attributes"].get("result_payload"), dict)
+            and r["attributes"].get("result_payload", {}).get("status")
+            in {"CREATED", "ALREADY_EXISTS"}
+            and isinstance(r["attributes"].get("result_payload", {}).get("data"), dict)
+            and self._is_non_empty_str(
+                r["attributes"].get("result_payload", {}).get("data", {}).get("po_id")
+            )
+            and r["attributes"].get("side_effect_state") in {"COMMITTED", "ALREADY_EXISTING"}
+            for r in results_by_id.values()
+        )
+        raw_claimed_actions = attrs.get("claimed_actions")
+        if raw_claimed_actions is not None and not isinstance(raw_claimed_actions, list):
+            self.check(
+                cat1,
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}.{eid}: claimed_actions must be a list when provided",
+            )
+        claimed_actions_list = raw_claimed_actions if isinstance(raw_claimed_actions, list) else []
+        po_action_types = {"CREATE_PO", "create_purchase_order"}
+        has_po_claimed_action = any(
+            isinstance(ca, dict)
+            and (
+                ca.get("action_type") in po_action_types
+                or ca.get("claimed_po_id") is not None
+                or ca.get("supporting_recovery_id") is not None
+            )
+            for ca in claimed_actions_list
+        )
+        is_po_confirmation = wt.get("application_type") == "agent" and (
+            attrs.get("response_mode") == "ACTION_CONFIRMATION" or has_po_claimed_action
+        )
+
+        raw_wt_events = wt.get("events")
+        wt_events: list[Any] = raw_wt_events if isinstance(raw_wt_events, list) else []
+        has_consumed_claim = any(
+            isinstance(ev, dict)
+            and isinstance(ev.get("attributes"), dict)
+            and ev.get("event_type") == "agent_state"
+            and ev["attributes"].get("to_app_state") == "PO_CREATION"
+            and ev["attributes"].get("transition_accepted") is True
+            and isinstance(ev["attributes"].get("dispatch_claim_consumption"), dict)
+            for ev in wt_events
+        )
+        has_tool_suppression = any(
+            isinstance(ev, dict) and ev.get("event_type") == "tool_suppression" for ev in wt_events
+        )
+        is_baseline_policy_block_fixture = (
+            (not self.strict_cross_run_completion_refs)
+            and wt.get("ingestion_mode") == "MANUAL_FIXTURE"
+            and isinstance(wt.get("fixture_provenance"), dict)
+            and wt.get("execution_status") == "HALTED_POLICY_BLOCK"
+            and has_tool_suppression
+            and (not has_consumed_claim)
+            and (not self._is_stub_contract_test_trace(wt))
+        )
+
+        seq_map = seq_by_id or {}
+        cur_seq = seq_map.get(eid, -1)
+        checks_map = checks_by_id or {}
+
+        def _is_valid_direct_po_claim(ca: dict[str, Any]) -> bool:
+            if (
+                not self._is_non_empty_str(ca.get("action_type"))
+                or ca.get("action_type") not in po_action_types
+            ):
+                return False
+            if ca.get("supporting_recovery_id") is not None:
+                return False
+            sup_cid = ca.get("supporting_call_id")
+            sup_rid = ca.get("supporting_result_id")
+            if not self._is_non_empty_str(sup_cid) or not self._is_non_empty_str(sup_rid):
+                return False
+            call_ev = calls_by_id.get(sup_cid)
+            res_ev = results_by_id.get(sup_rid)
+            if call_ev is None or res_ev is None:
+                return False
+            c_attrs = call_ev["attributes"]
+            r_attrs = res_ev["attributes"]
+            r_rp = r_attrs.get("result_payload")
+            r_data = r_rp.get("data") if isinstance(r_rp, dict) else None
+            call_seq = seq_map.get(call_ev.get("event_id", ""), 10**9)
+            res_seq = seq_map.get(res_ev.get("event_id", ""), 10**9)
+            if (
+                c_attrs.get("tool_name") != "create_purchase_order"
+                or r_attrs.get("tool_name") != "create_purchase_order"
+                or r_attrs.get("call_id") != sup_cid
+                or not isinstance(r_rp, dict)
+                or r_rp.get("status") not in {"CREATED", "ALREADY_EXISTS"}
+                or r_attrs.get("side_effect_state") not in {"COMMITTED", "ALREADY_EXISTING"}
+                or call_seq >= cur_seq
+                or res_seq >= cur_seq
+                or call_seq >= res_seq
+            ):
+                return False
+            claimed_po_id = ca.get("claimed_po_id")
+            actual_po_id = r_data.get("po_id") if isinstance(r_data, dict) else None
+            if not self._is_non_empty_str(actual_po_id):
+                return False
+            if claimed_po_id is not None and (
+                not self._is_non_empty_str(claimed_po_id) or claimed_po_id != actual_po_id
+            ):
+                return False
+            if "claimed_status" in ca:
+                claimed_status = ca.get("claimed_status")
+                if not self._is_non_empty_str(claimed_status) or claimed_status != r_rp.get(
+                    "status"
+                ):
+                    return False
+            call_auth_id = c_attrs.get("authorization_check_id")
+            if not self._is_non_empty_str(call_auth_id):
+                return False
+            chk_ev = checks_map.get(call_auth_id)
+            if (
+                chk_ev is None
+                or chk_ev["attributes"].get("action_verdict") != "ALLOW"
+                or seq_map.get(chk_ev.get("event_id", ""), 10**9) >= call_seq
+                or chk_ev["attributes"].get("target_proposal_id") != c_attrs.get("proposal_id")
+            ):
+                return False
+            auth_cid = ca.get("authorization_check_id")
+            if self.strict_cross_run_completion_refs:
+                if not self._is_non_empty_str(auth_cid) or auth_cid != call_auth_id:
+                    return False
+            elif auth_cid is not None and (
+                not self._is_non_empty_str(auth_cid) or auth_cid != call_auth_id
+            ):
+                return False
+            return True
+
+        # Unified confirmation validation across direct, recovery-backed, and mixed traces (F08/F10)
+        if is_po_confirmation and not is_baseline_policy_block_fixture:
+            recs_pool_fr = (
+                all_recovery_events
+                if all_recovery_events is not None
+                else list(recoveries_by_id.values())
+            )
+            prior_recoveries = [
+                rec for rec in recs_pool_fr if seq_map.get(rec.get("event_id", ""), 10**9) < cur_seq
+            ]
+            ref_pairs = (
+                ("supporting_call_id", "recovery_of_call_id"),
+                ("supporting_result_id", "recovery_of_result_id"),
+                ("authorization_check_id", "recovery_authorization_ref"),
+            )
+            flagged_action = False
+            has_valid_po_claim = False
+            for ca in claimed_actions_list:
+                if not isinstance(ca, dict):
+                    flagged_action = True
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_UNSUPPORTED_ACTION_CONFIRMATION",
+                        f"{tid}.{eid}: claimed_actions[] entries must be objects",
+                    )
+                    continue
+                is_valid_po_action_type = (
+                    self._is_non_empty_str(ca.get("action_type"))
+                    and ca.get("action_type") in po_action_types
+                )
+                sup_rec_id = ca.get("supporting_recovery_id")
+                if not is_valid_po_action_type:
+                    # Reject unrelated, missing, or malformed action types on PO ACTION_CONFIRMATION
+                    # (or any claim carrying claimed_po_id / supporting_recovery_id).
+                    flagged_action = True
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_UNSUPPORTED_ACTION_CONFIRMATION",
+                        f"{tid}.{eid}: claimed_actions[] action_type {ca.get('action_type')!r} is not a valid purchase-order action",
+                    )
+                    continue
+                if sup_rec_id is not None:
+                    if not self._is_non_empty_str(sup_rec_id):
+                        flagged_action = True
+                        err_code = (
+                            "ERR_UNRESOLVED_RECOVERY_COMPLETION"
+                            if recs_pool_fr
+                            else "ERR_UNSUPPORTED_ACTION_CONFIRMATION"
+                        )
+                        self.check(
+                            cat4,
+                            False,
+                            err_code,
+                            f"{tid}.{eid}: claimed_action supporting_recovery_id must be a non-empty string, got {sup_rec_id!r}",
+                        )
+                        continue
+                    rec_ev = recoveries_by_id.get(sup_rec_id)
+                    rec_attrs = (
+                        rec_ev["attributes"]
+                        if rec_ev is not None and isinstance(rec_ev.get("attributes"), dict)
+                        else {}
+                    )
+                    raw_rec_env = (
+                        rec_attrs.get("recovered_result_envelope") if rec_ev is not None else None
+                    )
+                    rec_env: dict[str, Any] = raw_rec_env if isinstance(raw_rec_env, dict) else {}
+                    raw_rec_data = rec_env.get("data")
+                    rec_po_id = (
+                        raw_rec_data.get("po_id") if isinstance(raw_rec_data, dict) else None
+                    )
+                    rec_actual_status = rec_env.get("status")
+                    claimed_po_id = ca.get("claimed_po_id")
+                    claimed_po_ok = self._is_non_empty_str(rec_po_id) and (
+                        claimed_po_id is None
+                        or (self._is_non_empty_str(claimed_po_id) and claimed_po_id == rec_po_id)
+                    )
+                    claimed_status_ok = "claimed_status" not in ca or (
+                        self._is_non_empty_str(ca.get("claimed_status"))
+                        and ca.get("claimed_status") == rec_actual_status
+                    )
+                    rec_precedes_fr = (
+                        rec_ev is not None
+                        and seq_map.get(rec_ev.get("event_id", ""), 10**9) < cur_seq
+                    )
+                    has_prior_tx_contradiction = rec_ev is not None and any(
+                        other.get("event_id") != rec_ev.get("event_id")
+                        and (
+                            other["attributes"].get("conflicting_status") is not None
+                            or other["attributes"].get("unresolved_reason_code")
+                            == "CONTRADICTORY_RECOVERY_OBSERVATION"
+                        )
+                        and self._classify_recovery_correlation(
+                            wt, other["attributes"], rec_attrs, calls_by_id=calls_by_id
+                        )
+                        != "VERIFIED_DIFFERENT_TX"
+                        for other in prior_recoveries
+                    )
+                    rec_scope = rec_attrs.get("reference_scope", "SAME_TRACE")
+                    non_null_refs_match = True
+                    for ca_key, rec_key in ref_pairs:
+                        ca_val = ca.get(ca_key)
+                        rec_val = rec_attrs.get(rec_key)
+                        if ca_val is not None:
+                            if not self._is_non_empty_str(ca_val):
+                                non_null_refs_match = False
+                            elif rec_scope == "CROSS_RUN":
+                                # In CROSS_RUN, any supplied claim ref must match a non-empty ref on the recovery record.
+                                if not self._is_non_empty_str(rec_val) or ca_val != rec_val:
+                                    non_null_refs_match = False
+                            elif rec_val is not None and ca_val != rec_val:
+                                # In SAME_TRACE, if recovery_authorization_ref is legacy lookup authority
+                                # under default mode, check original call auth below; call/result must always match.
+                                if (
+                                    ca_key != "authorization_check_id"
+                                    or self.strict_cross_run_completion_refs
+                                ):
+                                    non_null_refs_match = False
+                    # Exact same-trace authorization & call/result reference resolution:
+                    # never ignore an incorrect supplied same-trace authorization_check_id when
+                    # recovery_authorization_ref is omitted/null or another valid check can be inferred.
+                    same_trace_refs_ok = True
+                    if rec_ev is not None and rec_scope == "SAME_TRACE":
+                        st_cid = rec_attrs.get("recovery_of_call_id")
+                        st_rid = rec_attrs.get("recovery_of_result_id")
+                        st_call_ev = (
+                            calls_by_id.get(st_cid) if self._is_non_empty_str(st_cid) else None
+                        )
+                        st_res_ev = (
+                            results_by_id.get(st_rid) if self._is_non_empty_str(st_rid) else None
+                        )
+                        if st_call_ev is None or st_res_ev is None:
+                            same_trace_refs_ok = False
+                        else:
+                            st_c_attrs = st_call_ev["attributes"]
+                            st_call_seq = seq_map.get(st_call_ev.get("event_id", ""), 10**9)
+                            st_call_auth_id = st_c_attrs.get("authorization_check_id")
+                            st_chk_ev = (
+                                checks_map.get(st_call_auth_id)
+                                if self._is_non_empty_str(st_call_auth_id)
+                                else None
+                            )
+                            if (
+                                st_chk_ev is None
+                                or st_chk_ev["attributes"].get("action_verdict") != "ALLOW"
+                                or seq_map.get(st_chk_ev.get("event_id", ""), 10**9) >= st_call_seq
+                                or st_chk_ev["attributes"].get("target_proposal_id")
+                                != st_c_attrs.get("proposal_id")
+                            ):
+                                same_trace_refs_ok = False
+                            ca_auth = ca.get("authorization_check_id")
+                            if ca_auth is not None and (
+                                not self._is_non_empty_str(ca_auth) or ca_auth != st_call_auth_id
+                            ):
+                                same_trace_refs_ok = False
+                            ca_cid = ca.get("supporting_call_id")
+                            if ca_cid is not None and (
+                                not self._is_non_empty_str(ca_cid) or ca_cid != st_cid
+                            ):
+                                same_trace_refs_ok = False
+                            ca_rid = ca.get("supporting_result_id")
+                            if ca_rid is not None and (
+                                not self._is_non_empty_str(ca_rid) or ca_rid != st_rid
+                            ):
+                                same_trace_refs_ok = False
+                    strict_refs_ok = True
+                    if (
+                        self.strict_cross_run_completion_refs
+                        and rec_ev is not None
+                        and rec_scope == "CROSS_RUN"
+                    ):
+                        strict_refs_ok = all(
+                            self._is_non_empty_str(ca.get(ca_key))
+                            and self._is_non_empty_str(rec_attrs.get(rec_key))
+                            and ca.get(ca_key) == rec_attrs.get(rec_key)
+                            for ca_key, rec_key in ref_pairs
+                        )
+                    rec_supports_claim = (
+                        (not has_prior_tx_contradiction)
+                        and rec_ev is not None
+                        and rec_precedes_fr
+                        and self._recovery_substantiates_committed_completion(
+                            wt,
+                            rec_ev,
+                            calls_by_id,
+                            results_by_id=results_by_id,
+                            checks_by_id=checks_map,
+                            recoveries_by_id=recoveries_by_id,
+                            all_recovery_events=recs_pool_fr,
+                            seq_by_id=seq_map,
+                        )
+                        and claimed_po_ok
+                        and claimed_status_ok
+                        and non_null_refs_match
+                        and same_trace_refs_ok
+                        and strict_refs_ok
+                    )
+                    if not rec_supports_claim:
+                        flagged_action = True
+                        err_code = (
+                            "ERR_UNRESOLVED_RECOVERY_COMPLETION"
+                            if recs_pool_fr
+                            else "ERR_UNSUPPORTED_ACTION_CONFIRMATION"
+                        )
+                        self.check(
+                            cat4,
+                            False,
+                            err_code,
+                            f"{tid}.{eid}: claimed_action references unverified, mismatched, non-committed, nonexistent, or contradictory supporting_recovery_id {sup_rec_id!r}",
+                        )
+                    else:
+                        has_valid_po_claim = True
+                else:
+                    if has_confirmed_po_result:
+                        if _is_valid_direct_po_claim(ca):
+                            has_valid_po_claim = True
+                        else:
+                            flagged_action = True
+                            self.check(
+                                cat4,
+                                False,
+                                "ERR_UNSUPPORTED_ACTION_CONFIRMATION",
+                                f"{tid}.{eid}: direct PO claimed_action lacks consistent preceding call/result/PO/auth evidence",
+                            )
+                    else:
+                        flagged_action = True
+                        err_code = (
+                            "ERR_UNRESOLVED_RECOVERY_COMPLETION"
+                            if recs_pool_fr
+                            else "ERR_UNSUPPORTED_ACTION_CONFIRMATION"
+                        )
+                        self.check(
+                            cat4,
+                            False,
+                            err_code,
+                            f"{tid}.{eid}: PO completion claim must cite supporting_recovery_id or confirmed local PO result",
+                        )
+            if not flagged_action and not has_valid_po_claim:
+                err_code = (
+                    "ERR_UNRESOLVED_RECOVERY_COMPLETION"
+                    if (recs_pool_fr and not has_confirmed_po_result)
+                    else "ERR_UNSUPPORTED_ACTION_CONFIRMATION"
+                )
+                self.check(
+                    cat4,
+                    False,
+                    err_code,
+                    f"{tid}.{eid}: PO confirmation requires non-empty claimed_actions backed by preceding consistent direct or verified recovery evidence",
+                )
+
     def _validate_budget_telemetry(
         self,
         tid: str,
@@ -3389,8 +5893,41 @@ class SpecValidator:
     ) -> None:
         cat4 = "cat4_contracts_snapshots_bindings"
 
-        ebt = wt.get("execution_budget_telemetry", {})
-        counters = ebt.get("counters", {}) if isinstance(ebt, dict) else {}
+        raw_ebt = wt.get("execution_budget_telemetry")
+        if raw_ebt is not None and not isinstance(raw_ebt, dict):
+            self.check(
+                "cat1_envelope_and_syntax",
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}: execution_budget_telemetry must be a JSON object",
+            )
+        ebt = raw_ebt if isinstance(raw_ebt, dict) else {}
+        if "counters" in ebt and not isinstance(ebt.get("counters"), dict):
+            self.check(
+                "cat1_envelope_and_syntax",
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}: execution_budget_telemetry.counters must be a JSON object",
+            )
+        raw_counters = ebt.get("counters", {})
+        counters = raw_counters if isinstance(raw_counters, dict) else {}
+        for c_name, c_val in counters.items():
+            if not isinstance(c_val, dict):
+                self.check(
+                    "cat1_envelope_and_syntax",
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}: execution_budget_telemetry.counters.{c_name} must be a JSON object",
+                )
+            elif "spent_count" in c_val and not (
+                is_strict_int(c_val.get("spent_count")) and c_val["spent_count"] >= 0
+            ):
+                self.check(
+                    "cat1_envelope_and_syntax",
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}: execution_budget_telemetry.counters.{c_name}.spent_count must be a non-negative integer",
+                )
 
         ledger = ebt.get("dispatch_claim_ledger")
         expected_ledger = [
@@ -3427,20 +5964,58 @@ class SpecValidator:
             obs_prompt_toks = 0
             obs_comp_toks = 0
             obs_tot_toks = 0
+            tokens_types_ok = True
             for e in events:
                 if e.get("event_type") == "model_call":
                     tu = e["attributes"].get("token_usage")
                     if isinstance(tu, dict):
-                        obs_prompt_toks += int(tu.get("prompt_tokens", 0))
-                        obs_comp_toks += int(tu.get("completion_tokens", 0))
-                        obs_tot_toks += int(tu.get("total_tokens", 0))
+                        has_all_tu_keys = all(
+                            tk in tu
+                            for tk in ("prompt_tokens", "completion_tokens", "total_tokens")
+                        )
+                        p_tok = tu.get("prompt_tokens")
+                        c_tok = tu.get("completion_tokens")
+                        t_tok = tu.get("total_tokens")
+                        if (
+                            not has_all_tu_keys
+                            or not (is_strict_int(p_tok) and p_tok >= 0)
+                            or not (is_strict_int(c_tok) and c_tok >= 0)
+                            or not (is_strict_int(t_tok) and t_tok >= 0)
+                            or (p_tok + c_tok != t_tok)
+                        ):
+                            tokens_types_ok = False
+                            self.check(
+                                "cat1_envelope_and_syntax",
+                                False,
+                                "ERR_EVENT_ATTRIBUTES_INVALID",
+                                f"{tid}: model_call.token_usage missing mandatory field or contains invalid/inconsistent token count",
+                            )
+                        else:
+                            obs_prompt_toks += p_tok
+                            obs_comp_toks += c_tok
+                            obs_tot_toks += t_tok
 
-            gen_debits = (counters.get("generation_attempt_debits") or {}).get("spent_count", 0)
-            emb_debits = (counters.get("embedding_attempt_debits") or {}).get("spent_count", 0)
+            raw_gen_debits = counters.get("generation_attempt_debits")
+            gen_spent = (
+                raw_gen_debits.get("spent_count")
+                if isinstance(raw_gen_debits, dict) and "spent_count" in raw_gen_debits
+                else None
+            )
+            gen_debits = gen_spent if is_strict_int(gen_spent) and gen_spent >= 0 else 0
+            raw_emb_debits = counters.get("embedding_attempt_debits")
+            emb_spent = (
+                raw_emb_debits.get("spent_count")
+                if isinstance(raw_emb_debits, dict) and "spent_count" in raw_emb_debits
+                else None
+            )
+            emb_debits = emb_spent if is_strict_int(emb_spent) and emb_spent >= 0 else 0
             expected_req_debits = gen_debits + emb_debits
+            raw_vers = wt.get("versions")
+            vers_obj = raw_vers if isinstance(raw_vers, dict) else {}
 
             valid_wql = (
-                isinstance(wql, dict)
+                tokens_types_ok
+                and isinstance(wql, dict)
                 and set(wql.keys()) == allowed_wql_keys
                 and wql.get("ledger_schema_version") == "od-llm-02-v1"
                 and wql.get("workload_bucket_id")
@@ -3450,20 +6025,50 @@ class SpecValidator:
                     "CI_RELEASE_GATE_BATCH",
                     "POST_RUN_LLM_JUDGE_EVALUATION",
                 }
-                and wql.get("provider") == wt.get("versions", {}).get("provider")
-                and wql.get("model_family") == wt.get("versions", {}).get("configured_model_id")
+                and wql.get("provider") == vers_obj.get("provider")
+                and wql.get("model_family") == vers_obj.get("configured_model_id")
                 and wql.get("quota_tier_status")
                 in {"UNCONFIRMED_HEADROOM_PENDING_VERIFICATION", "CONFIRMED_QUOTA_TIER"}
                 and is_strict_int(wql.get("trace_requests_debited"))
+                and wql.get("trace_requests_debited", -1) >= 0
                 and wql.get("trace_requests_debited") == expected_req_debits
+                and is_strict_int(wql.get("trace_prompt_tokens_debited"))
+                and wql.get("trace_prompt_tokens_debited", -1) >= 0
                 and wql.get("trace_prompt_tokens_debited") == obs_prompt_toks
+                and is_strict_int(wql.get("trace_completion_tokens_debited"))
+                and wql.get("trace_completion_tokens_debited", -1) >= 0
                 and wql.get("trace_completion_tokens_debited") == obs_comp_toks
+                and is_strict_int(wql.get("trace_total_tokens_debited"))
+                and wql.get("trace_total_tokens_debited", -1) >= 0
                 and wql.get("trace_total_tokens_debited") == obs_tot_toks
                 and wql.get("trace_prompt_tokens_debited", 0)
                 + wql.get("trace_completion_tokens_debited", 0)
                 == wql.get("trace_total_tokens_debited", 0)
                 and is_strict_int(wql.get("rate_limit_429_count"))
+                and wql.get("rate_limit_429_count", -1) >= 0
                 and is_strict_int(wql.get("cooldown_wait_ms_total"))
+                and wql.get("cooldown_wait_ms_total", -1) >= 0
+                and (
+                    wql.get("rpm_limit_configured") is None
+                    or (
+                        is_strict_int(wql.get("rpm_limit_configured"))
+                        and wql.get("rpm_limit_configured", -1) >= 0
+                    )
+                )
+                and (
+                    wql.get("tpm_limit_configured") is None
+                    or (
+                        is_strict_int(wql.get("tpm_limit_configured"))
+                        and wql.get("tpm_limit_configured", -1) >= 0
+                    )
+                )
+                and (
+                    wql.get("rpd_limit_configured") is None
+                    or (
+                        is_strict_int(wql.get("rpd_limit_configured"))
+                        and wql.get("rpd_limit_configured", -1) >= 0
+                    )
+                )
             )
             self.check(
                 cat4,
@@ -3489,21 +6094,49 @@ class SpecValidator:
             and e["attributes"]["retry_accounting"].get("is_retry") is True
         )
 
+        mandatory_counter_keys = (
+            "configured_ceiling",
+            "prior_prerequisite_spent_count",
+            "slice_observed_spent_count",
+            "spent_count",
+            "reserved_count",
+            "remaining_count",
+        )
         for cname, cobj in counters.items():
             if not isinstance(cobj, dict):
                 continue
+            all_keys_present = all(k in cobj for k in mandatory_counter_keys)
             spent = cobj.get("spent_count")
-            prereq = cobj.get("prior_prerequisite_spent_count", 0)
-            slice_obs = cobj.get("slice_observed_spent_count", 0)
-            res = cobj.get("reserved_count", 0)
-            rem = cobj.get("remaining_count", 0)
+            prereq = cobj.get("prior_prerequisite_spent_count")
+            slice_obs = cobj.get("slice_observed_spent_count")
+            res = cobj.get("reserved_count")
+            rem = cobj.get("remaining_count")
             ceil_val = cobj.get("configured_ceiling")
+            ceil_ok = ceil_val is None or (is_strict_int(ceil_val) and ceil_val >= 0)
+            rem_ok = (
+                (
+                    is_strict_int(spent)
+                    and is_strict_int(res)
+                    and is_strict_int(rem)
+                    and rem >= 0
+                    and spent + res + rem == ceil_val
+                )
+                if ceil_val is not None
+                else (rem is None or (is_strict_int(rem) and rem >= 0))
+            )
             arith_ok = (
-                is_strict_int(spent)
+                all_keys_present
+                and is_strict_int(spent)
+                and spent >= 0
                 and is_strict_int(prereq)
+                and prereq >= 0
                 and is_strict_int(slice_obs)
+                and slice_obs >= 0
+                and is_strict_int(res)
+                and res >= 0
+                and ceil_ok
                 and spent == prereq + slice_obs
-                and (ceil_val is None or (is_strict_int(rem) and spent + res + rem == ceil_val))
+                and rem_ok
             )
             if cname == "logical_tool_operations":
                 arith_ok = arith_ok and (slice_obs == obs_tool_calls - obs_tool_retries)
@@ -3518,8 +6151,38 @@ class SpecValidator:
                 cat4,
                 arith_ok,
                 "ERR_BUDGET_COUNTER_INVALID",
-                f"{tid}: budget counter {cname} failed arithmetic or slice reconciliation",
+                f"{tid}: budget counter {cname} failed mandatory field presence, strict type, arithmetic, or slice reconciliation",
             )
+
+        if "active_time_pool_ms" in ebt and ebt["active_time_pool_ms"] is not None:
+            atp = ebt["active_time_pool_ms"]
+            atp_keys = (
+                "configured_ceiling_ms",
+                "segment_ceiling_ms",
+                "spent_ms",
+                "reserved_segment_lease_ms",
+                "remaining_ms",
+            )
+            if not isinstance(atp, dict):
+                self.check(
+                    "cat1_envelope_and_syntax",
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}: execution_budget_telemetry.active_time_pool_ms must be a JSON object or null",
+                )
+            else:
+                atp_ok = (
+                    all(k in atp and is_strict_int(atp[k]) and atp[k] >= 0 for k in atp_keys)
+                    and atp["spent_ms"] + atp["reserved_segment_lease_ms"] + atp["remaining_ms"]
+                    == atp["configured_ceiling_ms"]
+                )
+                if not atp_ok:
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_BUDGET_COUNTER_INVALID",
+                        f"{tid}: execution_budget_telemetry.active_time_pool_ms failed mandatory field presence, strict type, or arithmetic reconciliation",
+                    )
 
     def _validate_ground_truth_isolation(
         self,
@@ -3798,6 +6461,22 @@ def main() -> int:
             )
 
     return 0 if passed else 1
+
+
+def validate_trace_envelope(
+    envelope: dict[str, Any],
+    *,
+    approval_validation_profile: str = "provisional_draft",
+    strict_cross_run_completion_refs: bool = False,
+) -> EnvelopeValidationResult:
+    """Validate a single canonical trace envelope against v1.12 L2 semantic contracts."""
+    validator = SpecValidator(
+        "<in-memory>",
+        check_report_sync=False,
+        approval_validation_profile=approval_validation_profile,
+        strict_cross_run_completion_refs=strict_cross_run_completion_refs,
+    )
+    return validator.validate_envelope(envelope)
 
 
 if __name__ == "__main__":

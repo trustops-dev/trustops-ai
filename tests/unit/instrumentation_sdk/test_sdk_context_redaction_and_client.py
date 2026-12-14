@@ -56,6 +56,7 @@ def test_trace_context_sequence_parent_links_versions_and_unavailable_tokens() -
                 200,
                 json={
                     "check_id": body["check_id"],
+                    "target_proposal_id": body["authorization_snapshot"]["proposal_id"],
                     "check_mode": "STUB_CONTRACT_TEST",
                     "action_verdict": "ALLOW",
                 },
