@@ -27,6 +27,8 @@ def redact_sensitive_fields(
         return out
     if isinstance(obj, list):
         return [redact_sensitive_fields(item, sensitive_keys=key_set) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(redact_sensitive_fields(item, sensitive_keys=key_set) for item in obj)
     return obj
 
 
