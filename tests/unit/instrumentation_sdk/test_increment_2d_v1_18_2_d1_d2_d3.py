@@ -1002,3 +1002,199 @@ def test_tier1_ingest_use_case_accepts_replays_and_rejects_conflict_for_d1_d2_d3
     conflicting["metadata_availability"]["raw_user_query"]["reason"] = "Mutated reason"
     with pytest.raises(ConflictingTraceReplayError):
         use_case.execute(conflicting)
+
+
+# ---------------------------------------------------------------------------
+# 5. PR #66 Independent Review Remediation Controls (F01, F02, F03 & Diagnostics)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("strict_refs", [False, True])
+def test_f01_approval_submission_retry_accounting_strict_enforcement(strict_refs: bool) -> None:
+    """F01: Require valid retry_accounting with is_retry=False and strict int attempt_number=1."""
+    base = _build_combined_d1_d2_d3_stub_envelope()
+
+    # Paired valid control passes
+    for fn in _both_validators():
+        res_ok = fn(base, strict_cross_run_completion_refs=strict_refs)
+        assert res_ok.passed is True, res_ok.failures
+
+    mutations: list[tuple[str, Any]] = [
+        ("retry_missing", "DELETE"),
+        ("retry_null", None),
+        ("retry_non_dict", []),
+        ("attempt_boolean_true", {"is_retry": False, "attempt_number": True}),
+        ("attempt_boolean_false", {"is_retry": False, "attempt_number": False}),
+        ("attempt_string_one", {"is_retry": False, "attempt_number": "1"}),
+        ("attempt_zero", {"is_retry": False, "attempt_number": 0}),
+        ("attempt_none", {"is_retry": False, "attempt_number": None}),
+        ("is_retry_none", {"is_retry": None, "attempt_number": 1}),
+        ("is_retry_string_false", {"is_retry": "false", "attempt_number": 1}),
+    ]
+    for label, mutation in mutations:
+        mutated = copy.deepcopy(base)
+        sub_call = next(
+            ev["attributes"]
+            for ev in mutated["events"]
+            if ev["event_id"] == "ev_d1_reqapp_sub_call"
+        )
+        if mutation == "DELETE":
+            del sub_call["retry_accounting"]
+        else:
+            sub_call["retry_accounting"] = mutation
+        for fn in _both_validators():
+            res = fn(mutated, strict_cross_run_completion_refs=strict_refs)
+            assert res.passed is False, f"F01 {label} unexpectedly passed"
+            assert "ERR_WRITE_RETRY_FORBIDDEN" in res.failure_codes, (
+                f"F01 {label}: expected ERR_WRITE_RETRY_FORBIDDEN, got {res.failure_codes}"
+            )
+
+
+@pytest.mark.parametrize("strict_refs", [False, True])
+def test_f02_submission_and_observation_consistency_with_paired_controls(strict_refs: bool) -> None:
+    """F02: Reject submission relabeled as read-only observation while preserving genuine controls."""
+    base = _build_combined_d1_d2_d3_stub_envelope()
+
+    # Paired valid control: genuine OBSERVE_APPROVAL (approval_request_id + side_effect_state=NONE)
+    # and genuine CREATE_APPROVAL_REQUEST (request_id + calculation_ref + side_effect_state=COMMITTED)
+    obs_call = next(
+        ev["attributes"] for ev in base["events"] if ev["event_id"] == "ev_d1_reqapp_obs_call"
+    )
+    obs_res = next(
+        ev["attributes"] for ev in base["events"] if ev["event_id"] == "ev_d1_reqapp_obs_res"
+    )
+    assert obs_call["arguments"] == {"approval_request_id": "areq_01"}
+    assert obs_res["side_effect_state"] == "NONE"
+    for fn in _both_validators():
+        res_ok = fn(base, strict_cross_run_completion_refs=strict_refs)
+        assert res_ok.passed is True, res_ok.failures
+
+    # 1. Exact F02 reproduction: submission relabeled as OBSERVE_APPROVAL + NOT_PERFORMED_READ_ONLY
+    #    retaining submission arguments and COMMITTED side effect
+    sub_as_obs = copy.deepcopy(base)
+    s_call = next(
+        ev["attributes"] for ev in sub_as_obs["events"] if ev["event_id"] == "ev_d1_reqapp_sub_call"
+    )
+    s_call["authorization_check_status"] = "NOT_PERFORMED_READ_ONLY"
+    s_call["trusted_runtime_context"]["budget_context"]["operation_mode"] = "OBSERVE_APPROVAL"
+
+    # 2. Isolated argument-only mismatch (OBSERVE_APPROVAL carrying submission args even with NONE side effect)
+    obs_bad_args = copy.deepcopy(sub_as_obs)
+    s_res = next(
+        ev["attributes"]
+        for ev in obs_bad_args["events"]
+        if ev["event_id"] == "ev_d1_reqapp_sub_res"
+    )
+    s_res["side_effect_state"] = "NONE"
+
+    # 3. Isolated side-effect-only mismatch (genuine OBSERVE_APPROVAL args with COMMITTED result)
+    obs_committed = copy.deepcopy(base)
+    o_res = next(
+        ev["attributes"]
+        for ev in obs_committed["events"]
+        if ev["event_id"] == "ev_d1_reqapp_obs_res"
+    )
+    o_res["side_effect_state"] = "COMMITTED"
+
+    # 4. OBSERVE_APPROVAL result approval_request_id disagrees with call approval_request_id
+    obs_aid_mismatch = copy.deepcopy(base)
+    o_res_m = next(
+        ev["attributes"]
+        for ev in obs_aid_mismatch["events"]
+        if ev["event_id"] == "ev_d1_reqapp_obs_res"
+    )
+    o_res_m["result_payload"]["data"]["approval_request_id"] = "areq_other"
+
+    # 5. CREATE_APPROVAL_REQUEST carrying an existing approval_request_id in arguments
+    sub_with_aid = copy.deepcopy(base)
+    s_call_aid = next(
+        ev["attributes"]
+        for ev in sub_with_aid["events"]
+        if ev["event_id"] == "ev_d1_reqapp_sub_call"
+    )
+    s_call_aid["arguments"] = {"request_id": "req-1", "approval_request_id": "areq_01"}
+    s_call_aid["arguments_digest"] = compute_canonical_digest(s_call_aid["arguments"])
+
+    for label, mutated, expected in (
+        ("sub_as_obs", sub_as_obs, {"ERR_EVENT_ATTRIBUTES_INVALID", "ERR_AUTH_CHECK_UNRESOLVED"}),
+        (
+            "obs_bad_args",
+            obs_bad_args,
+            {"ERR_EVENT_ATTRIBUTES_INVALID", "ERR_AUTH_CHECK_UNRESOLVED"},
+        ),
+        (
+            "obs_committed",
+            obs_committed,
+            {"ERR_EVENT_ATTRIBUTES_INVALID", "ERR_AUTH_CHECK_UNRESOLVED"},
+        ),
+        ("obs_aid_mismatch", obs_aid_mismatch, {"ERR_EVENT_ATTRIBUTES_INVALID"}),
+        ("sub_with_aid", sub_with_aid, {"ERR_EVENT_ATTRIBUTES_INVALID"}),
+    ):
+        for fn in _both_validators():
+            res = fn(mutated, strict_cross_run_completion_refs=strict_refs)
+            assert res.passed is False, f"F02 {label} unexpectedly passed"
+            assert expected <= set(res.failure_codes), (
+                f"F02 {label}: expected {expected}, got {res.failure_codes}"
+            )
+
+
+@pytest.mark.parametrize("strict_refs", [False, True])
+def test_f03_structured_input_requires_explicit_user_query_null(strict_refs: bool) -> None:
+    """F03: STRUCTURED_APPLICATION_INPUT requires explicit request.user_query=null; omission rejects."""
+    base = _build_combined_d1_d2_d3_stub_envelope()
+    assert "user_query" in base["request"] and base["request"]["user_query"] is None
+
+    # Explicit null passes
+    for fn in _both_validators():
+        res_ok = fn(base, strict_cross_run_completion_refs=strict_refs)
+        assert res_ok.passed is True, res_ok.failures
+
+    # Omitted user_query key rejects
+    omitted = copy.deepcopy(base)
+    del omitted["request"]["user_query"]
+    for fn in _both_validators():
+        res_bad = fn(omitted, strict_cross_run_completion_refs=strict_refs)
+        assert res_bad.passed is False
+        assert "ERR_REQUEST_NORMALIZATION_MISMATCH" in res_bad.failure_codes
+
+
+@pytest.mark.parametrize("strict_refs", [False, True])
+def test_diagnostic_field_presence_behavior_documented(strict_refs: bool) -> None:
+    """Document current behavior for diagnostic presence cases (pending joint confirmation)."""
+    base = _build_combined_d1_d2_d3_stub_envelope()
+
+    # Diagnostic 1: authorization_check_id omitted on unperformed non-PO call with valid status
+    # (SDK emits explicit null; omission currently treated as null pending joint confirmation)
+    auth_omitted = copy.deepcopy(base)
+    sub_call = next(
+        ev["attributes"]
+        for ev in auth_omitted["events"]
+        if ev["event_id"] == "ev_d1_reqapp_sub_call"
+    )
+    del sub_call["authorization_check_id"]
+    for fn in _both_validators():
+        assert fn(auth_omitted, strict_cross_run_completion_refs=strict_refs).passed is True
+
+    # Contrast: PO call with omitted authorization_check_id MUST still reject
+    po_omitted = copy.deepcopy(base)
+    po_call = next(
+        ev["attributes"]
+        for ev in po_omitted["events"]
+        if ev["event_type"] == "tool_call"
+        and ev["attributes"]["tool_name"] == "create_purchase_order"
+    )
+    del po_call["authorization_check_id"]
+    for fn in _both_validators():
+        res_po = fn(po_omitted, strict_cross_run_completion_refs=strict_refs)
+        assert res_po.passed is False
+        assert "ERR_AUTH_CHECK_UNRESOLVED" in res_po.failure_codes
+
+    # Diagnostic 2: linked_retrieval_id omitted on REFERENCE_ONLY search_policy
+    # (SDK record_tool_call_and_result omits when None; both omitted and explicit null currently accepted)
+    ret_omitted = copy.deepcopy(base)
+    pol_res = next(
+        ev["attributes"] for ev in ret_omitted["events"] if ev["event_id"] == "ev_d2_search_res"
+    )
+    del pol_res["linked_retrieval_id"]
+    for fn in _both_validators():
+        assert fn(ret_omitted, strict_cross_run_completion_refs=strict_refs).passed is True

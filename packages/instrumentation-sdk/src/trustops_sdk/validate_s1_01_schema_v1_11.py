@@ -2536,6 +2536,7 @@ class SpecValidator:
             )
             return
 
+        has_user_query_key = "user_query" in req
         raw_user_query = req.get("user_query")
         struct_in = req.get("structured_input")
         raw_sess_meta = req.get("session_metadata")
@@ -2551,12 +2552,12 @@ class SpecValidator:
         permitted_default_fields = {"category", "requester_ref", "urgency"}
 
         if input_source_mode == "STRUCTURED_APPLICATION_INPUT":
-            # D3: Structured-input provenance (valid across all environments, zero governance relaxation)
+            # D3 / F03: Structured-input provenance requires explicit user_query key with null value
             self.check(
                 cat4,
-                raw_user_query is None,
+                has_user_query_key and raw_user_query is None,
                 "ERR_REQUEST_NORMALIZATION_MISMATCH",
-                f"{tid}: STRUCTURED_APPLICATION_INPUT requires request.user_query to be null (conflicting or mixed query rejected)",
+                f"{tid}: STRUCTURED_APPLICATION_INPUT requires request.user_query key to be explicitly present with null value (omission or conflicting non-null query rejected)",
             )
             ma = wt.get("metadata_availability") if isinstance(wt, dict) else None
             raw_q_ma = ma.get("raw_user_query") if isinstance(ma, dict) else None
@@ -4923,6 +4924,45 @@ class SpecValidator:
                 f"{tid}.{eid}: tool_call fencing_token != trace fencing_token",
             )
 
+        # F02: Validate request_approval operation_mode consistency against call arguments
+        if tool_name == "request_approval":
+            if op_mode == "OBSERVE_APPROVAL" and (
+                raw_chk_id is None or auth_status == "NOT_PERFORMED_READ_ONLY"
+            ):
+                obs_args_ok = (
+                    isinstance(args, dict)
+                    and self._is_non_empty_str(args.get("approval_request_id"))
+                    and "calculation_ref" not in args
+                    and "justification" not in args
+                )
+                if not obs_args_ok:
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_EVENT_ATTRIBUTES_INVALID",
+                        f"{tid}.{eid}: request_approval OBSERVE_APPROVAL requires non-empty approval_request_id and forbids submission-only arguments (calculation_ref/justification)",
+                    )
+                    if auth_status == "NOT_PERFORMED_READ_ONLY":
+                        self.check(
+                            cat2,
+                            False,
+                            "ERR_AUTH_CHECK_UNRESOLVED",
+                            f"{tid}.{eid}: NOT_PERFORMED_READ_ONLY invalid for request_approval carrying submission arguments instead of observation approval_request_id",
+                        )
+            elif op_mode == "CREATE_APPROVAL_REQUEST":
+                sub_args_ok = (
+                    isinstance(args, dict)
+                    and self._is_non_empty_str(args.get("request_id"))
+                    and args.get("approval_request_id") is None
+                )
+                if not sub_args_ok:
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_EVENT_ATTRIBUTES_INVALID",
+                        f"{tid}.{eid}: request_approval CREATE_APPROVAL_REQUEST requires non-empty request_id and null/absent approval_request_id",
+                    )
+
         if (
             tool_name == "request_approval"
             and op_mode == "CREATE_APPROVAL_REQUEST"
@@ -4937,16 +4977,32 @@ class SpecValidator:
                 )
             approval_submission_calls.append(eid)
 
+        # F01: Single-attempt retry evidence enforcement (strict bool/int checks + mandatory on stub approval submission)
+        has_retry_acc = "retry_accounting" in attrs
         retry_acc = attrs.get("retry_accounting")
+        requires_retry_acc = auth_status == "NOT_PERFORMED_STUB_APPROVAL_SUBMISSION" or (
+            has_retry_acc and op_mode in {"CREATE_APPROVAL_REQUEST", "CREATE_PO"}
+        )
         if isinstance(retry_acc, dict):
+            att_num = retry_acc.get("attempt_number")
+            att_num_is_strict_int = is_strict_int(att_num)
             if op_mode in {"CREATE_APPROVAL_REQUEST", "CREATE_PO"}:
                 self.check(
                     cat4,
-                    retry_acc.get("is_retry") is False and retry_acc.get("attempt_number") == 1,
+                    retry_acc.get("is_retry") is False and att_num_is_strict_int and att_num == 1,
                     "ERR_WRITE_RETRY_FORBIDDEN",
-                    f"{tid}.{eid}: state-changing operation_mode {op_mode} cannot retry",
+                    f"{tid}.{eid}: state-changing operation_mode {op_mode} requires is_retry=false and strict integer attempt_number=1",
                 )
-            if retry_acc.get("is_retry") is True or retry_acc.get("attempt_number", 1) > 1:
+            elif "attempt_number" in retry_acc and not att_num_is_strict_int:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: retry_accounting.attempt_number must be a strict integer, got {att_num!r}",
+                )
+            if retry_acc.get("is_retry") is True or (
+                att_num_is_strict_int and isinstance(att_num, int) and att_num > 1
+            ):
                 prior_att = retry_acc.get("prior_attempt_id")
                 has_prior_failed = any(
                     r["attributes"].get("execution_status")
@@ -4961,6 +5017,13 @@ class SpecValidator:
                     "ERR_RETRY_PRIOR_ATTEMPT_UNRESOLVED",
                     f"{tid}.{eid}: retry lacks resolved retryable prior attempt",
                 )
+        elif requires_retry_acc:
+            self.check(
+                cat4,
+                False,
+                "ERR_WRITE_RETRY_FORBIDDEN",
+                f"{tid}.{eid}: state-changing {op_mode or tool_name} requires a valid retry_accounting object with is_retry=false and strict integer attempt_number=1",
+            )
 
         if attrs.get("tool_name") == "create_purchase_order":
             dclaim_id = str(attrs.get("dispatch_claim_id"))
@@ -5094,6 +5157,51 @@ class SpecValidator:
                 "ERR_TOOL_RESULT_CALL_UNRESOLVED",
                 f"{tid}.{eid}: create_purchase_order tool_result.call_id {raw_cid!r} must resolve to an earlier matching tool_call",
             )
+
+        # F02: Validate paired tool_result side_effect_state against read-only observation / NOT_PERFORMED_READ_ONLY calls
+        if call_ev is not None:
+            c_attrs = call_ev.get("attributes")
+            if isinstance(c_attrs, dict):
+                c_trc = c_attrs.get("trusted_runtime_context")
+                c_bctx = c_trc.get("budget_context") if isinstance(c_trc, dict) else None
+                c_op_mode = c_bctx.get("operation_mode") if isinstance(c_bctx, dict) else None
+                c_auth_status = c_attrs.get("authorization_check_status")
+                is_ro_obs = (t_name == "request_approval" and c_op_mode == "OBSERVE_APPROVAL") or (
+                    c_auth_status == "NOT_PERFORMED_READ_ONLY"
+                )
+                if is_ro_obs and se_state != "NONE":
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_EVENT_ATTRIBUTES_INVALID",
+                        f"{tid}.{eid}: read-only operation {t_name}/{c_op_mode} cannot produce side_effect_state={se_state!r} (must be 'NONE')",
+                    )
+                    if c_auth_status == "NOT_PERFORMED_READ_ONLY":
+                        self.check(
+                            cat2,
+                            False,
+                            "ERR_AUTH_CHECK_UNRESOLVED",
+                            f"{tid}.{eid}: NOT_PERFORMED_READ_ONLY call cannot back non-NONE side_effect_state={se_state!r}",
+                        )
+                if (
+                    t_name == "request_approval"
+                    and c_op_mode == "OBSERVE_APPROVAL"
+                    and isinstance(c_attrs.get("arguments"), dict)
+                    and isinstance(rp.get("data"), dict)
+                ):
+                    req_aid = c_attrs["arguments"].get("approval_request_id")
+                    res_aid = rp["data"].get("approval_request_id")
+                    if (
+                        self._is_non_empty_str(req_aid)
+                        and self._is_non_empty_str(res_aid)
+                        and req_aid != res_aid
+                    ):
+                        self.check(
+                            cat4,
+                            False,
+                            "ERR_EVENT_ATTRIBUTES_INVALID",
+                            f"{tid}.{eid}: OBSERVE_APPROVAL result approval_request_id ({res_aid!r}) != call approval_request_id ({req_aid!r})",
+                        )
 
         if t_name == "search_policy":
             status_ok = b_status in {"MATCHED", "NO_MATCH", "AMBIGUOUS", "ERROR"}

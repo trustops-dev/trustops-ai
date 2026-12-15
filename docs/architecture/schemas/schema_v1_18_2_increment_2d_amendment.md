@@ -25,8 +25,10 @@
    - Synthetic `STUB_CONTRACT_TEST` scope requires `environment in {"dev", "test", "ci"}`, zero `ONLINE_PRE_TOOL` `policy_check` events, **and** explicit synthetic evidence in the trace: either a `STUB_CONTRACT_TEST` `policy_check`, or (for early-halt pre-PO traces with zero `policy_check` events) an explicit synthetic `approval.trusted_source.verification_method == "STUB_UNVERIFIED"` or an explicit `metadata_availability` declaration (`APPROVAL_METADATA_AVAILABILITY_KEYS` with an unavailable status and non-empty reason, or `metadata_availability["non_po_policy_check"]` / `metadata_availability["search_policy_full_content"]` with `status in {"UNAVAILABLE_IN_STUB_CONTRACT_TEST", "UNAVAILABLE_SYNTHETIC_FIXTURE"}` and a non-empty reason).
    - Environment eligibility (`environment == "test"`) and absence of operative checks **alone** are insufficient to establish synthetic classification and fail closed.
    - Any `"NOT_PERFORMED_*"` status under `ONLINE_PRE_TOOL`, in a mixed-mode trace, or in `"staging"` / `"prod"` fails closed with `ERR_POLICY_CHECK_MODE_INVALID` and `ERR_AUTH_CHECK_UNRESOLVED` in both strict and default profiles.
-2. **Observation vs. Submission Separation:** `request_approval` with `operation_mode == "OBSERVE_APPROVAL"` rejects `"NOT_PERFORMED_STUB_APPROVAL_SUBMISSION"`, and `operation_mode == "CREATE_APPROVAL_REQUEST"` rejects `"NOT_PERFORMED_READ_ONLY"` (`ERR_AUTH_CHECK_UNRESOLVED`).
-3. **No Dispatch Claim & No Automatic Retry for Approval Submission:** `CREATE_APPROVAL_REQUEST` enforces `dispatch_claim_id == null`, `dispatch_claim_consumption_ref == null` (`ERR_CLAIM_CONSUMPTION_RECORD_INVALID`), `is_retry == false` / `attempt_number == 1`, and at most one submission per trace (`ERR_WRITE_RETRY_FORBIDDEN`).
+2. **Observation vs. Submission Consistency (F02):**
+   - `request_approval` with `operation_mode == "OBSERVE_APPROVAL"` rejects `"NOT_PERFORMED_STUB_APPROVAL_SUBMISSION"`, requires a non-empty `arguments.approval_request_id`, forbids submission-only arguments (`calculation_ref`, `justification`), and requires its paired `tool_result` to carry `side_effect_state == "NONE"` (with matching `approval_request_id` when present). Any `"NOT_PERFORMED_READ_ONLY"` call whose paired `tool_result` carries `side_effect_state != "NONE"` fails closed (`ERR_EVENT_ATTRIBUTES_INVALID` / `ERR_AUTH_CHECK_UNRESOLVED`).
+   - `request_approval` with `operation_mode == "CREATE_APPROVAL_REQUEST"` rejects `"NOT_PERFORMED_READ_ONLY"`, requires a non-empty `arguments.request_id`, and forbids a non-null `arguments.approval_request_id` (`ERR_EVENT_ATTRIBUTES_INVALID`).
+3. **Mandatory Single-Attempt Retry Evidence & No Dispatch Claim for Approval Submission (F01):** `CREATE_APPROVAL_REQUEST` enforces `dispatch_claim_id == null`, `dispatch_claim_consumption_ref == null` (`ERR_CLAIM_CONSUMPTION_RECORD_INVALID`), at most one submission per trace, and — on the Week 3 `STUB_CONTRACT_TEST` / `NOT_PERFORMED_STUB_APPROVAL_SUBMISSION` path (and whenever `retry_accounting` is explicitly provided on `CREATE_APPROVAL_REQUEST` / `CREATE_PO`) — a mandatory `retry_accounting` dict with `is_retry` strictly Boolean `false` and `attempt_number` strictly integer `1` (omission, `null`, non-dict, or Boolean `true` fails closed with `ERR_WRITE_RETRY_FORBIDDEN`).
 4. **Submission Never Constitutes Approval Evidence:** `authorization_snapshot.approval_evidence_ref.approval_event_id` must resolve strictly to an `event_type == "approval"` event with `approval_status == "APPROVED"` — never to a `request_approval` `CREATE_APPROVAL_REQUEST` `tool_call` or `tool_result` (`ERR_APPROVAL_EVIDENCE_MISMATCH` / `ERR_PO_BINDING_FAILED`).
 5. **Unperformed Check Is Neither `ALLOW` Nor a Policy Violation:** A valid unperformed non-PO call never injects an entry into `checks_by_id`, never satisfies `ALLOW`-requiring transitions or PO bindings, and never triggers policy-violation failures.
 6. **Performed Checks Retain Actual Results & Classification:** Any non-null `authorization_check_id` must resolve to a unique preceding `policy_check` (`ERR_AUTH_CHECK_UNRESOLVED` / `ERR_AUTH_CHECK_REUSED`), preserves its actual `check_mode` / `action_verdict` / `evaluated_policies[]`, and rejects any `"NOT_PERFORMED_*"` status (`ERR_AUTH_CHECK_UNRESOLVED`).
@@ -66,7 +68,7 @@
 `STRUCTURED_APPLICATION_INPUT` is a legitimate input provenance mode across **all environments** (`dev`, `test`, `ci`, `staging`, `prod`) and both `STUB_CONTRACT_TEST` and `ONLINE_PRE_TOOL` without relaxing any governance or authorization requirement. Legacy traces omitting `input_source_mode` default to `"NATURAL_LANGUAGE_QUERY"`, keeping all 113 frozen baseline regression cases (`2,788` assertions) intact.
 
 ### 3.2 Canonical Fields & Validation Rules
-- `request.user_query`: **`null`** (mandatory `null` when `input_source_mode == "STRUCTURED_APPLICATION_INPUT"`).
+- `request.user_query`: **mandatory explicit key with `null` value** (`"user_query" in request and request["user_query"] is None`) when `input_source_mode == "STRUCTURED_APPLICATION_INPUT"`. Omitting the `user_query` key entirely or supplying a non-null value fails closed with `ERR_REQUEST_NORMALIZATION_MISMATCH` (F03).
 - `metadata_availability["raw_user_query"]`: mandatory `{"status": "NOT_APPLICABLE_STRUCTURED_INPUT", "reason": "<non-empty>"}` (`ERR_METADATA_AVAILABILITY_MISSING`).
 - `request.normalization_provenance`:
   - `normalizer_version`: non-empty string.
@@ -90,7 +92,17 @@
 
 ---
 
-## 4. Scope, Package & Ownership Boundaries
+## 4. Explicit-Null vs. Omission Semantics (Field-Presence Matrix)
+
+| Field | Status | Current Validator (`v1.13.0`) & SDK (`0.5.1`) Behavior |
+| :--- | :--- | :--- |
+| `request.user_query` (in `STRUCTURED_APPLICATION_INPUT`) | **Confirmed (F03 Enforced)** | Key **must be explicitly present** with value `null`. Omission and non-null values both reject (`ERR_REQUEST_NORMALIZATION_MISMATCH`). SDK `build_structured_input_request(...)` always emits `"user_query": null`. |
+| `tool_call.attributes.authorization_check_id` (on unperformed non-PO calls) | **Diagnostic — Pending Joint Confirmation** | SDK emitters (`record_tool_call`, `record_tool_call_and_result`) always emit explicit `"authorization_check_id": null`. Validator `v1.13.0` currently treats key omission equivalently to `null` (still requiring valid `NOT_PERFORMED_*` status and rejecting PO calls and silent omission without status). Schema owner recommends confirming explicit key presence (`"authorization_check_id": null`) in a joint disposition before tightening. |
+| `tool_result.attributes.linked_retrieval_id` (on `REFERENCE_ONLY` `search_policy`) | **Diagnostic — Pending Joint Confirmation** | SDK emitters (`record_tool_call_and_result`, `record_tool_result`) omit `"linked_retrieval_id"` when `None`, while explicit `"linked_retrieval_id": null` is also permitted. Validator `v1.13.0` enforces `attrs.get("linked_retrieval_id") is None` (rejecting any non-null value while permitting omitted or explicit `null`). Schema owner recommends retaining omitted-or-explicit-`null` parity with `updated_schemas_v18.md`, unless joint owners request mandatory explicit `null` on `search_policy` (which would also update `record_tool_call_and_result` / `record_tool_result`). |
+
+---
+
+## 5. Scope, Package & Ownership Boundaries
 - **`packages/contracts`:** **Not modified** in this revision (confirmed).
 - **`packages/governance-engine` and B3-hashed governance documents (`docs/architecture/governance/`):** **Preserved untouched.**
 - **PostgreSQL 17 Migrations (`migrations/001_core.sql`, `migrations/002_approval_not_required_and_status_alignment.sql`):** **No migration required**; wire `schema_version: "1.18.0-draft"` and JSONB storage remain fully compatible.
