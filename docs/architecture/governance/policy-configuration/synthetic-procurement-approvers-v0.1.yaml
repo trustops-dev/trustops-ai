@@ -1,0 +1,20 @@
+# Governance configuration: synthetic procurement approver directory.
+#
+# STATUS: PROPOSED (evidence-source-records.md, section 4). SYNTHETIC DATA ONLY.
+#   runtime_enabled stays false and the acceptance fields stay null, so this directory cannot
+#   support an ALLOW. Enabling it would not enable the policy set (OD-03): the two have
+#   separate acceptance records.
+#
+# Levels are matched exactly. The policy set says "manager"; the trace fixtures say
+# "MANAGER_L1". Nothing is translated until the platform owner confirms the mapping.
+directory:
+  id: synthetic-procurement-approvers
+  version: "0.1"
+  runtime_enabled: false
+  accepted_by: null
+  accepted_at: null
+  acceptance_evidence: null
+approvers:
+  - {approver_ref: APPROVER-001, approval_levels: [manager]}
+  - {approver_ref: APPROVER-002, approval_levels: [manager]}
+  - {approver_ref: ACTOR-003, approval_levels: []}

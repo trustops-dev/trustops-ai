@@ -4,8 +4,13 @@ The caller must treat that error as "no verdict, nothing dispatched" (truth tabl
 ``where`` is the dotted location of the parent object; the input root is the empty text.
 """
 
+import re
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import Any
+
+# Decimal alone also accepts "6_000", " 6000 ", "+6000" and "6e3".
+PLAIN_DECIMAL = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?")
 
 
 class InvalidCheckInput(ValueError):
@@ -63,6 +68,14 @@ def positive_number(parent: Mapping[str, Any], key: str, where: str) -> int:
     value = whole_number(parent, key, where)
     if value < 1:
         raise InvalidCheckInput(f"{_name(where, key)}: must be at least 1")
+    return value
+
+
+def decimal_text(parent: Mapping[str, Any], key: str, where: str) -> str:
+    """A positive amount written as plain decimal text. A number is refused, so no float gets in."""
+    value = text(parent, key, where)
+    if PLAIN_DECIMAL.fullmatch(value) is None or Decimal(value) <= 0:
+        raise InvalidCheckInput(f"{_name(where, key)}: must be a positive decimal such as 16000.00")
     return value
 
 
