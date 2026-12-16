@@ -4963,7 +4963,14 @@ class SpecValidator:
                                         else None
                                     )
                                 op_matches = (
-                                    op_mode is None or cand_op is None or cand_op == op_mode
+                                    op_mode is None
+                                    or cand_op is None
+                                    or cand_op == op_mode
+                                    or (
+                                        tool_name in NON_PO_READ_ONLY_TOOLS
+                                        and op_mode in NON_PO_READ_ONLY_OPERATION_MODES
+                                        and cand_op in NON_PO_READ_ONLY_OPERATION_MODES
+                                    )
                                 )
                                 snap_root = (
                                     snap_cand.get("root_request_id")
@@ -5103,27 +5110,40 @@ class SpecValidator:
                 f"{tid}.{eid}: incompatible operation_mode={op_mode!r} for tool_name={tool_name!r}",
             )
 
-        # F02 & G4: Validate request_approval operation_mode consistency against call arguments.
-        # Per procurement-tool-contracts.md §4, both submission and observation require active request_id
-        # and nonblank justification; observation requires existing approval_request_id, while calculation_ref
-        # remains in trusted_runtime_context.
+        # F02 & G4: Validate request_approval operation_mode consistency against call arguments
+        # independently of whether authorization was performed (raw_chk_id present or null).
+        # Per procurement-tool-contracts.md §4, both submission and observation require active request_id,
+        # nonblank justification, and keep calculation_ref in trusted_runtime_context; observation also
+        # requires existing approval_request_id (with a single narrow legacy non-strict MANUAL_FIXTURE
+        # POS-17 retry-accounting exception for approval_request_id only).
         if tool_name == "request_approval":
             wt_req_obj = wt.get("request")
             expected_req_id = wt_req_obj.get("request_id") if isinstance(wt_req_obj, dict) else None
-            if op_mode == "OBSERVE_APPROVAL" and (
-                raw_chk_id is None or auth_status == "NOT_PERFORMED_READ_ONLY"
-            ):
-                req_id_ok = self._is_non_empty_str(args.get("request_id")) and (
+            req_id_ok = (
+                isinstance(args, dict)
+                and self._is_non_empty_str(args.get("request_id"))
+                and (
                     not self._is_non_empty_str(expected_req_id)
                     or args.get("request_id") == expected_req_id
                 )
-                obs_args_ok = (
-                    isinstance(args, dict)
-                    and req_id_ok
-                    and self._is_non_empty_str(args.get("justification"))
-                    and self._is_non_empty_str(args.get("approval_request_id"))
-                    and "calculation_ref" not in args
+            )
+            just_ok = isinstance(args, dict) and self._is_non_empty_str(args.get("justification"))
+            calc_trusted_only = isinstance(args, dict) and "calculation_ref" not in args
+            if op_mode == "OBSERVE_APPROVAL":
+                is_legacy_pos17_obs = (
+                    not self.strict_cross_run_completion_refs
+                    and raw_chk_id is not None
+                    and not has_auth_status
+                    and wt.get("ingestion_mode") == "MANUAL_FIXTURE"
+                    and not self._is_stub_contract_test_trace(wt)
+                    and isinstance(attrs.get("retry_accounting"), dict)
+                    and attrs["retry_accounting"].get("is_retry") is True
                 )
+                obs_aid_ok = is_legacy_pos17_obs or (
+                    isinstance(args, dict)
+                    and self._is_non_empty_str(args.get("approval_request_id"))
+                )
+                obs_args_ok = req_id_ok and just_ok and obs_aid_ok and calc_trusted_only
                 if not obs_args_ok:
                     self.check(
                         cat4,
@@ -5139,22 +5159,12 @@ class SpecValidator:
                             f"{tid}.{eid}: NOT_PERFORMED_READ_ONLY invalid for request_approval lacking valid observation arguments",
                         )
             elif op_mode == "CREATE_APPROVAL_REQUEST":
-                req_id_ok_sub = self._is_non_empty_str(args.get("request_id")) and (
-                    raw_chk_id is not None
-                    or not self._is_non_empty_str(expected_req_id)
-                    or args.get("request_id") == expected_req_id
-                )
                 sub_args_ok = (
-                    isinstance(args, dict)
-                    and req_id_ok_sub
+                    req_id_ok
+                    and just_ok
+                    and isinstance(args, dict)
                     and args.get("approval_request_id") is None
-                    and (
-                        raw_chk_id is not None
-                        or (
-                            self._is_non_empty_str(args.get("justification"))
-                            and "calculation_ref" not in args
-                        )
-                    )
+                    and calc_trusted_only
                 )
                 if not sub_args_ok:
                     self.check(

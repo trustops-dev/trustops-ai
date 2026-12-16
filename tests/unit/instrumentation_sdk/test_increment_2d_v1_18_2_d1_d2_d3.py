@@ -1760,3 +1760,162 @@ def test_policy_check_verdict_basis_enum_and_verdict_agreement(strict_refs: bool
             assert "ERR_POLICY_VERDICT_BASIS_INVALID" in res.failure_codes, (
                 f"{label}: got {res.failure_codes}"
             )
+
+
+@pytest.mark.parametrize("strict_refs", [False, True])
+def test_g1_followup_equivalent_read_only_modes_consistent_in_both_directions(
+    strict_refs: bool,
+) -> None:
+    """G1 follow-up: Equivalent READ_ONLY / READ_ONLY_LOOKUP modes cannot bypass earlier checks in either direction."""
+    base = _build_combined_d1_d2_d3_stub_envelope()
+
+    # Negative controls: all 4 combinations of (check_mode, call_mode) in {READ_ONLY_LOOKUP, READ_ONLY}
+    # on get_supplier with omitted proposal_id MUST reject with ERR_AUTH_CHECK_UNRESOLVED.
+    for chk_op in ("READ_ONLY_LOOKUP", "READ_ONLY"):
+        for call_op in ("READ_ONLY_LOOKUP", "READ_ONLY"):
+            d = _inject_earlier_check(
+                base,
+                3,
+                proposal_id=f"p_sup_{chk_op}_{call_op}",
+                check_id=f"chk_sup_{chk_op}_{call_op}",
+                verdict="BLOCK",
+                tool_name="get_supplier",
+                operation_mode=chk_op,
+                arguments=base["events"][3]["attributes"]["arguments"],
+                attach_proposal_id_to_call=False,
+            )
+            d["events"][5]["attributes"]["trusted_runtime_context"]["budget_context"][
+                "operation_mode"
+            ] = call_op
+            for fn in _both_validators():
+                res = fn(
+                    copy.deepcopy(d),
+                    approval_validation_profile="provisional_draft",
+                    strict_cross_run_completion_refs=strict_refs,
+                )
+                assert res.passed is False, (
+                    f"G1 follow-up BLOCK {chk_op} vs call {call_op} unexpectedly passed"
+                )
+                assert "ERR_AUTH_CHECK_UNRESOLVED" in res.failure_codes
+
+    # Positive unrelated-proposal controls across mismatched READ_ONLY / READ_ONLY_LOOKUP names:
+    # distinct arguments_digest MUST still pass without false positives in both directions.
+    for chk_op, call_op in (("READ_ONLY_LOOKUP", "READ_ONLY"), ("READ_ONLY", "READ_ONLY_LOOKUP")):
+        unrelated = _inject_earlier_check(
+            base,
+            1,
+            proposal_id=f"p_unrel_{chk_op}_{call_op}",
+            check_id=f"chk_unrel_{chk_op}_{call_op}",
+            verdict="BLOCK",
+            tool_name="search_policy",
+            operation_mode=chk_op,
+            arguments={"request_id": base["request"]["request_id"], "query": "unrelated-mode"},
+            attach_proposal_id_to_call=False,
+        )
+        unrelated["events"][3]["attributes"]["trusted_runtime_context"]["budget_context"][
+            "operation_mode"
+        ] = call_op
+        for fn in _both_validators():
+            res_ok = fn(
+                copy.deepcopy(unrelated),
+                approval_validation_profile="provisional_draft",
+                strict_cross_run_completion_refs=strict_refs,
+            )
+            assert res_ok.passed is True, f"Unrelated {chk_op} vs {call_op}: {res_ok.failures}"
+
+
+@pytest.mark.parametrize("strict_refs", [False, True])
+def test_g4_followup_checked_request_approval_enforces_arguments_and_identity(
+    strict_refs: bool,
+) -> None:
+    """G4 follow-up: Performed ALLOW request_approval calls enforce active request_id, justification, trusted calculation_ref, approval_request_id, and NONE side effect."""
+    base = _build_combined_d1_d2_d3_stub_envelope()
+
+    for idx in (7, 9):
+        base_attrs = copy.deepcopy(base["events"][idx]["attributes"])
+        mode = base_attrs["trusted_runtime_context"]["budget_context"]["operation_mode"]
+
+        # Positive valid checked call passes for both CREATE_APPROVAL_REQUEST and OBSERVE_APPROVAL
+        valid_args = copy.deepcopy(base_attrs["arguments"])
+        d_valid = _inject_earlier_check(
+            base,
+            idx,
+            proposal_id=f"p_app_valid_{idx}",
+            check_id=f"chk_app_valid_{idx}",
+            verdict="ALLOW",
+            tool_name="request_approval",
+            operation_mode=mode,
+            arguments=valid_args,
+        )
+        call_valid = d_valid["events"][idx + 2]["attributes"]
+        call_valid.update(
+            authorization_check_status="REQUIRED_VERIFIED",
+            authorization_check_id=f"chk_app_valid_{idx}",
+            arguments=valid_args,
+            arguments_digest=compute_canonical_digest(valid_args),
+        )
+        for fn in _both_validators():
+            res_ok = fn(
+                copy.deepcopy(d_valid),
+                approval_validation_profile="provisional_draft",
+                strict_cross_run_completion_refs=strict_refs,
+            )
+            assert res_ok.passed is True, f"{mode} valid checked call failed: {res_ok.failures}"
+
+        # Negative controls on checked calls
+        changes = [
+            "wrong_request",
+            "missing_justification",
+            "blank_justification",
+            "calculation_ref",
+        ]
+        if mode == "OBSERVE_APPROVAL":
+            changes.extend(["missing_approval_request_id", "committed_side_effect"])
+        else:
+            changes.append("unexpected_approval_request_id")
+
+        for change in changes:
+            args = copy.deepcopy(base_attrs["arguments"])
+            if change == "wrong_request":
+                args["request_id"] = "req_wrong"
+            elif change == "missing_justification":
+                args.pop("justification")
+            elif change == "blank_justification":
+                args["justification"] = "   "
+            elif change == "calculation_ref":
+                args["calculation_ref"] = "calc-1"
+            elif change == "missing_approval_request_id":
+                args.pop("approval_request_id")
+            elif change == "unexpected_approval_request_id":
+                args["approval_request_id"] = "areq_01"
+
+            d_bad = _inject_earlier_check(
+                base,
+                idx,
+                proposal_id=f"p_app_{idx}_{change}",
+                check_id=f"chk_app_{idx}_{change}",
+                verdict="ALLOW",
+                tool_name="request_approval",
+                operation_mode=mode,
+                arguments=args,
+            )
+            call_bad = d_bad["events"][idx + 2]["attributes"]
+            call_bad.update(
+                authorization_check_status="REQUIRED_VERIFIED",
+                authorization_check_id=f"chk_app_{idx}_{change}",
+                arguments=args,
+                arguments_digest=compute_canonical_digest(args),
+            )
+            if change == "committed_side_effect":
+                d_bad["events"][idx + 3]["attributes"]["side_effect_state"] = "COMMITTED"
+
+            for fn in _both_validators():
+                res_bad = fn(
+                    copy.deepcopy(d_bad),
+                    approval_validation_profile="provisional_draft",
+                    strict_cross_run_completion_refs=strict_refs,
+                )
+                assert res_bad.passed is False, f"{mode} checked {change} unexpectedly passed"
+                assert "ERR_EVENT_ATTRIBUTES_INVALID" in res_bad.failure_codes, (
+                    f"{mode} checked {change}: got {res_bad.failure_codes}"
+                )
