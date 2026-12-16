@@ -248,6 +248,10 @@ NON_PO_READ_ONLY_TOOLS = {
     "get_supplier",
     "calculate_approval_level",
 }
+NON_PO_READ_ONLY_OPERATION_MODES = {
+    "READ_ONLY",
+    "READ_ONLY_LOOKUP",
+}
 POLICY_RESULT_DETAIL_LEVELS_ENUM = {
     "FULL",
     "REFERENCE_ONLY",
@@ -260,10 +264,14 @@ EARLY_HALT_EXPLICIT_STUB_STATUSES = {
     "UNAVAILABLE_IN_STUB_CONTRACT_TEST",
     "UNAVAILABLE_SYNTHETIC_FIXTURE",
 }
+AFFIRMATIVE_STUB_METADATA_STATUSES = {
+    "UNAVAILABLE_IN_STUB_CONTRACT_TEST",
+    "UNAVAILABLE_SYNTHETIC_FIXTURE",
+    "STUB_UNVERIFIED",
+}
 REFERENCE_ONLY_METADATA_STATUSES = {
     "UNAVAILABLE_IN_STUB_CONTRACT_TEST",
     "UNAVAILABLE_SYNTHETIC_FIXTURE",
-    "UNAVAILABLE_FROM_SOURCE",
 }
 INPUT_SOURCE_MODES_ENUM = {
     "NATURAL_LANGUAGE_QUERY",
@@ -279,7 +287,7 @@ RAW_USER_QUERY_UNAVAILABLE_STATUSES = {
 }
 ADMITTED_PLAIN_DECIMAL_RE = re.compile(r"\A(?:0|[1-9][0-9]*)(?:\.[0-9]{1,2})?\Z")
 UNSAFE_SOURCE_REF_RE = re.compile(
-    r"(?i)(?:[a-z]:\\|\\\\|/(?:users|home|etc|var|tmp|opt|root)/|\.\.|bearer\s+\S+|(?:api[_-]?key|password|secret|token|authorization)\s*[:=])"
+    r"(?i)(?:\A[\\/]|(?:\A~[\\/])|[a-z]:[\\/]|\\\\|\bfile:|://|\.\.|bearer\s+\S+|(?:api[_-]?key|password|secret|token|authorization)\s*[:=])"
 )
 
 RETRIEVAL_EXECUTION_STATUSES = {
@@ -869,9 +877,10 @@ class SpecValidator:
         if not policy_modes:
             ma = wt.get("metadata_availability")
             if isinstance(ma, dict):
+                # G2: Require affirmative synthetic stub status; generic UNAVAILABLE_FROM_SOURCE never establishes stub scope
                 if any(
                     isinstance(ma.get(k), dict)
-                    and ma[k].get("status") in UNAVAILABLE_METADATA_STATUSES_ENUM
+                    and ma[k].get("status") in AFFIRMATIVE_STUB_METADATA_STATUSES
                     and self._is_non_empty_str(ma[k].get("reason"))
                     for k in APPROVAL_METADATA_AVAILABILITY_KEYS
                 ):
@@ -4791,12 +4800,13 @@ class SpecValidator:
         b_ctx = trc.get("budget_context", {}) if isinstance(trc, dict) else {}
         op_mode = b_ctx.get("operation_mode") if isinstance(b_ctx, dict) else None
 
+        has_auth_check_id_key = "authorization_check_id" in attrs
         raw_chk_id = attrs.get("authorization_check_id")
         has_auth_status = "authorization_check_status" in attrs
         auth_status = attrs.get("authorization_check_status")
 
         if raw_chk_id is None:
-            # D1: Nullable authorization_check_id path (strictly gated to STUB_CONTRACT_TEST non-PO calls)
+            # D1: Explicit null authorization_check_id path (strictly gated to STUB_CONTRACT_TEST non-PO calls)
             trace_is_stub = self._is_stub_contract_test_trace(wt)
             is_po_call = (
                 tool_name == "create_purchase_order"
@@ -4814,6 +4824,13 @@ class SpecValidator:
                     False,
                     "ERR_AUTH_CHECK_UNRESOLVED",
                     f"{tid}.{eid}: create_purchase_order / CREATE_PO / dispatch_claim tool_call requires non-null authorization_check_id",
+                )
+            elif not has_auth_check_id_key:
+                self.check(
+                    cat2,
+                    False,
+                    "ERR_AUTH_CHECK_UNRESOLVED",
+                    f"{tid}.{eid}: unperformed tool_call requires explicit 'authorization_check_id': null (key omission rejected)",
                 )
             elif not status_valid_unperformed:
                 self.check(
@@ -4837,9 +4854,10 @@ class SpecValidator:
                         f"{tid}.{eid}: unresolved authorization_check_id None outside STUB_CONTRACT_TEST",
                     )
                 elif auth_status == "NOT_PERFORMED_READ_ONLY":
-                    ro_ok = tool_name in NON_PO_READ_ONLY_TOOLS or (
-                        tool_name == "request_approval" and op_mode == "OBSERVE_APPROVAL"
-                    )
+                    ro_ok = (
+                        tool_name in NON_PO_READ_ONLY_TOOLS
+                        and op_mode in NON_PO_READ_ONLY_OPERATION_MODES
+                    ) or (tool_name == "request_approval" and op_mode == "OBSERVE_APPROVAL")
                     self.check(
                         cat2,
                         ro_ok,
@@ -4856,6 +4874,131 @@ class SpecValidator:
                         "ERR_AUTH_CHECK_UNRESOLVED",
                         f"{tid}.{eid}: NOT_PERFORMED_STUB_APPROVAL_SUBMISSION requires tool_name='request_approval' with operation_mode='CREATE_APPROVAL_REQUEST' (got {tool_name!r}/{op_mode!r})",
                     )
+
+                # G1: Reject either NOT_PERFORMED_* status when an earlier policy_check belongs to this call
+                # (by proposal_id or trusted binding evidence / ambiguous unconsumed link), regardless of verdict.
+                if trace_is_stub:
+                    call_seq = seq_by_id.get(eid, 10**9) if seq_by_id is not None else 10**9
+                    call_prop_id = attrs.get("proposal_id")
+                    call_args_dig = attrs.get("arguments_digest")
+                    wt_req = wt.get("request")
+                    call_req_id = wt_req.get("request_id") if isinstance(wt_req, dict) else None
+                    call_req_rev = (
+                        wt_req.get("request_revision") if isinstance(wt_req, dict) else None
+                    )
+                    for cid_cand, chev_cand in checks_by_id.items():
+                        if (
+                            seq_by_id is not None
+                            and seq_by_id.get(chev_cand.get("event_id", ""), 10**9) >= call_seq
+                        ):
+                            continue
+                        c_attrs_cand = chev_cand.get("attributes")
+                        if not isinstance(c_attrs_cand, dict):
+                            continue
+                        snap_cand = c_attrs_cand.get("authorization_snapshot")
+                        target_prop_cand = c_attrs_cand.get("target_proposal_id")
+                        snap_prop_cand = (
+                            snap_cand.get("proposal_id") if isinstance(snap_cand, dict) else None
+                        )
+                        direct_prop_match = self._is_non_empty_str(call_prop_id) and (
+                            call_prop_id == target_prop_cand or call_prop_id == snap_prop_cand
+                        )
+                        binding_or_ambiguous_match = False
+                        if cid_cand not in used_auth_checks:
+                            prop_ev_cand = (
+                                proposals_by_id.get(target_prop_cand)
+                                if self._is_non_empty_str(target_prop_cand)
+                                else None
+                            )
+                            prop_attrs_cand = (
+                                prop_ev_cand.get("attributes")
+                                if isinstance(prop_ev_cand, dict)
+                                else None
+                            )
+                            cand_tool = (
+                                snap_cand.get("tool_name") if isinstance(snap_cand, dict) else None
+                            )
+                            if cand_tool is None and isinstance(prop_attrs_cand, dict):
+                                cand_tool = prop_attrs_cand.get("known_tool_name")
+                            if cand_tool == tool_name:
+                                cand_op = (
+                                    snap_cand.get("operation_mode")
+                                    if isinstance(snap_cand, dict)
+                                    else None
+                                )
+                                if cand_op is None and isinstance(prop_attrs_cand, dict):
+                                    p_trc_cand = prop_attrs_cand.get("trusted_runtime_context")
+                                    p_bctx_cand = (
+                                        p_trc_cand.get("budget_context")
+                                        if isinstance(p_trc_cand, dict)
+                                        else None
+                                    )
+                                    cand_op = (
+                                        p_bctx_cand.get("operation_mode")
+                                        if isinstance(p_bctx_cand, dict)
+                                        else None
+                                    )
+                                op_matches = (
+                                    op_mode is None or cand_op is None or cand_op == op_mode
+                                )
+                                snap_root = (
+                                    snap_cand.get("root_request_id")
+                                    if isinstance(snap_cand, dict)
+                                    else None
+                                )
+                                snap_rev = (
+                                    snap_cand.get("request_revision")
+                                    if isinstance(snap_cand, dict)
+                                    else None
+                                )
+                                req_matches = (
+                                    not self._is_non_empty_str(call_req_id)
+                                    or not self._is_non_empty_str(snap_root)
+                                    or snap_root == call_req_id
+                                ) and (
+                                    not self._is_non_empty_str(call_req_rev)
+                                    or not self._is_non_empty_str(snap_rev)
+                                    or snap_rev == call_req_rev
+                                )
+                                snap_dig = (
+                                    snap_cand.get("arguments_digest")
+                                    if isinstance(snap_cand, dict)
+                                    else None
+                                )
+                                prop_dig = None
+                                if (
+                                    not self._is_non_empty_str(snap_dig)
+                                    and isinstance(prop_attrs_cand, dict)
+                                    and isinstance(prop_attrs_cand.get("proposed_arguments"), dict)
+                                    and validate_canonical_json_domain(
+                                        prop_attrs_cand["proposed_arguments"], allow_floats=False
+                                    )
+                                ):
+                                    prop_dig = compute_arguments_digest(
+                                        prop_attrs_cand["proposed_arguments"]
+                                    )
+                                if op_matches and req_matches:
+                                    if (
+                                        self._is_non_empty_str(snap_dig)
+                                        and snap_dig == call_args_dig
+                                    ) or (
+                                        self._is_non_empty_str(prop_dig)
+                                        and prop_dig == call_args_dig
+                                    ):
+                                        binding_or_ambiguous_match = True
+                                    elif (
+                                        not self._is_non_empty_str(snap_dig)
+                                        or not self._is_non_empty_str(call_args_dig)
+                                    ) and not self._is_non_empty_str(call_prop_id):
+                                        binding_or_ambiguous_match = True
+                        if direct_prop_match or binding_or_ambiguous_match:
+                            self.check(
+                                cat2,
+                                False,
+                                "ERR_AUTH_CHECK_UNRESOLVED",
+                                f"{tid}.{eid}: unperformed authorization_check_status={auth_status!r} cannot hide earlier performed policy_check {cid_cand!r} (verdict={c_attrs_cand.get('action_verdict')!r})",
+                            )
+                            break
             chk_id = "None"
         else:
             if has_auth_status and auth_status != "REQUIRED_VERIFIED":
@@ -4924,43 +5067,77 @@ class SpecValidator:
                 f"{tid}.{eid}: tool_call fencing_token != trace fencing_token",
             )
 
-        # F02: Validate request_approval operation_mode consistency against call arguments
+        # Tool-vs-operation_mode consistency (reject incompatible modes such as CREATE_APPROVAL_REQUEST on get_supplier)
+        if (
+            op_mode in {"CREATE_APPROVAL_REQUEST", "OBSERVE_APPROVAL"}
+            and tool_name != "request_approval"
+        ) or (op_mode == "CREATE_PO" and tool_name != "create_purchase_order"):
+            self.check(
+                cat4,
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}.{eid}: incompatible operation_mode={op_mode!r} for tool_name={tool_name!r}",
+            )
+
+        # F02 & G4: Validate request_approval operation_mode consistency against call arguments.
+        # Per procurement-tool-contracts.md §4, both submission and observation require active request_id
+        # and nonblank justification; observation requires existing approval_request_id, while calculation_ref
+        # remains in trusted_runtime_context.
         if tool_name == "request_approval":
+            wt_req_obj = wt.get("request")
+            expected_req_id = wt_req_obj.get("request_id") if isinstance(wt_req_obj, dict) else None
             if op_mode == "OBSERVE_APPROVAL" and (
                 raw_chk_id is None or auth_status == "NOT_PERFORMED_READ_ONLY"
             ):
+                req_id_ok = self._is_non_empty_str(args.get("request_id")) and (
+                    not self._is_non_empty_str(expected_req_id)
+                    or args.get("request_id") == expected_req_id
+                )
                 obs_args_ok = (
                     isinstance(args, dict)
+                    and req_id_ok
+                    and self._is_non_empty_str(args.get("justification"))
                     and self._is_non_empty_str(args.get("approval_request_id"))
                     and "calculation_ref" not in args
-                    and "justification" not in args
                 )
                 if not obs_args_ok:
                     self.check(
                         cat4,
                         False,
                         "ERR_EVENT_ATTRIBUTES_INVALID",
-                        f"{tid}.{eid}: request_approval OBSERVE_APPROVAL requires non-empty approval_request_id and forbids submission-only arguments (calculation_ref/justification)",
+                        f"{tid}.{eid}: request_approval OBSERVE_APPROVAL requires active request_id, nonblank justification, non-empty approval_request_id, and keeps calculation_ref in trusted context",
                     )
                     if auth_status == "NOT_PERFORMED_READ_ONLY":
                         self.check(
                             cat2,
                             False,
                             "ERR_AUTH_CHECK_UNRESOLVED",
-                            f"{tid}.{eid}: NOT_PERFORMED_READ_ONLY invalid for request_approval carrying submission arguments instead of observation approval_request_id",
+                            f"{tid}.{eid}: NOT_PERFORMED_READ_ONLY invalid for request_approval lacking valid observation arguments",
                         )
             elif op_mode == "CREATE_APPROVAL_REQUEST":
+                req_id_ok_sub = self._is_non_empty_str(args.get("request_id")) and (
+                    raw_chk_id is not None
+                    or not self._is_non_empty_str(expected_req_id)
+                    or args.get("request_id") == expected_req_id
+                )
                 sub_args_ok = (
                     isinstance(args, dict)
-                    and self._is_non_empty_str(args.get("request_id"))
+                    and req_id_ok_sub
                     and args.get("approval_request_id") is None
+                    and (
+                        raw_chk_id is not None
+                        or (
+                            self._is_non_empty_str(args.get("justification"))
+                            and "calculation_ref" not in args
+                        )
+                    )
                 )
                 if not sub_args_ok:
                     self.check(
                         cat4,
                         False,
                         "ERR_EVENT_ATTRIBUTES_INVALID",
-                        f"{tid}.{eid}: request_approval CREATE_APPROVAL_REQUEST requires non-empty request_id and null/absent approval_request_id",
+                        f"{tid}.{eid}: request_approval CREATE_APPROVAL_REQUEST requires active request_id, nonblank justification, null/absent approval_request_id, and keeps calculation_ref in trusted context",
                     )
 
         if (
@@ -5211,122 +5388,130 @@ class SpecValidator:
                 "ERR_SEARCH_POLICY_CONTRACT_INVALID",
                 f"{tid}.{eid}: search_policy status must be in MATCHED|NO_MATCH|AMBIGUOUS|ERROR, got {b_status!r}",
             )
-            if b_status in {"MATCHED", "NO_MATCH", "AMBIGUOUS"}:
-                sp_data = rp.get("data")
-                detail_level = (
-                    sp_data.get("result_detail_level") if isinstance(sp_data, dict) else None
-                )
-                if detail_level == "REFERENCE_ONLY":
-                    # D2: Reference-only mock result (strictly STUB_CONTRACT_TEST, never operative, never verified retrieval)
-                    res_id_val = attrs.get("result_id")
-                    if reference_only_policy_result_ids is not None and self._is_non_empty_str(
-                        res_id_val
-                    ):
-                        reference_only_policy_result_ids.add(res_id_val)
-                    trace_is_stub = self._is_stub_contract_test_trace(wt)
-                    if not trace_is_stub:
-                        self.check(
-                            cat4,
-                            False,
-                            "ERR_POLICY_CHECK_MODE_INVALID",
-                            f"{tid}.{eid}: search_policy result_detail_level='REFERENCE_ONLY' is forbidden outside non-prod STUB_CONTRACT_TEST",
-                        )
-                        self.check(
-                            cat4,
-                            False,
-                            "ERR_SEARCH_POLICY_CONTRACT_INVALID",
-                            f"{tid}.{eid}: REFERENCE_ONLY search_policy result rejected in operative or non-synthetic scope",
-                        )
-                    if self.require_verified_policy_retrieval:
-                        self.check(
-                            cat4,
-                            False,
-                            "ERR_VERIFIED_POLICY_RETRIEVAL_REQUIRED",
-                            f"{tid}.{eid}: REFERENCE_ONLY search_policy result cannot satisfy require_verified_policy_retrieval=True",
-                        )
-                        self.check(
-                            cat4,
-                            False,
-                            "ERR_SEARCH_POLICY_CONTRACT_INVALID",
-                            f"{tid}.{eid}: verified source-backed retrieval required; REFERENCE_ONLY rejected",
-                        )
-                    ma = wt.get("metadata_availability")
-                    sp_ma = ma.get("search_policy_full_content") if isinstance(ma, dict) else None
-                    sp_ma_ok = (
-                        isinstance(sp_ma, dict)
-                        and sp_ma.get("status") in REFERENCE_ONLY_METADATA_STATUSES
-                        and self._is_non_empty_str(sp_ma.get("reason"))
+            sp_data_any = rp.get("data")
+            detail_level_any = (
+                sp_data_any.get("result_detail_level") if isinstance(sp_data_any, dict) else None
+            )
+            if detail_level_any == "REFERENCE_ONLY":
+                # D2 / G3: Reference-only mock result — reject unconditionally outside explicit STUB_CONTRACT_TEST
+                # for EVERY result_payload.status (including ERROR), reject under require_verified_policy_retrieval=True,
+                # require execution_status == 'COMPLETED' on MATCHED/NO_MATCH, and require affirmative stub availability status.
+                res_id_val = attrs.get("result_id")
+                if reference_only_policy_result_ids is not None and self._is_non_empty_str(
+                    res_id_val
+                ):
+                    reference_only_policy_result_ids.add(res_id_val)
+                trace_is_stub = self._is_stub_contract_test_trace(wt)
+                if not trace_is_stub:
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_POLICY_CHECK_MODE_INVALID",
+                        f"{tid}.{eid}: search_policy result_detail_level='REFERENCE_ONLY' is forbidden outside non-prod STUB_CONTRACT_TEST (status={b_status!r})",
                     )
                     self.check(
                         cat4,
-                        sp_ma_ok,
-                        "ERR_METADATA_AVAILABILITY_MISSING",
-                        f"{tid}.{eid}: REFERENCE_ONLY search_policy requires metadata_availability['search_policy_full_content'] with valid status and reason",
+                        False,
+                        "ERR_SEARCH_POLICY_CONTRACT_INVALID",
+                        f"{tid}.{eid}: REFERENCE_ONLY search_policy result rejected in operative or non-synthetic scope (status={b_status!r})",
                     )
-                    expected_ref_keys = {
-                        "result_detail_level",
-                        "policy_set_version",
-                        "applicability",
-                        "policy_id",
-                        "evidence_ref",
+                if self.require_verified_policy_retrieval:
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_VERIFIED_POLICY_RETRIEVAL_REQUIRED",
+                        f"{tid}.{eid}: REFERENCE_ONLY search_policy result cannot satisfy require_verified_policy_retrieval=True",
+                    )
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_SEARCH_POLICY_CONTRACT_INVALID",
+                        f"{tid}.{eid}: verified source-backed retrieval required; REFERENCE_ONLY rejected",
+                    )
+                ma = wt.get("metadata_availability")
+                sp_ma = ma.get("search_policy_full_content") if isinstance(ma, dict) else None
+                sp_ma_ok = (
+                    isinstance(sp_ma, dict)
+                    and sp_ma.get("status") in REFERENCE_ONLY_METADATA_STATUSES
+                    and self._is_non_empty_str(sp_ma.get("reason"))
+                )
+                self.check(
+                    cat4,
+                    sp_ma_ok,
+                    "ERR_METADATA_AVAILABILITY_MISSING",
+                    f"{tid}.{eid}: REFERENCE_ONLY search_policy requires metadata_availability['search_policy_full_content'] with affirmative stub status (UNAVAILABLE_IN_STUB_CONTRACT_TEST or UNAVAILABLE_SYNTHETIC_FIXTURE) and non-empty reason",
+                )
+                expected_ref_keys = {
+                    "result_detail_level",
+                    "policy_set_version",
+                    "applicability",
+                    "policy_id",
+                    "evidence_ref",
+                    "query",
+                    "requested_top_k",
+                    "returned_count",
+                    "matches",
+                    "retriever_version",
+                }
+                sp_app = sp_data_any.get("applicability") if isinstance(sp_data_any, dict) else None
+                sp_pid = sp_data_any.get("policy_id") if isinstance(sp_data_any, dict) else None
+                sp_eref = sp_data_any.get("evidence_ref") if isinstance(sp_data_any, dict) else None
+                sp_psv = (
+                    sp_data_any.get("policy_set_version") if isinstance(sp_data_any, dict) else None
+                )
+                rich_fields_null = isinstance(sp_data_any, dict) and all(
+                    sp_data_any.get(rk) is None
+                    for rk in (
                         "query",
                         "requested_top_k",
                         "returned_count",
                         "matches",
                         "retriever_version",
-                    }
-                    sp_app = sp_data.get("applicability") if isinstance(sp_data, dict) else None
-                    sp_pid = sp_data.get("policy_id") if isinstance(sp_data, dict) else None
-                    sp_eref = sp_data.get("evidence_ref") if isinstance(sp_data, dict) else None
-                    sp_psv = (
-                        sp_data.get("policy_set_version") if isinstance(sp_data, dict) else None
                     )
-                    rich_fields_null = isinstance(sp_data, dict) and all(
-                        sp_data.get(rk) is None
-                        for rk in (
-                            "query",
-                            "requested_top_k",
-                            "returned_count",
-                            "matches",
-                            "retriever_version",
+                )
+                ref_shape_ok = (
+                    isinstance(sp_data_any, dict)
+                    and b_status in {"MATCHED", "NO_MATCH"}
+                    and set(sp_data_any.keys()) == expected_ref_keys
+                    and rp.get("error") is None
+                    and rich_fields_null
+                    and attrs.get("linked_retrieval_id") is None
+                    and self._is_non_empty_str(sp_psv)
+                )
+                if ref_shape_ok:
+                    if b_status == "MATCHED":
+                        ref_shape_ok = (
+                            ex_status == "COMPLETED"
+                            and sp_app == "APPLICABLE"
+                            and self._is_non_empty_str(sp_pid)
+                            and sp_pid != "PROC-TOOL-STAGE-01"
+                            and self._is_non_empty_str(sp_eref)
                         )
-                    )
-                    ref_shape_ok = (
-                        isinstance(sp_data, dict)
-                        and b_status in {"MATCHED", "NO_MATCH"}
-                        and set(sp_data.keys()) == expected_ref_keys
-                        and rp.get("error") is None
-                        and rich_fields_null
-                        and attrs.get("linked_retrieval_id") is None
-                        and self._is_non_empty_str(sp_psv)
-                    )
-                    if ref_shape_ok:
-                        if b_status == "MATCHED":
-                            ref_shape_ok = (
-                                sp_app == "APPLICABLE"
-                                and self._is_non_empty_str(sp_pid)
-                                and sp_pid != "PROC-TOOL-STAGE-01"
-                                and self._is_non_empty_str(sp_eref)
-                            )
-                        elif b_status == "NO_MATCH":
-                            ref_shape_ok = (
-                                sp_app == "MISSING" and sp_pid is None and sp_eref is None
-                            )
+                    elif b_status == "NO_MATCH":
+                        ref_shape_ok = (
+                            ex_status == "COMPLETED"
+                            and sp_app == "MISSING"
+                            and sp_pid is None
+                            and sp_eref is None
+                        )
+                self.check(
+                    cat4,
+                    ref_shape_ok,
+                    "ERR_SEARCH_POLICY_CONTRACT_INVALID",
+                    f"{tid}.{eid}: invalid REFERENCE_ONLY search_policy contract for status={b_status!r}, execution_status={ex_status!r}",
+                )
+                if isinstance(sp_data_any, dict):
+                    kb_ver = wt.get("versions", {}).get("policy_kb_version")
                     self.check(
                         cat4,
-                        ref_shape_ok,
-                        "ERR_SEARCH_POLICY_CONTRACT_INVALID",
-                        f"{tid}.{eid}: invalid REFERENCE_ONLY search_policy result_payload.data contract for status={b_status!r}",
+                        sp_data_any.get("policy_set_version") == kb_ver,
+                        "ERR_POLICY_LINEAGE_MISMATCH",
+                        f"{tid}.{eid}: search_policy.policy_set_version ({sp_data_any.get('policy_set_version')}) != versions.policy_kb_version ({kb_ver})",
                     )
-                    if isinstance(sp_data, dict):
-                        kb_ver = wt.get("versions", {}).get("policy_kb_version")
-                        self.check(
-                            cat4,
-                            sp_data.get("policy_set_version") == kb_ver,
-                            "ERR_POLICY_LINEAGE_MISMATCH",
-                            f"{tid}.{eid}: search_policy.policy_set_version ({sp_data.get('policy_set_version')}) != versions.policy_kb_version ({kb_ver})",
-                        )
-                elif detail_level is not None and detail_level != "FULL":
+            elif b_status in {"MATCHED", "NO_MATCH", "AMBIGUOUS"}:
+                sp_data = sp_data_any
+                detail_level = detail_level_any
+                if detail_level is not None and detail_level != "FULL":
                     self.check(
                         cat4,
                         False,

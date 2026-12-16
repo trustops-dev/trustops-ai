@@ -1168,7 +1168,10 @@ def test_api_postgres_v1_18_2_d1_d2_d3_structured_and_stub_roundtrip(
                 tool_name="request_approval",
                 authorization_check_id=None,
                 authorization_check_status="NOT_PERFORMED_STUB_APPROVAL_SUBMISSION",
-                arguments={"request_id": "req-pg-d3-001", "calculation_ref": "calc-1"},
+                arguments={
+                    "request_id": "req-pg-d3-001",
+                    "justification": "Submit purchase request for manager approval.",
+                },
                 execution_status="COMPLETED",
                 side_effect_state="COMMITTED",
                 result_payload={
@@ -1181,10 +1184,11 @@ def test_api_postgres_v1_18_2_d1_d2_d3_structured_and_stub_roundtrip(
                     "dispatch_claim_consumption_ref": None,
                     "retry_accounting": {"is_retry": False, "attempt_number": 1},
                     "trusted_runtime_context": {
+                        "calculation_ref": "calc-1",
                         "budget_context": {
                             "fencing_token": None,
                             "operation_mode": "CREATE_APPROVAL_REQUEST",
-                        }
+                        },
                     },
                 },
             )

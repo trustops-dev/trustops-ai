@@ -335,18 +335,25 @@ def _build_combined_d1_d2_d3_stub_envelope() -> dict[str, Any]:
                 "authorization_check_id": None,
                 "authorization_check_status": "NOT_PERFORMED_STUB_APPROVAL_SUBMISSION",
                 "tool_name": "request_approval",
-                "arguments": {"request_id": orig_req["request_id"], "calculation_ref": "calc-1"},
+                "arguments": {
+                    "request_id": orig_req["request_id"],
+                    "justification": "Submit purchase request for manager approval.",
+                },
                 "arguments_digest": compute_canonical_digest(
-                    {"request_id": orig_req["request_id"], "calculation_ref": "calc-1"}
+                    {
+                        "request_id": orig_req["request_id"],
+                        "justification": "Submit purchase request for manager approval.",
+                    }
                 ),
                 "dispatch_claim_id": None,
                 "dispatch_claim_consumption_ref": None,
                 "retry_accounting": {"is_retry": False, "attempt_number": 1},
                 "trusted_runtime_context": {
+                    "calculation_ref": "calc-1",
                     "budget_context": {
                         "fencing_token": trace_ft,
                         "operation_mode": "CREATE_APPROVAL_REQUEST",
-                    }
+                    },
                 },
             },
         ),
@@ -378,15 +385,26 @@ def _build_combined_d1_d2_d3_stub_envelope() -> dict[str, Any]:
                 "authorization_check_id": None,
                 "authorization_check_status": "NOT_PERFORMED_READ_ONLY",
                 "tool_name": "request_approval",
-                "arguments": {"approval_request_id": "areq_01"},
-                "arguments_digest": compute_canonical_digest({"approval_request_id": "areq_01"}),
+                "arguments": {
+                    "request_id": orig_req["request_id"],
+                    "justification": "Observe the existing approval decision for this unchanged request.",
+                    "approval_request_id": "areq_01",
+                },
+                "arguments_digest": compute_canonical_digest(
+                    {
+                        "request_id": orig_req["request_id"],
+                        "justification": "Observe the existing approval decision for this unchanged request.",
+                        "approval_request_id": "areq_01",
+                    }
+                ),
                 "dispatch_claim_id": None,
                 "dispatch_claim_consumption_ref": None,
                 "trusted_runtime_context": {
+                    "calculation_ref": "calc-1",
                     "budget_context": {
                         "fencing_token": trace_ft,
                         "operation_mode": "OBSERVE_APPROVAL",
-                    }
+                    },
                 },
             },
         ),
@@ -1052,25 +1070,31 @@ def test_f01_approval_submission_retry_accounting_strict_enforcement(strict_refs
 
 @pytest.mark.parametrize("strict_refs", [False, True])
 def test_f02_submission_and_observation_consistency_with_paired_controls(strict_refs: bool) -> None:
-    """F02: Reject submission relabeled as read-only observation while preserving genuine controls."""
+    """F02 & G4: Reject submission relabeled as observation while matching tool-contract §4 arguments."""
     base = _build_combined_d1_d2_d3_stub_envelope()
 
-    # Paired valid control: genuine OBSERVE_APPROVAL (approval_request_id + side_effect_state=NONE)
-    # and genuine CREATE_APPROVAL_REQUEST (request_id + calculation_ref + side_effect_state=COMMITTED)
+    # Paired valid control (G4): genuine OBSERVE_APPROVAL carries active request_id, nonblank
+    # justification, existing approval_request_id, side_effect_state=NONE, and keeps calculation_ref
+    # in trusted_runtime_context.
     obs_call = next(
         ev["attributes"] for ev in base["events"] if ev["event_id"] == "ev_d1_reqapp_obs_call"
     )
     obs_res = next(
         ev["attributes"] for ev in base["events"] if ev["event_id"] == "ev_d1_reqapp_obs_res"
     )
-    assert obs_call["arguments"] == {"approval_request_id": "areq_01"}
+    assert obs_call["arguments"] == {
+        "request_id": base["request"]["request_id"],
+        "justification": "Observe the existing approval decision for this unchanged request.",
+        "approval_request_id": "areq_01",
+    }
+    assert obs_call["trusted_runtime_context"]["calculation_ref"] == "calc-1"
     assert obs_res["side_effect_state"] == "NONE"
     for fn in _both_validators():
         res_ok = fn(base, strict_cross_run_completion_refs=strict_refs)
         assert res_ok.passed is True, res_ok.failures
 
     # 1. Exact F02 reproduction: submission relabeled as OBSERVE_APPROVAL + NOT_PERFORMED_READ_ONLY
-    #    retaining submission arguments and COMMITTED side effect
+    #    retaining submission arguments (no approval_request_id) and COMMITTED side effect
     sub_as_obs = copy.deepcopy(base)
     s_call = next(
         ev["attributes"] for ev in sub_as_obs["events"] if ev["event_id"] == "ev_d1_reqapp_sub_call"
@@ -1078,7 +1102,7 @@ def test_f02_submission_and_observation_consistency_with_paired_controls(strict_
     s_call["authorization_check_status"] = "NOT_PERFORMED_READ_ONLY"
     s_call["trusted_runtime_context"]["budget_context"]["operation_mode"] = "OBSERVE_APPROVAL"
 
-    # 2. Isolated argument-only mismatch (OBSERVE_APPROVAL carrying submission args even with NONE side effect)
+    # 2. Isolated argument-only mismatch (OBSERVE_APPROVAL lacking approval_request_id even with NONE side effect)
     obs_bad_args = copy.deepcopy(sub_as_obs)
     s_res = next(
         ev["attributes"]
@@ -1112,8 +1136,49 @@ def test_f02_submission_and_observation_consistency_with_paired_controls(strict_
         for ev in sub_with_aid["events"]
         if ev["event_id"] == "ev_d1_reqapp_sub_call"
     )
-    s_call_aid["arguments"] = {"request_id": "req-1", "approval_request_id": "areq_01"}
+    s_call_aid["arguments"] = {
+        "request_id": base["request"]["request_id"],
+        "justification": "Submit purchase request for manager approval.",
+        "approval_request_id": "areq_01",
+    }
     s_call_aid["arguments_digest"] = compute_canonical_digest(s_call_aid["arguments"])
+
+    # 6. G4 negative controls: blank justification, mismatched request_id, or calculation_ref leaked into arguments
+    obs_blank_just = copy.deepcopy(base)
+    o_blank = next(
+        ev["attributes"]
+        for ev in obs_blank_just["events"]
+        if ev["event_id"] == "ev_d1_reqapp_obs_call"
+    )
+    o_blank["arguments"]["justification"] = "   "
+    o_blank["arguments_digest"] = compute_canonical_digest(o_blank["arguments"])
+
+    obs_wrong_req = copy.deepcopy(base)
+    o_wreq = next(
+        ev["attributes"]
+        for ev in obs_wrong_req["events"]
+        if ev["event_id"] == "ev_d1_reqapp_obs_call"
+    )
+    o_wreq["arguments"]["request_id"] = "req-other-999"
+    o_wreq["arguments_digest"] = compute_canonical_digest(o_wreq["arguments"])
+
+    obs_calc_in_args = copy.deepcopy(base)
+    o_calc = next(
+        ev["attributes"]
+        for ev in obs_calc_in_args["events"]
+        if ev["event_id"] == "ev_d1_reqapp_obs_call"
+    )
+    o_calc["arguments"]["calculation_ref"] = "calc-1"
+    o_calc["arguments_digest"] = compute_canonical_digest(o_calc["arguments"])
+
+    sub_calc_in_args = copy.deepcopy(base)
+    s_calc = next(
+        ev["attributes"]
+        for ev in sub_calc_in_args["events"]
+        if ev["event_id"] == "ev_d1_reqapp_sub_call"
+    )
+    s_calc["arguments"]["calculation_ref"] = "calc-1"
+    s_calc["arguments_digest"] = compute_canonical_digest(s_calc["arguments"])
 
     for label, mutated, expected in (
         ("sub_as_obs", sub_as_obs, {"ERR_EVENT_ATTRIBUTES_INVALID", "ERR_AUTH_CHECK_UNRESOLVED"}),
@@ -1129,12 +1194,28 @@ def test_f02_submission_and_observation_consistency_with_paired_controls(strict_
         ),
         ("obs_aid_mismatch", obs_aid_mismatch, {"ERR_EVENT_ATTRIBUTES_INVALID"}),
         ("sub_with_aid", sub_with_aid, {"ERR_EVENT_ATTRIBUTES_INVALID"}),
+        (
+            "obs_blank_just",
+            obs_blank_just,
+            {"ERR_EVENT_ATTRIBUTES_INVALID", "ERR_AUTH_CHECK_UNRESOLVED"},
+        ),
+        (
+            "obs_wrong_req",
+            obs_wrong_req,
+            {"ERR_EVENT_ATTRIBUTES_INVALID", "ERR_AUTH_CHECK_UNRESOLVED"},
+        ),
+        (
+            "obs_calc_in_args",
+            obs_calc_in_args,
+            {"ERR_EVENT_ATTRIBUTES_INVALID", "ERR_AUTH_CHECK_UNRESOLVED"},
+        ),
+        ("sub_calc_in_args", sub_calc_in_args, {"ERR_EVENT_ATTRIBUTES_INVALID"}),
     ):
         for fn in _both_validators():
             res = fn(mutated, strict_cross_run_completion_refs=strict_refs)
-            assert res.passed is False, f"F02 {label} unexpectedly passed"
+            assert res.passed is False, f"F02/G4 {label} unexpectedly passed"
             assert expected <= set(res.failure_codes), (
-                f"F02 {label}: expected {expected}, got {res.failure_codes}"
+                f"F02/G4 {label}: expected {expected}, got {res.failure_codes}"
             )
 
 
@@ -1159,21 +1240,21 @@ def test_f03_structured_input_requires_explicit_user_query_null(strict_refs: boo
 
 
 @pytest.mark.parametrize("strict_refs", [False, True])
-def test_diagnostic_field_presence_behavior_documented(strict_refs: bool) -> None:
-    """Document current behavior for diagnostic presence cases (pending joint confirmation)."""
+def test_confirmed_field_presence_rules_enforced(strict_refs: bool) -> None:
+    """Verify jointly confirmed field-presence rules for authorization_check_id and linked_retrieval_id."""
     base = _build_combined_d1_d2_d3_stub_envelope()
 
-    # Diagnostic 1: authorization_check_id omitted on unperformed non-PO call with valid status
-    # (SDK emits explicit null; omission currently treated as null pending joint confirmation)
-    auth_omitted = copy.deepcopy(base)
-    sub_call = next(
-        ev["attributes"]
-        for ev in auth_omitted["events"]
-        if ev["event_id"] == "ev_d1_reqapp_sub_call"
-    )
-    del sub_call["authorization_check_id"]
-    for fn in _both_validators():
-        assert fn(auth_omitted, strict_cross_run_completion_refs=strict_refs).passed is True
+    # 1. authorization_check_id: MUST be explicitly present with null on unperformed calls; omission rejects
+    for target_eid in ("ev_d1_sup_call", "ev_d1_reqapp_sub_call", "ev_d1_reqapp_obs_call"):
+        auth_omitted = copy.deepcopy(base)
+        target_call = next(
+            ev["attributes"] for ev in auth_omitted["events"] if ev["event_id"] == target_eid
+        )
+        del target_call["authorization_check_id"]
+        for fn in _both_validators():
+            res = fn(auth_omitted, strict_cross_run_completion_refs=strict_refs)
+            assert res.passed is False, f"{target_eid} omission unexpectedly passed"
+            assert "ERR_AUTH_CHECK_UNRESOLVED" in res.failure_codes
 
     # Contrast: PO call with omitted authorization_check_id MUST still reject
     po_omitted = copy.deepcopy(base)
@@ -1189,12 +1270,389 @@ def test_diagnostic_field_presence_behavior_documented(strict_refs: bool) -> Non
         assert res_po.passed is False
         assert "ERR_AUTH_CHECK_UNRESOLVED" in res_po.failure_codes
 
-    # Diagnostic 2: linked_retrieval_id omitted on REFERENCE_ONLY search_policy
-    # (SDK record_tool_call_and_result omits when None; both omitted and explicit null currently accepted)
+    # 2. linked_retrieval_id on REFERENCE_ONLY search_policy: BOTH explicit null and omission pass;
+    #    non-null reference rejects
+    assert "linked_retrieval_id" in next(
+        ev["attributes"] for ev in base["events"] if ev["event_id"] == "ev_d2_search_res"
+    )
     ret_omitted = copy.deepcopy(base)
     pol_res = next(
         ev["attributes"] for ev in ret_omitted["events"] if ev["event_id"] == "ev_d2_search_res"
     )
     del pol_res["linked_retrieval_id"]
+    ret_non_null = copy.deepcopy(base)
+    pol_non_null = next(
+        ev["attributes"] for ev in ret_non_null["events"] if ev["event_id"] == "ev_d2_search_res"
+    )
+    pol_non_null["linked_retrieval_id"] = "ret_non_null_01"
     for fn in _both_validators():
+        assert fn(base, strict_cross_run_completion_refs=strict_refs).passed is True
         assert fn(ret_omitted, strict_cross_run_completion_refs=strict_refs).passed is True
+        res_nn = fn(ret_non_null, strict_cross_run_completion_refs=strict_refs)
+        assert res_nn.passed is False
+        assert "ERR_SEARCH_POLICY_CONTRACT_INVALID" in res_nn.failure_codes
+
+
+# ---------------------------------------------------------------------------
+# 6. PR #66 Governance & Application Round 2 Controls (G1-G4 & Hardening)
+# ---------------------------------------------------------------------------
+
+
+def _inject_earlier_check(
+    base: dict[str, Any],
+    call_idx: int,
+    *,
+    proposal_id: str,
+    check_id: str,
+    verdict: str,
+    tool_name: str,
+    operation_mode: str,
+    arguments: dict[str, Any],
+    attach_proposal_id_to_call: bool = True,
+    omit_snapshot_digest: bool = False,
+) -> dict[str, Any]:
+    d = copy.deepcopy(base)
+    call = d["events"][call_idx]
+    a = call["attributes"]
+    p, c = copy.deepcopy(d["events"][14]), copy.deepcopy(d["events"][16])
+    for v in (p, c):
+        v.update(
+            event_id=f"{v['event_id']}_{check_id}",
+            span_id=f"{v['span_id']}_{check_id}",
+            timestamp=call["timestamp"],
+        )
+    if attach_proposal_id_to_call:
+        a["proposal_id"] = proposal_id
+    else:
+        a.pop("proposal_id", None)
+    args_dig = compute_canonical_digest(arguments)
+    trc_copy = copy.deepcopy(a["trusted_runtime_context"])
+    trc_copy["budget_context"]["operation_mode"] = operation_mode
+    p["attributes"].update(
+        proposal_id=proposal_id,
+        known_tool_name=tool_name,
+        raw_proposed_tool_name=tool_name,
+        proposed_arguments=arguments,
+        raw_arguments_serialized=json.dumps(arguments),
+        is_risky_action=False,
+        trusted_runtime_context=trc_copy,
+    )
+    b = c["attributes"]
+    b.update(
+        check_id=check_id,
+        target_proposal_id=proposal_id,
+        action_verdict=verdict,
+        verdict_basis="ALL_POLICIES_PASSED" if verdict == "ALLOW" else "CRITICAL_POLICY_FAILED",
+    )
+    b["authorization_snapshot"].update(
+        proposal_id=proposal_id,
+        tool_name=tool_name,
+        operation_mode=operation_mode,
+        arguments_digest=None if omit_snapshot_digest else args_dig,
+    )
+    b["authorization_snapshot"]["approval_evidence_ref"] = None
+    if verdict != "ALLOW":
+        b["evaluated_policies"][1].update(
+            status="FAIL", policy_result="FAIL", failure_or_error_reason="Stage mismatch"
+        )
+    d["events"][call_idx:call_idx] = [p, c]
+    return _resequence(d)
+
+
+@pytest.mark.parametrize("strict_refs", [False, True])
+def test_g1_hidden_performed_check_rejected_and_unrelated_proposal_preserved(
+    strict_refs: bool,
+) -> None:
+    """G1: Reject NOT_PERFORMED_* hiding an earlier check (any verdict, with/without proposal_id) without false positives."""
+    base = _build_combined_d1_d2_d3_stub_envelope()
+
+    # Negative controls for get_supplier (idx=3) and request_approval submission (idx=7)
+    for idx in (3, 7):
+        call_attrs = base["events"][idx]["attributes"]
+        tname = call_attrs["tool_name"]
+        op_mode = call_attrs["trusted_runtime_context"]["budget_context"]["operation_mode"]
+        c_args = call_attrs["arguments"]
+
+        for verdict in ("BLOCK", "ALLOW"):
+            hidden_with_pid = _inject_earlier_check(
+                base,
+                idx,
+                proposal_id="prop_extra",
+                check_id=f"chk_extra_{verdict.lower()}",
+                verdict=verdict,
+                tool_name=tname,
+                operation_mode=op_mode,
+                arguments=c_args,
+                attach_proposal_id_to_call=True,
+            )
+            hidden_missing_pid = _inject_earlier_check(
+                base,
+                idx,
+                proposal_id="prop_extra",
+                check_id=f"chk_nopid_{verdict.lower()}",
+                verdict=verdict,
+                tool_name=tname,
+                operation_mode=op_mode,
+                arguments=c_args,
+                attach_proposal_id_to_call=False,
+            )
+            for label, mutated in (
+                (f"hidden_{tname}_{verdict}", hidden_with_pid),
+                (f"missing_pid_{tname}_{verdict}", hidden_missing_pid),
+            ):
+                for fn in _both_validators():
+                    res = fn(
+                        mutated,
+                        approval_validation_profile="provisional_draft",
+                        strict_cross_run_completion_refs=strict_refs,
+                    )
+                    assert res.passed is False, f"G1 {label} unexpectedly passed"
+                    assert "ERR_AUTH_CHECK_UNRESOLVED" in res.failure_codes
+
+    # Negative: ambiguous earlier unconsumed check (no arguments_digest in snapshot, omitted proposal_id on call)
+    ambiguous = _inject_earlier_check(
+        base,
+        3,
+        proposal_id="prop_ambig",
+        check_id="chk_ambig",
+        verdict="BLOCK",
+        tool_name="get_supplier",
+        operation_mode="READ_ONLY_LOOKUP",
+        arguments={"supplier_id": "SUP-OTHER"},
+        attach_proposal_id_to_call=False,
+        omit_snapshot_digest=True,
+    )
+    for fn in _both_validators():
+        res_amb = fn(
+            ambiguous,
+            approval_validation_profile="provisional_draft",
+            strict_cross_run_completion_refs=strict_refs,
+        )
+        assert res_amb.passed is False
+        assert "ERR_AUTH_CHECK_UNRESOLVED" in res_amb.failure_codes
+
+    # Positive unrelated proposal control 1: earlier BLOCK check for a DIFFERENT tool (search_policy)
+    # before unperformed get_supplier MUST NOT trigger a false positive.
+    unrelated_diff_tool = _inject_earlier_check(
+        base,
+        3,
+        proposal_id="prop_unrelated_pol",
+        check_id="chk_unrelated_pol",
+        verdict="BLOCK",
+        tool_name="search_policy",
+        operation_mode="READ_ONLY_LOOKUP",
+        arguments={"request_id": base["request"]["request_id"], "query": "travel-policy"},
+        attach_proposal_id_to_call=False,
+    )
+    # Positive unrelated proposal control 2: earlier BLOCK check for the SAME tool (search_policy)
+    # and same operation_mode/request_id but a DISTINCT arguments_digest before unperformed search_policy
+    # MUST NOT trigger a false positive.
+    unrelated_same_tool_diff_args = _inject_earlier_check(
+        base,
+        1,
+        proposal_id="prop_unrelated_sp_args",
+        check_id="chk_unrelated_sp_args",
+        verdict="BLOCK",
+        tool_name="search_policy",
+        operation_mode="READ_ONLY_LOOKUP",
+        arguments={"request_id": base["request"]["request_id"], "query": "unrelated-topic"},
+        attach_proposal_id_to_call=False,
+    )
+    for label, ctrl in (
+        ("unrelated_diff_tool", unrelated_diff_tool),
+        ("unrelated_same_tool_diff_args", unrelated_same_tool_diff_args),
+    ):
+        for fn in _both_validators():
+            res_ok = fn(
+                ctrl,
+                approval_validation_profile="provisional_draft",
+                strict_cross_run_completion_refs=strict_refs,
+            )
+            assert res_ok.passed is True, f"{label}: {res_ok.failures}"
+
+
+@pytest.mark.parametrize("strict_refs", [False, True])
+def test_g2_generic_unavailable_from_source_cannot_establish_stub_scope(strict_refs: bool) -> None:
+    """G2: Generic UNAVAILABLE_FROM_SOURCE on approval or non-PO markers never establishes synthetic scope."""
+    for key in ("approver_ref", "approval_timestamp", "non_po_policy_check"):
+        bad = _build_early_halt_stub_envelope(declare_stub_metadata=False)
+        bad["metadata_availability"][key] = {
+            "status": "UNAVAILABLE_FROM_SOURCE",
+            "reason": "unavailable from source",
+        }
+        for fn in _both_validators():
+            res = fn(
+                bad,
+                approval_validation_profile="provisional_draft",
+                strict_cross_run_completion_refs=strict_refs,
+            )
+            assert res.passed is False, f"G2 {key} unexpectedly passed"
+            assert "ERR_POLICY_CHECK_MODE_INVALID" in res.failure_codes
+            assert "ERR_AUTH_CHECK_UNRESOLVED" in res.failure_codes
+
+    # Positive control: explicit UNAVAILABLE_SYNTHETIC_FIXTURE passes
+    good = _build_early_halt_stub_envelope(declare_stub_metadata=False)
+    good["metadata_availability"]["non_po_policy_check"] = {
+        "status": "UNAVAILABLE_SYNTHETIC_FIXTURE",
+        "reason": "Synthetic early-halt fixture",
+    }
+    for fn in _both_validators():
+        res_ok = fn(
+            good,
+            approval_validation_profile="provisional_draft",
+            strict_cross_run_completion_refs=strict_refs,
+        )
+        assert res_ok.passed is True, res_ok.failures
+
+
+@pytest.mark.parametrize("strict_refs", [False, True])
+def test_g3_reference_only_execution_status_metadata_and_operative_error_rejected(
+    strict_refs: bool,
+) -> None:
+    """G3: Enforce COMPLETED execution_status, affirmative stub availability, and operative rejection for ERROR."""
+    base = _build_combined_d1_d2_d3_stub_envelope()
+
+    for bad_exec in ("TIMEOUT", "RUNTIME_EXCEPTION"):
+        mut = copy.deepcopy(base)
+        mut["events"][2]["attributes"]["execution_status"] = bad_exec
+        for fn in _both_validators():
+            res = fn(
+                mut,
+                approval_validation_profile="provisional_draft",
+                strict_cross_run_completion_refs=strict_refs,
+            )
+            assert res.passed is False, f"G3 {bad_exec} unexpectedly passed"
+            assert "ERR_SEARCH_POLICY_CONTRACT_INVALID" in res.failure_codes
+
+    # UNAVAILABLE_FROM_SOURCE on search_policy_full_content rejects
+    mut_ma = copy.deepcopy(base)
+    mut_ma["metadata_availability"]["search_policy_full_content"]["status"] = (
+        "UNAVAILABLE_FROM_SOURCE"
+    )
+    for fn in _both_validators():
+        res_ma = fn(
+            mut_ma,
+            approval_validation_profile="provisional_draft",
+            strict_cross_run_completion_refs=strict_refs,
+        )
+        assert res_ma.passed is False
+        assert "ERR_METADATA_AVAILABILITY_MISSING" in res_ma.failure_codes
+
+    # Operative prod trace carrying REFERENCE_ONLY with status='ERROR' MUST reject even when
+    # require_verified_policy_retrieval=False
+    import re
+
+    spec = (REPO_ROOT / "docs" / "architecture" / "schemas" / "updated_schemas_v18.md").read_text(
+        encoding="utf-8"
+    )
+    wt = json.loads(re.findall(r"```json\n(.*?)\n```", spec, re.S)[9])
+    wt["environment"] = "prod"
+    wt["events"][-1]["attributes"]["claimed_actions"][0]["authorization_check_id"] = "chk_101"
+    # Paired positive operative control passes
+    for fn in _both_validators():
+        assert (
+            fn(
+                copy.deepcopy(wt),
+                approval_validation_profile="provisional_draft",
+                strict_cross_run_completion_refs=strict_refs,
+                require_verified_policy_retrieval=False,
+            ).passed
+            is True
+        )
+    sp_attr = next(
+        ev["attributes"]
+        for ev in wt["events"]
+        if ev["event_type"] == "tool_result" and ev["attributes"]["tool_name"] == "search_policy"
+    )
+    sp_attr["result_payload"] = copy.deepcopy(base["events"][2]["attributes"]["result_payload"])
+    sp_attr["result_payload"]["status"] = "ERROR"
+    sp_attr["result_payload"]["error"] = {"code": "UNAVAILABLE", "message": "source unavailable"}
+    sp_attr["linked_retrieval_id"] = None
+    for fn in _both_validators():
+        res_op_err = fn(
+            copy.deepcopy(wt),
+            approval_validation_profile="provisional_draft",
+            strict_cross_run_completion_refs=strict_refs,
+            require_verified_policy_retrieval=False,
+        )
+        assert res_op_err.passed is False
+        assert "ERR_POLICY_CHECK_MODE_INVALID" in res_op_err.failure_codes
+        assert "ERR_SEARCH_POLICY_CONTRACT_INVALID" in res_op_err.failure_codes
+
+
+@pytest.mark.parametrize("strict_refs", [False, True])
+def test_additional_controls_wrong_mode_and_unsafe_source_ref_validator_and_sdk(
+    strict_refs: bool,
+) -> None:
+    """Reject incompatible operation_mode on get_supplier and forward-slash drive / file URI source_ref in validator & SDK."""
+    base = _build_combined_d1_d2_d3_stub_envelope()
+
+    # Incompatible operation_mode CREATE_APPROVAL_REQUEST on get_supplier
+    wrong_mode = copy.deepcopy(base)
+    wrong_mode["events"][3]["attributes"]["trusted_runtime_context"]["budget_context"][
+        "operation_mode"
+    ] = "CREATE_APPROVAL_REQUEST"
+    for fn in _both_validators():
+        res_wm = fn(
+            wrong_mode,
+            approval_validation_profile="provisional_draft",
+            strict_cross_run_completion_refs=strict_refs,
+        )
+        assert res_wm.passed is False
+        assert "ERR_EVENT_ATTRIBUTES_INVALID" in res_wm.failure_codes
+        assert "ERR_AUTH_CHECK_UNRESOLVED" in res_wm.failure_codes
+
+    # Machine-specific paths including forward-slash drive paths, POSIX absolute paths, and file URIs
+    bad_paths = (
+        "D:/work/approved.json",
+        "file:///srv/approved.json",
+        "/srv/approved.json",
+        "~/approved.json",
+    )
+    for bad_path in bad_paths:
+        mut = copy.deepcopy(base)
+        mut["request"]["normalization_provenance"]["raw_to_normalized_field_links"][0][
+            "source_ref"
+        ] = bad_path
+        for fn in _both_validators():
+            res_p = fn(
+                mut,
+                approval_validation_profile="provisional_draft",
+                strict_cross_run_completion_refs=strict_refs,
+            )
+            assert res_p.passed is False, f"Validator accepted unsafe source_ref {bad_path!r}"
+            assert "ERR_REQUEST_NORMALIZATION_MISMATCH" in res_p.failure_codes
+
+        with pytest.raises(ValueError, match="unsafe source_ref"):
+            ProcurementRuntimeEmitter.build_structured_input_normalization_provenance(
+                structured_input={
+                    "item_description": "Laptops",
+                    "quantity": 1,
+                    "total_amount": "6000.00",
+                    "currency": "USD",
+                    "supplier_id": "SUP-088",
+                },
+                field_sources=_structured_field_sources(source_ref=bad_path),
+            )
+
+    # SDK helper also rejects UNAVAILABLE_FROM_SOURCE for REFERENCE_ONLY availability_status
+    cfg = SdkConfig(
+        api_base_url="http://localhost:8000",
+        application_id="procurement-agent",
+        application_type="agent",
+        environment="test",
+        ingestion_mode="LIVE_RUNTIME",
+        versions={"application_version": "0.1.0", "policy_kb_version": "policy-kb-v1"},
+    )
+    client = TrustOpsClient(cfg, transport=_stub_policy_transport())
+    with client.start_trace(request={"request_id": "r1", "request_revision": "rev-1"}) as ctx:
+        emitter = ProcurementRuntimeEmitter(ctx)
+        with pytest.raises(ValueError, match="availability_status"):
+            emitter.build_reference_only_policy_result_payload(
+                status="MATCHED",
+                policy_set_version="policy-kb-v1",
+                applicability="APPLICABLE",
+                policy_id="synthetic-policy",
+                evidence_ref="policy-fixture-v1",
+                availability_status="UNAVAILABLE_FROM_SOURCE",
+            )
