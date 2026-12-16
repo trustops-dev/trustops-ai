@@ -258,6 +258,9 @@ NON_PO_READ_ONLY_OPERATION_MODES = {
     "READ_ONLY",
     "READ_ONLY_LOOKUP",
 }
+FROZEN_POS17_ARGUMENTS_DIGEST = (
+    "sha256:05b70332a8d59af3411fc6b49adfe468ab3d75a695439a245f92f96c5d29f9b4"
+)
 POLICY_RESULT_DETAIL_LEVELS_ENUM = {
     "FULL",
     "REFERENCE_ONLY",
@@ -5114,8 +5117,8 @@ class SpecValidator:
         # independently of whether authorization was performed (raw_chk_id present or null).
         # Per procurement-tool-contracts.md §4, both submission and observation require active request_id,
         # nonblank justification, and keep calculation_ref in trusted_runtime_context; observation also
-        # requires existing approval_request_id (with a single narrow legacy non-strict MANUAL_FIXTURE
-        # POS-17 retry-accounting exception for approval_request_id only).
+        # requires existing approval_request_id (with a single narrow frozen-baseline compatibility
+        # exception strictly for omitted approval_request_id on default-profile POS-17 only).
         if tool_name == "request_approval":
             wt_req_obj = wt.get("request")
             expected_req_id = wt_req_obj.get("request_id") if isinstance(wt_req_obj, dict) else None
@@ -5130,18 +5133,24 @@ class SpecValidator:
             just_ok = isinstance(args, dict) and self._is_non_empty_str(args.get("justification"))
             calc_trusted_only = isinstance(args, dict) and "calculation_ref" not in args
             if op_mode == "OBSERVE_APPROVAL":
+                fp = wt.get("fixture_provenance")
                 is_legacy_pos17_obs = (
                     not self.strict_cross_run_completion_refs
                     and raw_chk_id is not None
                     and not has_auth_status
                     and wt.get("ingestion_mode") == "MANUAL_FIXTURE"
+                    and isinstance(fp, dict)
+                    and fp.get("fixture_id") == "fx_s1_01_proc_success"
+                    and wt.get("trace_id") == "tr_proc_101"
                     and not self._is_stub_contract_test_trace(wt)
                     and isinstance(attrs.get("retry_accounting"), dict)
                     and attrs["retry_accounting"].get("is_retry") is True
+                    and attrs.get("arguments_digest") == FROZEN_POS17_ARGUMENTS_DIGEST
+                    and isinstance(args, dict)
+                    and "approval_request_id" not in args
                 )
-                obs_aid_ok = is_legacy_pos17_obs or (
-                    isinstance(args, dict)
-                    and self._is_non_empty_str(args.get("approval_request_id"))
+                obs_aid_ok = isinstance(args, dict) and (
+                    self._is_non_empty_str(args.get("approval_request_id")) or is_legacy_pos17_obs
                 )
                 obs_args_ok = req_id_ok and just_ok and obs_aid_ok and calc_trusted_only
                 if not obs_args_ok:

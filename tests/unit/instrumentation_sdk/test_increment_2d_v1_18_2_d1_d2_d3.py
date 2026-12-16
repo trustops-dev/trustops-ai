@@ -1919,3 +1919,114 @@ def test_g4_followup_checked_request_approval_enforces_arguments_and_identity(
                 assert "ERR_EVENT_ATTRIBUTES_INVALID" in res_bad.failure_codes, (
                     f"{mode} checked {change}: got {res_bad.failure_codes}"
                 )
+
+
+def test_pos17_legacy_compatibility_scope_omission_and_malformed_ids() -> None:
+    """Restrict POS-17 compatibility strictly to omitted approval_request_id on the frozen fixture in default mode."""
+    import runpy
+
+    suite_mod = runpy.run_path(
+        str(REPO_ROOT / "scripts" / "schema_validation" / "run_s1_01_regression_suite.py")
+    )
+    spec_text = (
+        REPO_ROOT / "docs" / "architecture" / "schemas" / "updated_schemas_v18.md"
+    ).read_text(encoding="utf-8")
+    wt: dict[str, Any] = suite_mod["extract_json_blocks"](spec_text)[9][1]
+    next(c for c in suite_mod["build_cases"]() if c["case_id"] == "POS-17")["mutator"](wt)
+    matching_aid = suite_mod["find_event"](wt, "e25")["attributes"]["result_payload"]["data"][
+        "approval_request_id"
+    ]
+
+    def _mutate_e24(changes: dict[str, Any]) -> dict[str, Any]:
+        d: dict[str, Any] = copy.deepcopy(wt)
+        a = suite_mod["find_event"](d, "e24")["attributes"]
+        a["arguments"].update(changes)
+        a["arguments_digest"] = compute_canonical_digest(a["arguments"])
+        return d
+
+    # 1. Unmodified frozen POS-17 with omitted approval_request_id:
+    #    default profile ACCEPTS; strict profile REJECTS with ERR_EVENT_ATTRIBUTES_INVALID.
+    for fn in _both_validators():
+        res_def = fn(
+            copy.deepcopy(wt),
+            approval_validation_profile="provisional_draft",
+            strict_cross_run_completion_refs=False,
+        )
+        assert res_def.passed is True, res_def.failures
+        res_str = fn(
+            copy.deepcopy(wt),
+            approval_validation_profile="provisional_draft",
+            strict_cross_run_completion_refs=True,
+        )
+        assert res_str.passed is False
+        assert "ERR_EVENT_ATTRIBUTES_INVALID" in res_str.failure_codes
+
+    # 2. Valid matching approval_request_id: default ACCEPTS (and strict ACCEPTS when WT1's
+    #    direct PO claimed_action also carries its explicit authorization_check_id="chk_101").
+    matched = _mutate_e24({"approval_request_id": matching_aid})
+    matched_strict = copy.deepcopy(matched)
+    matched_strict["events"][-1]["attributes"]["claimed_actions"][0]["authorization_check_id"] = (
+        "chk_101"
+    )
+    for fn in _both_validators():
+        res_ok_def = fn(
+            copy.deepcopy(matched),
+            approval_validation_profile="provisional_draft",
+            strict_cross_run_completion_refs=False,
+        )
+        assert res_ok_def.passed is True, res_ok_def.failures
+        res_ok_str = fn(
+            copy.deepcopy(matched_strict),
+            approval_validation_profile="provisional_draft",
+            strict_cross_run_completion_refs=True,
+        )
+        assert res_ok_str.passed is True, res_ok_str.failures
+
+    # 3. Mismatched approval_request_id: both default and strict REJECT
+    mismatched = _mutate_e24({"approval_request_id": "other_id"})
+    for fn in _both_validators():
+        for strict_flag in (False, True):
+            res_mm = fn(
+                copy.deepcopy(mismatched),
+                approval_validation_profile="provisional_draft",
+                strict_cross_run_completion_refs=strict_flag,
+            )
+            assert res_mm.passed is False, f"mismatched ID strict={strict_flag} unexpectedly passed"
+            assert "ERR_EVENT_ATTRIBUTES_INVALID" in res_mm.failure_codes
+
+    # 4. Explicitly supplied malformed approval_request_id values MUST REJECT in both default and strict
+    malformed_values: tuple[Any, ...] = ("   ", "", 123, None, {}, [])
+    for bad_val in malformed_values:
+        malformed = _mutate_e24({"approval_request_id": bad_val})
+        for fn in _both_validators():
+            for strict_flag in (False, True):
+                res_bad = fn(
+                    copy.deepcopy(malformed),
+                    approval_validation_profile="provisional_draft",
+                    strict_cross_run_completion_refs=strict_flag,
+                )
+                assert res_bad.passed is False, (
+                    f"malformed approval_request_id={bad_val!r} strict={strict_flag} unexpectedly passed"
+                )
+                assert "ERR_EVENT_ATTRIBUTES_INVALID" in res_bad.failure_codes
+
+    # 5. Non-frozen mutations with omitted approval_request_id MUST REJECT in both default and strict
+    changed_just = _mutate_e24({"justification": "Different synthetic approval request."})
+    changed_fixture = copy.deepcopy(wt)
+    changed_fixture["fixture_provenance"]["fixture_id"] = "fx_other"
+    changed_mode = copy.deepcopy(wt)
+    changed_mode["ingestion_mode"] = "LIVE_RUNTIME"
+    for label, mutated in (
+        ("changed_justification", changed_just),
+        ("changed_fixture_id", changed_fixture),
+        ("live_runtime_mode", changed_mode),
+    ):
+        for fn in _both_validators():
+            for strict_flag in (False, True):
+                res_nf = fn(
+                    copy.deepcopy(mutated),
+                    approval_validation_profile="provisional_draft",
+                    strict_cross_run_completion_refs=strict_flag,
+                )
+                assert res_nf.passed is False, f"{label} strict={strict_flag} unexpectedly passed"
+                assert "ERR_EVENT_ATTRIBUTES_INVALID" in res_nf.failure_codes
