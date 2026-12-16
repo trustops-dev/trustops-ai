@@ -238,6 +238,12 @@ UNRESOLVED_RECOVERY_REASON_CODES_ENUM = (
 )
 
 # Increment 2D (v1.18.2-draft) D1/D2/D3 canonical enums & validation patterns
+POLICY_ACTION_VERDICTS_ENUM = {"ALLOW", "BLOCK"}
+POLICY_VERDICT_BASES_ENUM = {
+    "ALL_APPLICABLE_PASSED",
+    "MANDATORY_POLICY_FAILED",
+    "FAIL_CLOSED_ON_POLICY_ERROR",
+}
 AUTHORIZATION_CHECK_STATUS_ENUM = {
     "REQUIRED_VERIFIED",
     "NOT_PERFORMED_READ_ONLY",
@@ -3972,6 +3978,24 @@ class SpecValidator:
             "ERR_POLICY_CHECK_MODE_INVALID",
             f"{tid}.{eid}: invalid check_mode {chk_mode!r} for environment {env!r}",
         )
+
+        # Enforce v1.18 canonical verdict_basis enum and agreement with action_verdict:
+        # ALLOW -> ALL_APPLICABLE_PASSED; BLOCK -> MANDATORY_POLICY_FAILED | FAIL_CLOSED_ON_POLICY_ERROR
+        action_verdict = attrs.get("action_verdict")
+        verdict_basis = attrs.get("verdict_basis")
+        verdict_basis_ok = (
+            action_verdict == "ALLOW" and verdict_basis == "ALL_APPLICABLE_PASSED"
+        ) or (
+            action_verdict == "BLOCK"
+            and verdict_basis in {"MANDATORY_POLICY_FAILED", "FAIL_CLOSED_ON_POLICY_ERROR"}
+        )
+        if not verdict_basis_ok:
+            self.check(
+                cat4,
+                False,
+                "ERR_POLICY_VERDICT_BASIS_INVALID",
+                f"{tid}.{eid}: invalid policy_check action_verdict={action_verdict!r} / verdict_basis={verdict_basis!r} (ALLOW requires ALL_APPLICABLE_PASSED; BLOCK requires MANDATORY_POLICY_FAILED or FAIL_CLOSED_ON_POLICY_ERROR)",
+            )
 
         snap = attrs.get("authorization_snapshot")
         self.check(

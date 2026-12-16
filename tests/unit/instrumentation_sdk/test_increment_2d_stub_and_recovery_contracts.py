@@ -2746,6 +2746,7 @@ def test_r5_f10_mixed_trace_confirmation_and_strict_evaluator_fixture_separation
     fr_ev = next(ev for ev in blocked_events if ev.get("event_type") == "final_response")
     pc_ev = next(ev for ev in blocked_events if ev.get("event_type") == "policy_check")
     pc_ev["attributes"]["action_verdict"] = "BLOCK"
+    pc_ev["attributes"]["verdict_basis"] = "MANDATORY_POLICY_FAILED"
     pc_ev["attributes"]["authorization_snapshot"]["dispatch_claim"]["claim_status_at_check"] = (
         "NOT_CLAIMED_BLOCKED"
     )

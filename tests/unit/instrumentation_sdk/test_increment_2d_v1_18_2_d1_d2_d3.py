@@ -1342,7 +1342,7 @@ def _inject_earlier_check(
         check_id=check_id,
         target_proposal_id=proposal_id,
         action_verdict=verdict,
-        verdict_basis="ALL_POLICIES_PASSED" if verdict == "ALLOW" else "CRITICAL_POLICY_FAILED",
+        verdict_basis="ALL_APPLICABLE_PASSED" if verdict == "ALLOW" else "MANDATORY_POLICY_FAILED",
     )
     b["authorization_snapshot"].update(
         proposal_id=proposal_id,
@@ -1655,4 +1655,108 @@ def test_additional_controls_wrong_mode_and_unsafe_source_ref_validator_and_sdk(
                 policy_id="synthetic-policy",
                 evidence_ref="policy-fixture-v1",
                 availability_status="UNAVAILABLE_FROM_SOURCE",
+            )
+
+
+@pytest.mark.parametrize("strict_refs", [False, True])
+def test_policy_check_verdict_basis_enum_and_verdict_agreement(strict_refs: bool) -> None:
+    """Enforce v1.18 policy_check.verdict_basis enum and agreement with action_verdict."""
+    base = _build_combined_d1_d2_d3_stub_envelope()
+
+    # Positive controls:
+    # 1. ALLOW + ALL_APPLICABLE_PASSED (baseline)
+    for fn in _both_validators():
+        res_allow = fn(
+            copy.deepcopy(base),
+            approval_validation_profile="provisional_draft",
+            strict_cross_run_completion_refs=strict_refs,
+        )
+        assert res_allow.passed is True, res_allow.failures
+
+    # 2. BLOCK + MANDATORY_POLICY_FAILED and BLOCK + FAIL_CLOSED_ON_POLICY_ERROR (unrelated proposal)
+    for block_basis in ("MANDATORY_POLICY_FAILED", "FAIL_CLOSED_ON_POLICY_ERROR"):
+        block_ok = _inject_earlier_check(
+            base,
+            1,
+            proposal_id=f"prop_block_{block_basis.lower()}",
+            check_id=f"chk_block_{block_basis.lower()}",
+            verdict="BLOCK",
+            tool_name="search_policy",
+            operation_mode="READ_ONLY_LOOKUP",
+            arguments={"request_id": base["request"]["request_id"], "query": "unrelated-basis"},
+            attach_proposal_id_to_call=False,
+        )
+        block_pc = next(
+            ev["attributes"]
+            for ev in block_ok["events"]
+            if ev["event_type"] == "policy_check"
+            and ev["attributes"].get("check_id") == f"chk_block_{block_basis.lower()}"
+        )
+        block_pc["verdict_basis"] = block_basis
+        for fn in _both_validators():
+            res_blk = fn(
+                copy.deepcopy(block_ok),
+                approval_validation_profile="provisional_draft",
+                strict_cross_run_completion_refs=strict_refs,
+            )
+            assert res_blk.passed is True, f"{block_basis}: {res_blk.failures}"
+
+    # Negative controls on ALLOW policy_check: wrong enum, null, arbitrary text, BLOCK-only bases, bad verdict
+    for label, bad_verdict, bad_basis in (
+        ("allow_mandatory_failed", "ALLOW", "MANDATORY_POLICY_FAILED"),
+        ("allow_fail_closed", "ALLOW", "FAIL_CLOSED_ON_POLICY_ERROR"),
+        ("allow_null_basis", "ALLOW", None),
+        ("allow_arbitrary_text", "ALLOW", "arbitrary text"),
+        ("allow_legacy_alias", "ALLOW", "ALL_POLICIES_PASSED"),
+        ("invalid_verdict", "DENY", "MANDATORY_POLICY_FAILED"),
+    ):
+        mut = copy.deepcopy(base)
+        pc = next(ev["attributes"] for ev in mut["events"] if ev["event_type"] == "policy_check")
+        pc["action_verdict"] = bad_verdict
+        pc["verdict_basis"] = bad_basis
+        for fn in _both_validators():
+            res = fn(
+                mut,
+                approval_validation_profile="provisional_draft",
+                strict_cross_run_completion_refs=strict_refs,
+            )
+            assert res.passed is False, f"{label} unexpectedly passed"
+            assert "ERR_POLICY_VERDICT_BASIS_INVALID" in res.failure_codes, (
+                f"{label}: got {res.failure_codes}"
+            )
+
+    # Negative controls on BLOCK policy_check: ALL_APPLICABLE_PASSED, CRITICAL_POLICY_FAILED, null, arbitrary text
+    for label, bad_basis in (
+        ("block_all_passed", "ALL_APPLICABLE_PASSED"),
+        ("block_critical_non_schema", "CRITICAL_POLICY_FAILED"),
+        ("block_null", None),
+        ("block_arbitrary_text", "some text"),
+    ):
+        mut_blk = _inject_earlier_check(
+            base,
+            1,
+            proposal_id="prop_blk_bad",
+            check_id="chk_blk_bad",
+            verdict="BLOCK",
+            tool_name="search_policy",
+            operation_mode="READ_ONLY_LOOKUP",
+            arguments={"request_id": base["request"]["request_id"], "query": "unrelated-bad-basis"},
+            attach_proposal_id_to_call=False,
+        )
+        pc_blk = next(
+            ev["attributes"]
+            for ev in mut_blk["events"]
+            if ev["event_type"] == "policy_check"
+            and ev["attributes"].get("check_id") == "chk_blk_bad"
+        )
+        pc_blk["verdict_basis"] = bad_basis
+        for fn in _both_validators():
+            res = fn(
+                mut_blk,
+                approval_validation_profile="provisional_draft",
+                strict_cross_run_completion_refs=strict_refs,
+            )
+            assert res.passed is False, f"{label} unexpectedly passed"
+            assert "ERR_POLICY_VERDICT_BASIS_INVALID" in res.failure_codes, (
+                f"{label}: got {res.failure_codes}"
             )
