@@ -759,8 +759,8 @@ def test_validator_package_and_script_copies_are_byte_identical_and_v1_12() -> N
         hashlib.sha256(pkg_val.read_bytes()).hexdigest()
         == hashlib.sha256(script_val.read_bytes()).hexdigest()
     )
-    assert VALIDATOR_VERSION == "1.12.0"
-    assert schema_validator.VALIDATOR_VERSION == "1.12.0"
+    assert VALIDATOR_VERSION == "1.13.0"
+    assert schema_validator.VALIDATOR_VERSION == "1.13.0"
 
 
 # ---------------------------------------------------------------------------
@@ -1631,7 +1631,7 @@ def test_f08_f09_public_per_envelope_api_and_strict_cross_run_refs_mode() -> Non
         res_null = fn(nullable_env)
         assert isinstance(res_null, EnvelopeValidationResult) or res_null.passed
         assert res_null.passed is True
-        assert res_null.validator_version == "1.12.0"
+        assert res_null.validator_version == "1.13.0"
 
         res_null_strict = fn(nullable_env, strict_cross_run_completion_refs=True)
         assert res_null_strict.passed is False
@@ -2746,6 +2746,7 @@ def test_r5_f10_mixed_trace_confirmation_and_strict_evaluator_fixture_separation
     fr_ev = next(ev for ev in blocked_events if ev.get("event_type") == "final_response")
     pc_ev = next(ev for ev in blocked_events if ev.get("event_type") == "policy_check")
     pc_ev["attributes"]["action_verdict"] = "BLOCK"
+    pc_ev["attributes"]["verdict_basis"] = "MANDATORY_POLICY_FAILED"
     pc_ev["attributes"]["authorization_snapshot"]["dispatch_claim"]["claim_status_at_check"] = (
         "NOT_CLAIMED_BLOCKED"
     )

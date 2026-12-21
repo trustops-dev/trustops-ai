@@ -9,8 +9,16 @@ from ..context import TraceContext
 from ..identifiers import compute_canonical_digest, generate_event_id
 from ..span_builder import SpanEnvelope
 from ..validate_s1_01_schema_v1_11 import (
+    ADMITTED_PLAIN_DECIMAL_RE,
     ALLOWED_EVENT_ATTR_KEYS,
+    AUTHORIZATION_CHECK_STATUS_ENUM,
+    EARLY_HALT_EXPLICIT_STUB_STATUSES,
+    REFERENCE_ONLY_METADATA_STATUSES,
     RETRIEVAL_TECHNICAL_FAULT_STATUSES,
+    STRUCTURED_SOURCE_TYPES_ENUM,
+    UNSAFE_SOURCE_REF_RE,
+    UNSANITIZED_FAULT_RE,
+    is_strict_int,
 )
 
 _UNSET: Any = object()
@@ -32,6 +40,277 @@ class ProcurementRuntimeEmitter:
     ) -> None:
         """Record an explicit missingness entry in TraceContext.metadata_availability."""
         self._ctx.set_metadata_availability(field_name, status=status, reason=reason)
+
+    def mark_non_po_policy_check_unavailable(
+        self,
+        *,
+        reason: str = "Week 3 STUB_CONTRACT_TEST non-PO tool calls run under application guards without pre-tool policy check",
+        status: str = "UNAVAILABLE_IN_STUB_CONTRACT_TEST",
+    ) -> None:
+        """Declare explicit synthetic non-PO policy-check unavailability (including for early-halt traces)."""
+        if status not in EARLY_HALT_EXPLICIT_STUB_STATUSES:
+            raise ValueError(
+                f"non_po_policy_check status must be in {sorted(EARLY_HALT_EXPLICIT_STUB_STATUSES)}, got {status!r}"
+            )
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a non-empty string.")
+        self._ctx.set_metadata_availability("non_po_policy_check", status=status, reason=reason)
+
+    def mark_raw_user_query_not_applicable(
+        self,
+        *,
+        reason: str = "Structured application input admitted without natural-language user_query",
+    ) -> None:
+        """Declare explicit raw_user_query unavailability for STRUCTURED_APPLICATION_INPUT traces."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a non-empty string.")
+        self._ctx.set_metadata_availability(
+            "raw_user_query",
+            status="NOT_APPLICABLE_STRUCTURED_INPUT",
+            reason=reason,
+        )
+
+    @staticmethod
+    def build_reference_only_policy_result_payload_dict(
+        *,
+        status: str,
+        policy_set_version: str,
+        applicability: str,
+        policy_id: str | None = None,
+        evidence_ref: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a canonical v1.18.2 REFERENCE_ONLY search_policy result_payload dict."""
+        if status not in {"MATCHED", "NO_MATCH"}:
+            raise ValueError(f"REFERENCE_ONLY status must be MATCHED or NO_MATCH, got {status!r}")
+        if not isinstance(policy_set_version, str) or not policy_set_version.strip():
+            raise ValueError("policy_set_version must be a non-empty string.")
+        if status == "MATCHED":
+            if applicability != "APPLICABLE":
+                raise ValueError("REFERENCE_ONLY MATCHED requires applicability='APPLICABLE'.")
+            if not isinstance(policy_id, str) or not policy_id.strip():
+                raise ValueError("REFERENCE_ONLY MATCHED requires non-empty policy_id.")
+            if policy_id == "PROC-TOOL-STAGE-01":
+                raise ValueError("Executable-only PROC-TOOL-STAGE-01 cannot be emitted as MATCHED.")
+            if not isinstance(evidence_ref, str) or not evidence_ref.strip():
+                raise ValueError("REFERENCE_ONLY MATCHED requires non-empty evidence_ref.")
+        else:
+            if applicability != "MISSING":
+                raise ValueError("REFERENCE_ONLY NO_MATCH requires applicability='MISSING'.")
+            if policy_id is not None or evidence_ref is not None:
+                raise ValueError(
+                    "REFERENCE_ONLY NO_MATCH requires policy_id=None and evidence_ref=None."
+                )
+        return {
+            "status": status,
+            "data": {
+                "result_detail_level": "REFERENCE_ONLY",
+                "policy_set_version": policy_set_version,
+                "applicability": applicability,
+                "policy_id": policy_id,
+                "evidence_ref": evidence_ref,
+                "query": None,
+                "requested_top_k": None,
+                "returned_count": None,
+                "matches": None,
+                "retriever_version": None,
+            },
+            "error": None,
+        }
+
+    def build_reference_only_policy_result_payload(
+        self,
+        *,
+        status: str,
+        policy_set_version: str,
+        applicability: str,
+        policy_id: str | None = None,
+        evidence_ref: str | None = None,
+        availability_status: str = "UNAVAILABLE_IN_STUB_CONTRACT_TEST",
+        availability_reason: str = "MockTools.search_policy returns reference metadata without retrieved text, spans, or content hashes",
+    ) -> dict[str, Any]:
+        """Build a REFERENCE_ONLY search_policy result_payload and record search_policy_full_content unavailability."""
+        if availability_status not in REFERENCE_ONLY_METADATA_STATUSES:
+            raise ValueError(
+                f"availability_status must be in {sorted(REFERENCE_ONLY_METADATA_STATUSES)}, got {availability_status!r}"
+            )
+        if not isinstance(availability_reason, str) or not availability_reason.strip():
+            raise ValueError("availability_reason must be a non-empty string.")
+        payload = self.build_reference_only_policy_result_payload_dict(
+            status=status,
+            policy_set_version=policy_set_version,
+            applicability=applicability,
+            policy_id=policy_id,
+            evidence_ref=evidence_ref,
+        )
+        self._ctx.set_metadata_availability(
+            "search_policy_full_content",
+            status=availability_status,
+            reason=availability_reason,
+        )
+        return payload
+
+    @staticmethod
+    def _normalize_plain_decimal_money(raw_value: Any) -> str:
+        if type(raw_value) is not str or ADMITTED_PLAIN_DECIMAL_RE.fullmatch(raw_value) is None:
+            raise ValueError(
+                f"total_amount admitted_raw_value must be a positive plain-decimal string with up to 2 decimals, got {raw_value!r}"
+            )
+        whole, _, frac = raw_value.partition(".")
+        if not (whole + frac).strip("0"):
+            raise ValueError("total_amount must be strictly positive.")
+        return f"{whole}.{frac.ljust(2, '0')}"
+
+    @staticmethod
+    def build_structured_input_normalization_provenance(
+        *,
+        structured_input: dict[str, Any],
+        field_sources: dict[str, dict[str, str]],
+        normalizer_version: str = "proc_structured_v1.0",
+        admitted_raw_values: dict[str, Any] | None = None,
+        normalization_rules: dict[str, str] | None = None,
+        validation_findings: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Build canonical v1.18.2 STRUCTURED_APPLICATION_INPUT normalization_provenance with per-field provenance."""
+        if not isinstance(normalizer_version, str) or not normalizer_version.strip():
+            raise ValueError("normalizer_version must be a non-empty string.")
+        core_fields = ("item_description", "quantity", "total_amount", "currency", "supplier_id")
+        missing_struct = [f for f in core_fields if f not in structured_input]
+        if missing_struct:
+            raise ValueError(f"structured_input missing required core fields: {missing_struct}")
+        missing_sources = [f for f in core_fields if f not in field_sources]
+        if missing_sources:
+            raise ValueError(f"field_sources missing required core fields: {missing_sources}")
+
+        default_rules = {
+            "item_description": "identity_printable_string",
+            "quantity": "identity_strict_positive_int",
+            "total_amount": "canonical_plain_decimal_2dp",
+            "currency": "identity_exact_string",
+            "supplier_id": "identity_exact_string",
+        }
+        raw_map = admitted_raw_values or {}
+        rule_map = normalization_rules or {}
+        links: list[dict[str, Any]] = []
+        for fname, src in field_sources.items():
+            if fname not in structured_input:
+                raise ValueError(
+                    f"field_sources references unknown structured_input field {fname!r}"
+                )
+            src_type = src.get("source_type")
+            src_ref = src.get("source_ref")
+            src_path = src.get("source_field_path")
+            if src_type not in STRUCTURED_SOURCE_TYPES_ENUM:
+                raise ValueError(
+                    f"field {fname}: source_type must be in {sorted(STRUCTURED_SOURCE_TYPES_ENUM)}, got {src_type!r}"
+                )
+            if (
+                not isinstance(src_ref, str)
+                or not src_ref.strip()
+                or len(src_ref) > 256
+                or not src_ref.isprintable()
+                or src_ref != src_ref.strip()
+                or UNSAFE_SOURCE_REF_RE.search(src_ref)
+                or UNSANITIZED_FAULT_RE.search(src_ref)
+            ):
+                raise ValueError(f"field {fname}: invalid or unsafe source_ref {src_ref!r}")
+            if not isinstance(src_path, str) or not src_path.strip():
+                raise ValueError(f"field {fname}: source_field_path must be a non-empty string.")
+
+            norm_val = structured_input[fname]
+            raw_val = raw_map[fname] if fname in raw_map else norm_val
+            if fname == "total_amount":
+                expected_money = ProcurementRuntimeEmitter._normalize_plain_decimal_money(raw_val)
+                if type(norm_val) is not str or norm_val != expected_money:
+                    raise ValueError(
+                        f"total_amount normalized_value {norm_val!r} != exact canonical Money {expected_money!r} from admitted_raw_value {raw_val!r}"
+                    )
+            elif fname == "quantity":
+                if not (
+                    is_strict_int(raw_val)
+                    and raw_val > 0
+                    and is_strict_int(norm_val)
+                    and norm_val == raw_val
+                ):
+                    raise ValueError(
+                        f"quantity requires identical strict positive int for admitted_raw_value ({raw_val!r}) and normalized_value ({norm_val!r})"
+                    )
+            elif fname in {"currency", "supplier_id", "item_description"}:
+                if (
+                    type(raw_val) is not str
+                    or not raw_val.strip()
+                    or (fname == "item_description" and not raw_val.isprintable())
+                    or type(norm_val) is not str
+                    or norm_val != raw_val
+                ):
+                    raise ValueError(
+                        f"field {fname}: admitted_raw_value {raw_val!r} must match nonblank string normalized_value {norm_val!r}"
+                    )
+
+            links.append(
+                {
+                    "field_name": fname,
+                    "derivation_mode": "DIRECT_STRUCTURED_INPUT",
+                    "source_type": src_type,
+                    "source_ref": src_ref,
+                    "source_field_path": src_path,
+                    "admitted_raw_value": raw_val,
+                    "normalization_rule": rule_map.get(
+                        fname, default_rules.get(fname, "identity_exact_value")
+                    ),
+                    "raw_char_span": None,
+                    "raw_substring": None,
+                    "normalized_value": norm_val,
+                }
+            )
+        return {
+            "normalizer_version": normalizer_version,
+            "input_source_mode": "STRUCTURED_APPLICATION_INPUT",
+            "normalization_status": "VALID_STRUCTURED_INPUT",
+            "raw_to_normalized_field_links": links,
+            "validation_findings": list(validation_findings) if validation_findings else [],
+        }
+
+    @staticmethod
+    def build_structured_input_request(
+        *,
+        request_id: str,
+        request_revision: str,
+        structured_input: dict[str, Any],
+        field_sources: dict[str, dict[str, str]],
+        normalizer_version: str = "proc_structured_v1.0",
+        admitted_raw_values: dict[str, Any] | None = None,
+        normalization_rules: dict[str, str] | None = None,
+        synthetic_data: bool = True,
+        session_metadata: dict[str, Any] | None = None,
+        raw_user_query_reason: str = "Structured application input admitted without natural-language user_query",
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Build a canonical structured-only request dict (user_query=None) and its metadata_availability entry."""
+        if not isinstance(raw_user_query_reason, str) or not raw_user_query_reason.strip():
+            raise ValueError("raw_user_query_reason must be a non-empty string.")
+        norm_prov = ProcurementRuntimeEmitter.build_structured_input_normalization_provenance(
+            structured_input=structured_input,
+            field_sources=field_sources,
+            normalizer_version=normalizer_version,
+            admitted_raw_values=admitted_raw_values,
+            normalization_rules=normalization_rules,
+        )
+        req: dict[str, Any] = {
+            "request_id": request_id,
+            "request_revision": request_revision,
+            "user_query": None,
+            "synthetic_data": synthetic_data,
+            "structured_input": dict(structured_input),
+            "normalization_provenance": norm_prov,
+        }
+        if session_metadata is not None:
+            req["session_metadata"] = dict(session_metadata)
+        ma = {
+            "raw_user_query": {
+                "status": "NOT_APPLICABLE_STRUCTURED_INPUT",
+                "reason": raw_user_query_reason,
+            }
+        }
+        return req, ma
 
     @staticmethod
     def build_stub_approval_trusted_source(
@@ -440,14 +719,15 @@ class ProcurementRuntimeEmitter:
         self,
         *,
         call_id: str,
-        proposal_id: str,
-        validation_id: str,
-        authorization_check_id: str,
         tool_name: str,
         arguments: dict[str, Any],
         execution_status: str,
         side_effect_state: str,
         result_payload: dict[str, Any],
+        proposal_id: str | None = None,
+        validation_id: str | None = None,
+        authorization_check_id: str | None = None,
+        authorization_check_status: str | None = None,
         result_id: str | None = None,
         linked_retrieval_id: str | None = None,
         transport_diagnostics: dict[str, Any] | None = None,
@@ -460,6 +740,13 @@ class ProcurementRuntimeEmitter:
         call_extra_attributes: dict[str, Any] | None = None,
         result_extra_attributes: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if (
+            authorization_check_status is not None
+            and authorization_check_status not in AUTHORIZATION_CHECK_STATUS_ENUM
+        ):
+            raise ValueError(
+                f"authorization_check_status must be in {sorted(AUTHORIZATION_CHECK_STATUS_ENUM)}, got {authorization_check_status!r}"
+            )
         call_attrs: dict[str, Any] = {
             "call_id": call_id,
             "proposal_id": proposal_id,
@@ -469,6 +756,8 @@ class ProcurementRuntimeEmitter:
             "arguments": arguments,
             "arguments_digest": compute_canonical_digest(arguments),
         }
+        if authorization_check_status is not None:
+            call_attrs["authorization_check_status"] = authorization_check_status
         if call_extra_attributes:
             call_attrs.update(call_extra_attributes)
         call_ev = self._ctx.emit_tool_call(
@@ -705,6 +994,7 @@ class ProcurementRuntimeEmitter:
         proposal_id: str | None = None,
         validation_id: str | None = None,
         authorization_check_id: str | None = None,
+        authorization_check_status: str | None = None,
         arguments: dict[str, Any] | None = None,
         latency_ms: int | None = None,
         span: SpanEnvelope | None = None,
@@ -712,12 +1002,21 @@ class ProcurementRuntimeEmitter:
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record a standalone tool invocation before its corresponding tool_result."""
+        if (
+            authorization_check_status is not None
+            and authorization_check_status not in AUTHORIZATION_CHECK_STATUS_ENUM
+        ):
+            raise ValueError(
+                f"authorization_check_status must be in {sorted(AUTHORIZATION_CHECK_STATUS_ENUM)}, got {authorization_check_status!r}"
+            )
         attrs: dict[str, Any] = {
             "call_id": call_id,
             "proposal_id": proposal_id,
             "authorization_check_id": authorization_check_id,
             "tool_name": tool_name,
         }
+        if authorization_check_status is not None:
+            attrs["authorization_check_status"] = authorization_check_status
         if validation_id is not None:
             attrs["validation_id"] = validation_id
         if arguments is not None:
