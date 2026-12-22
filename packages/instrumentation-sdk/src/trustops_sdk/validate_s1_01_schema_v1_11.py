@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Standalone Reproducible Specification & Semantic Contract Validator for S1-01 (Draft v1.13)
-Target Specification: updated_schemas_v18.md + schema_v1_18_1_stub_contract_test_amendment.md + schema_v1_18_2_increment_2d_amendment.md
-Version: 1.13.0
+Standalone Reproducible Specification & Semantic Contract Validator for S1-01 (Draft v1.14)
+Target Specification: updated_schemas_v18.md + schema_v1_18_1_stub_contract_test_amendment.md + schema_v1_18_2_increment_2d_amendment.md + schema_v1_18_3_unknown_outcome_amendment.md
+Version: 1.14.0
 
 Enforces Three Validation Layers across all 13 JSON blocks and Specification Tables:
   - L1_STRUCTURAL_VALIDITY (cat1_envelope_and_syntax)
@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, TypeGuard
 
-VALIDATOR_VERSION = "1.13.0"
+VALIDATOR_VERSION = "1.14.0"
 BARE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 PREFIXED_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 # \A...\Z (not ^...$): `$` also matches before a trailing newline, which would let
@@ -261,6 +261,24 @@ NON_PO_READ_ONLY_OPERATION_MODES = {
 FROZEN_POS17_ARGUMENTS_DIGEST = (
     "sha256:05b70332a8d59af3411fc6b49adfe468ab3d75a695439a245f92f96c5d29f9b4"
 )
+FROZEN_E13_SUPPLIER_ARGUMENTS_DIGEST = (
+    "sha256:0d1365965cd9971ca2f4e7f3523f0ec2d07f6441ea417bd80ffb2b148dc639e0"
+)
+TOOL_RESULT_EXECUTION_STATUSES_ENUM = {
+    "COMPLETED",
+    "TIMEOUT",
+    "RUNTIME_EXCEPTION",
+}
+UNKNOWN_OUTCOME_SHAPE_B_KEYS = {
+    "po_id",
+    "request_id",
+    "request_revision",
+    "proposal_id",
+    "idempotency_key",
+    "dispatch_claim_id",
+    "dispatched_at",
+    "explanation",
+}
 POLICY_RESULT_DETAIL_LEVELS_ENUM = {
     "FULL",
     "REFERENCE_ONLY",
@@ -2201,6 +2219,47 @@ class SpecValidator:
             self._validate_reference_only_non_linkage(
                 tid, valid_events, reference_only_policy_result_ids
             )
+
+        # v1.18.3 (M3C.4B-F01 / OD-12-OUTCOME): Positive unresolved UNKNOWN_OUTCOME trace guard.
+        # While a create_purchase_order UNKNOWN_OUTCOME result (COMPLETED, TIMEOUT, or RUNTIME_EXCEPTION)
+        # has no settling recovery_check (RESOLVED_COMMITTED / RESOLVED_ABORTED / IDENTITY_CONFLICT),
+        # the trace MUST record execution_status == "RECOVERY_PENDING" and last_app_state == "PO_CREATION"
+        # and cannot record an accepted COMPLETION transition.
+        has_unknown_po_result = any(
+            ev.get("event_type") == "tool_result"
+            and isinstance(ev.get("attributes"), dict)
+            and ev["attributes"].get("tool_name") == "create_purchase_order"
+            and isinstance(ev["attributes"].get("result_payload"), dict)
+            and ev["attributes"]["result_payload"].get("status") == "UNKNOWN_OUTCOME"
+            for ev in valid_events
+        )
+        if has_unknown_po_result:
+            has_settling_recovery = any(
+                isinstance(rec.get("attributes"), dict)
+                and rec["attributes"].get("reconciliation_status")
+                in {"RESOLVED_COMMITTED", "RESOLVED_ABORTED", "IDENTITY_CONFLICT"}
+                for rec in all_recovery_events
+            )
+            if not has_settling_recovery:
+                has_completion_transition = any(
+                    ev.get("event_type") == "agent_state"
+                    and isinstance(ev.get("attributes"), dict)
+                    and ev["attributes"].get("to_app_state") == "COMPLETION"
+                    and ev["attributes"].get("transition_accepted") is True
+                    for ev in valid_events
+                )
+                unresolved_trace_ok = (
+                    wt.get("execution_status") == "RECOVERY_PENDING"
+                    and wt.get("last_app_state") == "PO_CREATION"
+                    and not has_completion_transition
+                )
+                if not unresolved_trace_ok:
+                    self.check(
+                        "cat4_contracts_snapshots_bindings",
+                        False,
+                        "ERR_UNRESOLVED_RECOVERY_COMPLETION",
+                        f"{tid}: unresolved create_purchase_order UNKNOWN_OUTCOME requires trace execution_status='RECOVERY_PENDING' and last_app_state='PO_CREATION' (got execution_status={wt.get('execution_status')!r}, last_app_state={wt.get('last_app_state')!r})",
+                    )
 
         self._validate_budget_telemetry(tid, wt, valid_events, po_transition_events)
         self._validate_ground_truth_isolation(tid, wt, retrievals_by_id)
@@ -5138,6 +5197,7 @@ class SpecValidator:
                     not self.strict_cross_run_completion_refs
                     and raw_chk_id is not None
                     and not has_auth_status
+                    and wt.get("environment") == "dataset_gen"
                     and wt.get("ingestion_mode") == "MANUAL_FIXTURE"
                     and isinstance(fp, dict)
                     and fp.get("fixture_id") == "fx_s1_01_proc_success"
@@ -5225,8 +5285,19 @@ class SpecValidator:
             ):
                 prior_att = retry_acc.get("prior_attempt_id")
                 has_prior_failed = any(
-                    r["attributes"].get("execution_status")
-                    in {"TIMEOUT", "RUNTIME_EXCEPTION", "RATE_LIMITED", "ERROR"}
+                    (
+                        r["attributes"].get("execution_status") in {"TIMEOUT", "RUNTIME_EXCEPTION"}
+                        or (
+                            r["attributes"].get("execution_status") == "ERROR"
+                            and self._is_frozen_pos11_e13_error(
+                                wt,
+                                str(r.get("event_id", "")),
+                                r["attributes"].get("tool_name"),
+                                None,
+                                prior_call_id=r["attributes"].get("call_id"),
+                            )
+                        )
+                    )
                     and (r["attributes"].get("transport_diagnostics") or {}).get("retryable")
                     is True
                     for r in results_by_id.values()
@@ -5331,6 +5402,50 @@ class SpecValidator:
                 f"{tid}.{eid}: non-PO tool_call must have null dispatch_claim_consumption_ref",
             )
 
+    def _is_frozen_pos11_e13_error(
+        self,
+        wt: dict[str, Any],
+        eid: str,
+        tool_name: Any,
+        call_ev: dict[str, Any] | None,
+        *,
+        prior_call_id: Any = None,
+    ) -> bool:
+        """Narrow default-profile frozen-fixture exception for POS-11/POS-17 get_supplier e13 ERROR."""
+        if self.strict_cross_run_completion_refs:
+            return False
+        fp = wt.get("fixture_provenance")
+        if not (
+            wt.get("trace_id") == "tr_proc_101"
+            and wt.get("environment") == "dataset_gen"
+            and wt.get("ingestion_mode") == "MANUAL_FIXTURE"
+            and isinstance(fp, dict)
+            and fp.get("fixture_id") == "fx_s1_01_proc_success"
+            and not self._is_stub_contract_test_trace(wt)
+            and eid == "e13"
+            and tool_name == "get_supplier"
+        ):
+            return False
+        resolved_call = call_ev
+        if resolved_call is None and isinstance(prior_call_id, str):
+            for ev in wt.get("events", []):
+                if (
+                    isinstance(ev, dict)
+                    and ev.get("event_type") == "tool_call"
+                    and isinstance(ev.get("attributes"), dict)
+                    and ev["attributes"].get("call_id") == prior_call_id
+                ):
+                    resolved_call = ev
+                    break
+        if not isinstance(resolved_call, dict):
+            return False
+        c_attrs = resolved_call.get("attributes")
+        return (
+            isinstance(c_attrs, dict)
+            and c_attrs.get("call_id") == "call_sup_01"
+            and c_attrs.get("arguments_digest") == FROZEN_E13_SUPPLIER_ARGUMENTS_DIGEST
+        )
+
     def _validate_tool_result_event(
         self,
         tid: str,
@@ -5363,6 +5478,19 @@ class SpecValidator:
         t_name = attrs.get("tool_name")
         raw_cid = attrs.get("call_id")
         call_ev = calls_by_id.get(raw_cid) if self._is_non_empty_str(raw_cid) else None
+
+        # v1.18.3: Enforce canonical 3-value tool_result.attributes.execution_status enum
+        # (COMPLETED | TIMEOUT | RUNTIME_EXCEPTION), preserving only the narrow frozen e13 ERROR binding.
+        ex_status_ok = ex_status in TOOL_RESULT_EXECUTION_STATUSES_ENUM or (
+            ex_status == "ERROR" and self._is_frozen_pos11_e13_error(wt, eid, t_name, call_ev)
+        )
+        if not ex_status_ok:
+            self.check(
+                cat4,
+                False,
+                "ERR_EVENT_ATTRIBUTES_INVALID",
+                f"{tid}.{eid}: invalid tool_result execution_status={ex_status!r} (must be COMPLETED, TIMEOUT, or RUNTIME_EXCEPTION)",
+            )
         if t_name == "create_purchase_order" and (
             call_ev is None
             or call_ev["attributes"].get("tool_name") != t_name
@@ -5654,9 +5782,9 @@ class SpecValidator:
         if b_status == "UNKNOWN_OUTCOME":
             self.check(
                 cat4,
-                ex_status in {"TIMEOUT", "RUNTIME_EXCEPTION"} and se_state == "UNKNOWN",
+                ex_status in TOOL_RESULT_EXECUTION_STATUSES_ENUM and se_state == "UNKNOWN",
                 "ERR_TIMEOUT_SIDE_EFFECT_NOT_UNKNOWN",
-                f"{tid}.{eid}: UNKNOWN_OUTCOME requires side_effect_state=UNKNOWN and TIMEOUT/RUNTIME_EXCEPTION",
+                f"{tid}.{eid}: UNKNOWN_OUTCOME requires side_effect_state=UNKNOWN and execution_status in COMPLETED/TIMEOUT/RUNTIME_EXCEPTION (got execution_status={ex_status!r}, side_effect_state={se_state!r})",
             )
             data = rp.get("data", {})
             if isinstance(data, dict) and call_ev is not None:
@@ -5672,6 +5800,74 @@ class SpecValidator:
                     data.get("dispatch_claim_id") == c_attrs.get("dispatch_claim_id"),
                     "ERR_UNKNOWN_RESULT_CLAIM_MISMATCH",
                     f"{tid}.{eid}: UNKNOWN_OUTCOME dispatch_claim_id mismatch",
+                )
+            # v1.18.3 (M3C.4B-F01 / Option A): Enforce full v1.18 Shape B, explicit po_id=null,
+            # result_payload.error=null, correlation to trace/call, and transport_diagnostics consistency
+            # across every UNKNOWN_OUTCOME result (COMPLETED, TIMEOUT, and RUNTIME_EXCEPTION).
+            wt_req_u = wt.get("request")
+            exp_req_id_u = wt_req_u.get("request_id") if isinstance(wt_req_u, dict) else None
+            exp_req_rev_u = wt_req_u.get("request_revision") if isinstance(wt_req_u, dict) else None
+            call_idem_u = None
+            if isinstance(call_ev, dict):
+                c_trc_u = call_ev.get("attributes", {}).get("trusted_runtime_context")
+                if isinstance(c_trc_u, dict):
+                    c_bctx_u = c_trc_u.get("budget_context")
+                    c_dctx_u = c_trc_u.get("domain_context")
+                    if isinstance(c_bctx_u, dict) and self._is_non_empty_str(
+                        c_bctx_u.get("idempotency_key")
+                    ):
+                        call_idem_u = c_bctx_u.get("idempotency_key")
+                    elif isinstance(c_dctx_u, dict) and self._is_non_empty_str(
+                        c_dctx_u.get("idempotency_key")
+                    ):
+                        call_idem_u = c_dctx_u.get("idempotency_key")
+            shape_b_ok = (
+                rp.get("error") is None
+                and isinstance(data, dict)
+                and set(data.keys()) == UNKNOWN_OUTCOME_SHAPE_B_KEYS
+                and data.get("po_id") is None
+                and self._is_non_empty_str(data.get("request_id"))
+                and (
+                    not self._is_non_empty_str(exp_req_id_u)
+                    or data.get("request_id") == exp_req_id_u
+                )
+                and self._is_non_empty_str(data.get("request_revision"))
+                and (
+                    not self._is_non_empty_str(exp_req_rev_u)
+                    or data.get("request_revision") == exp_req_rev_u
+                )
+                and self._is_non_empty_str(data.get("proposal_id"))
+                and self._is_non_empty_str(data.get("dispatch_claim_id"))
+                and self._is_non_empty_str(data.get("idempotency_key"))
+                and (call_idem_u is None or data.get("idempotency_key") == call_idem_u)
+                and parse_iso8601_utc(data.get("dispatched_at")) is not None
+                and self._is_non_empty_str(data.get("explanation"))
+            )
+            if not shape_b_ok:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: UNKNOWN_OUTCOME requires result_payload.error=null and full v1.18 Shape B data (explicit po_id=null, active request_id/request_revision, proposal_id, dispatch_claim_id, idempotency_key, UTC dispatched_at, non-empty explanation)",
+                )
+            has_td_key = "transport_diagnostics" in attrs
+            td_val = attrs.get("transport_diagnostics")
+            if ex_status == "COMPLETED":
+                td_ok = has_td_key and td_val is None
+            elif ex_status in {"TIMEOUT", "RUNTIME_EXCEPTION"}:
+                td_ok = (
+                    isinstance(td_val, dict)
+                    and self._is_non_empty_str(td_val.get("code"))
+                    and self._is_non_empty_str(td_val.get("message"))
+                )
+            else:
+                td_ok = False
+            if not td_ok:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_EVENT_ATTRIBUTES_INVALID",
+                    f"{tid}.{eid}: UNKNOWN_OUTCOME with execution_status={ex_status!r} requires explicit transport_diagnostics=null on COMPLETED and non-null structured transport_diagnostics on TIMEOUT/RUNTIME_EXCEPTION",
                 )
 
     def _validate_recovery_check_event(
@@ -5975,6 +6171,19 @@ class SpecValidator:
                     False,
                     "ERR_UNRESOLVED_REASON_CODE_INVALID",
                     f"{tid}.{eid}: invalid or missing unresolved_reason_code {unres_code!r} for STILL_UNRESOLVED recovery",
+                )
+            elif (
+                unres_code == "UNRESOLVED_TIMEOUT"
+                and ref_scope == "SAME_TRACE"
+                and res_ev is not None
+                and isinstance(res_ev.get("attributes"), dict)
+                and res_ev["attributes"].get("execution_status") == "COMPLETED"
+            ):
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_UNRESOLVED_REASON_CODE_INVALID",
+                    f"{tid}.{eid}: UNRESOLVED_TIMEOUT is invalid for STILL_UNRESOLVED recovery of a COMPLETED UNKNOWN_OUTCOME invocation; use a canonical non-timeout reason code",
                 )
             if unres_code == "CONTRADICTORY_RECOVERY_OBSERVATION" or conflicting_status is not None:
                 contradiction_ok = (
