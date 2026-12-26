@@ -31,6 +31,7 @@ PREFIXED_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 # \A...\Z (not ^...$): `$` also matches before a trailing newline, which would let
 # '16000.00\n' pass as canonical Money.
 MONEY_AMOUNT_RE = re.compile(r"\A(?:0|[1-9][0-9]*)\.[0-9]{2}\Z")
+ISO8601_UTC_DATETIME_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z\Z")
 UNSANITIZED_FAULT_RE = re.compile(
     r"(?i)(postgresql://|postgres://|password=|api_key=|AIza[0-9A-Za-z\-_]{10,}|Traceback \(most recent call last\))"
 )
@@ -721,10 +722,12 @@ def compute_content_hash(text: str) -> str:
 
 
 def parse_iso8601_utc(ts: Any) -> datetime.datetime | None:
-    if not isinstance(ts, str) or not ts.endswith("Z"):
+    if not isinstance(ts, str) or ISO8601_UTC_DATETIME_RE.fullmatch(ts) is None:
         return None
     try:
         dt = datetime.datetime.fromisoformat(ts[:-1] + "+00:00")
+        if dt.tzinfo is None or dt.utcoffset() != datetime.timedelta(0):
+            return None
         return dt
     except ValueError:
         return None

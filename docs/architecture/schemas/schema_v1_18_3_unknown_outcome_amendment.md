@@ -39,7 +39,7 @@ Every `tool_result` with `result_payload.status == "UNKNOWN_OUTCOME"` (across `"
      - `proposal_id`: non-empty string equal to the referenced `tool_call.attributes.proposal_id` (`ERR_UNKNOWN_RESULT_PROPOSAL_MISMATCH`).
      - `dispatch_claim_id`: non-empty string equal to the referenced `tool_call.attributes.dispatch_claim_id` (`ERR_UNKNOWN_RESULT_CLAIM_MISMATCH`).
      - `idempotency_key`: non-empty string equal to the referenced `tool_call` trusted `idempotency_key`.
-     - `dispatched_at`: valid ISO-8601 UTC timestamp string (accepting millisecond, microsecond, and nanosecond precision).
+     - `dispatched_at`: valid ISO-8601 UTC date-time string with an explicit time component and `Z` UTC suffix (`YYYY-MM-DDTHH:MM:SS[.f{1,9}]Z`, yielding a timezone-aware UTC `datetime`, accepting whole-second, millisecond, microsecond, and nanosecond precision; date-only strings such as `"2026-12-22Z"` or naive/non-UTC timestamps reject with `ERR_EVENT_ATTRIBUTES_INVALID` in both validators and `ValueError` in the SDK builder).
      - `explanation`: non-empty string describing why the business effect remains unconfirmed.
 3. **`transport_diagnostics` Consistency:**
    - When `execution_status == "COMPLETED"`: `"transport_diagnostics"` **must be explicitly present with value `null`** (per `updated_schemas_v18.md` line 387 `R (Nullable)`). `ProcurementRuntimeEmitter.record_tool_result(...)` automatically emits explicit `"transport_diagnostics": null` for `UNKNOWN_OUTCOME` when `transport_diagnostics=None`.

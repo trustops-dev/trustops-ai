@@ -663,3 +663,74 @@ def test_sdk_unknown_outcome_helper_and_explicit_null_transport_diagnostics() ->
             dispatched_at="not-a-timestamp",
             explanation="Bad timestamp.",
         )
+
+
+# ---------------------------------------------------------------------------
+# 7. PR67-APP-01: Strict UTC Date-Time Validation on Shape B dispatched_at
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("strict_refs", [False, True])
+@pytest.mark.parametrize("exec_status", ["COMPLETED", "TIMEOUT", "RUNTIME_EXCEPTION"])
+def test_pr67_app_01_dispatched_at_requires_time_component_and_aware_utc(
+    strict_refs: bool, exec_status: str
+) -> None:
+    """PR67-APP-01: Require explicit UTC time component on Shape B dispatched_at in both validators and SDK builder."""
+    base = _build_unresolved_unknown_po_envelope(execution_status=exec_status)
+
+    def _po_data(d: dict[str, Any]) -> dict[str, Any]:
+        return next(
+            ev["attributes"]["result_payload"]["data"]
+            for ev in d["events"]
+            if ev["event_type"] == "tool_result"
+            and ev["attributes"].get("tool_name") == "create_purchase_order"
+        )
+
+    valid_timestamps = (
+        "2026-12-22T10:15:30Z",
+        "2026-12-22T10:15:30.123Z",
+        "2026-12-22T10:15:30.123456Z",
+        "2026-12-22T10:15:30.123456789Z",
+    )
+    for ts in valid_timestamps:
+        env_ok = copy.deepcopy(base)
+        data_ok = _po_data(env_ok)
+        data_ok["dispatched_at"] = ts
+        built = ProcurementRuntimeEmitter.build_unknown_outcome_po_result_payload(
+            **{k: v for k, v in data_ok.items() if k != "po_id"}
+        )
+        assert built["data"]["dispatched_at"] == ts
+        for fn in _both_validators():
+            res = fn(
+                copy.deepcopy(env_ok),
+                approval_validation_profile="provisional_draft",
+                strict_cross_run_completion_refs=strict_refs,
+            )
+            assert res.passed is True, f"{exec_status} valid ts={ts!r} failed: {res.failures}"
+
+    invalid_timestamps = (
+        "2026-12-22Z",
+        "2026-12-22",
+        "2026-12-22T10:15Z",
+        "2026-12-22T10:15:30",
+        "2026-12-22 10:15:30Z",
+        "2026-12-22T10:15:30+00:00",
+        "2026-12-22T10:15:30.123Z\n",
+        "2026-02-30T10:15:30Z",
+    )
+    for bad_ts in invalid_timestamps:
+        env_bad = copy.deepcopy(base)
+        data_bad = _po_data(env_bad)
+        data_bad["dispatched_at"] = bad_ts
+        with pytest.raises(ValueError, match="dispatched_at"):
+            ProcurementRuntimeEmitter.build_unknown_outcome_po_result_payload(
+                **{k: v for k, v in data_bad.items() if k != "po_id"}
+            )
+        for fn in _both_validators():
+            res = fn(
+                copy.deepcopy(env_bad),
+                approval_validation_profile="provisional_draft",
+                strict_cross_run_completion_refs=strict_refs,
+            )
+            assert res.passed is False, f"{exec_status} invalid ts={bad_ts!r} unexpectedly passed"
+            assert "ERR_EVENT_ATTRIBUTES_INVALID" in res.failure_codes
