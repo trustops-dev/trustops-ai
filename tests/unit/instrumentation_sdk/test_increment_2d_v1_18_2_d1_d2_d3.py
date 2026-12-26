@@ -524,9 +524,9 @@ def test_validator_v1_13_0_and_sdk_v0_5_1_synchronized() -> None:
         hashlib.sha256(pkg_val.read_bytes()).hexdigest()
         == hashlib.sha256(script_val.read_bytes()).hexdigest()
     )
-    assert VALIDATOR_VERSION == "1.13.0"
-    assert schema_validator.VALIDATOR_VERSION == "1.13.0"
-    assert SDK_VERSION == "0.5.1-week3-stub-contract-test"
+    assert VALIDATOR_VERSION == "1.14.0"
+    assert schema_validator.VALIDATOR_VERSION == "1.14.0"
+    assert SDK_VERSION == "0.5.2-week3-stub-contract-test"
 
 
 # ---------------------------------------------------------------------------
@@ -548,7 +548,7 @@ def test_combined_d1_d2_d3_stub_envelope_passes_tier1_and_l2(strict_refs: bool) 
             require_verified_policy_retrieval=False,
         )
         assert res.passed is True, res.failures
-        assert res.validator_version == "1.13.0"
+        assert res.validator_version == "1.14.0"
 
 
 @pytest.mark.parametrize("strict_refs", [False, True])
@@ -1968,6 +1968,9 @@ def test_pos17_legacy_compatibility_scope_omission_and_malformed_ids() -> None:
     matched_strict["events"][-1]["attributes"]["claimed_actions"][0]["authorization_check_id"] = (
         "chk_101"
     )
+    suite_mod["find_event"](matched_strict, "e13")["attributes"]["execution_status"] = (
+        "RUNTIME_EXCEPTION"
+    )
     for fn in _both_validators():
         res_ok_def = fn(
             copy.deepcopy(matched),
@@ -2016,10 +2019,13 @@ def test_pos17_legacy_compatibility_scope_omission_and_malformed_ids() -> None:
     changed_fixture["fixture_provenance"]["fixture_id"] = "fx_other"
     changed_mode = copy.deepcopy(wt)
     changed_mode["ingestion_mode"] = "LIVE_RUNTIME"
+    changed_env = copy.deepcopy(wt)
+    changed_env["environment"] = "test"
     for label, mutated in (
         ("changed_justification", changed_just),
         ("changed_fixture_id", changed_fixture),
         ("live_runtime_mode", changed_mode),
+        ("changed_environment", changed_env),
     ):
         for fn in _both_validators():
             for strict_flag in (False, True):
