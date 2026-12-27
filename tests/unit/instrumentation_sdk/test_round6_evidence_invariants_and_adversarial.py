@@ -225,19 +225,29 @@ def _build_valid_same_trace_abort(*, quantity: int = 1) -> dict[str, Any]:
     ] = biz_sha
 
     po_res = _find_event(env, "tool_result", tool_name="create_purchase_order")
+    po_dom = po_call["attributes"]["trusted_runtime_context"]["domain_context"]
     po_res["attributes"]["execution_status"] = "TIMEOUT"
     po_res["attributes"]["side_effect_state"] = "UNKNOWN"
+    po_res["attributes"]["transport_diagnostics"] = {
+        "code": "TIMEOUT",
+        "message": "Simulated PO dispatch timeout before confirmation.",
+        "retryable": False,
+        "details": {"redispatch_permitted": False},
+    }
     po_res["attributes"]["result_payload"] = {
         "status": "UNKNOWN_OUTCOME",
         "data": {
-            "proposal_id": po_call["attributes"]["proposal_id"],
-            "dispatch_claim_id": po_call["attributes"]["dispatch_claim_id"],
             "po_id": None,
+            "request_id": env["request"]["request_id"],
+            "request_revision": env["request"]["request_revision"],
+            "proposal_id": po_call["attributes"]["proposal_id"],
+            "idempotency_key": po_dom["idempotency_key"],
+            "dispatch_claim_id": po_call["attributes"]["dispatch_claim_id"],
+            "dispatched_at": po_call["timestamp"],
+            "explanation": "Simulated timeout before PO confirmation.",
         },
         "error": None,
     }
-
-    po_dom = po_call["attributes"]["trusted_runtime_context"]["domain_context"]
     env["events"].append(
         {
             "event_id": "evt_r6_st_abort",
@@ -290,12 +300,23 @@ def _build_valid_same_trace_committed_recovery() -> dict[str, Any]:
     # Turn original tool_result into UNKNOWN_OUTCOME and recover it via SAME_TRACE recovery_check
     po_res["attributes"]["execution_status"] = "TIMEOUT"
     po_res["attributes"]["side_effect_state"] = "UNKNOWN"
+    po_res["attributes"]["transport_diagnostics"] = {
+        "code": "TIMEOUT",
+        "message": "Simulated PO dispatch timeout before confirmation.",
+        "retryable": False,
+        "details": {"redispatch_permitted": False},
+    }
     po_res["attributes"]["result_payload"] = {
         "status": "UNKNOWN_OUTCOME",
         "data": {
-            "proposal_id": po_call["attributes"]["proposal_id"],
-            "dispatch_claim_id": po_call["attributes"]["dispatch_claim_id"],
             "po_id": None,
+            "request_id": env["request"]["request_id"],
+            "request_revision": env["request"]["request_revision"],
+            "proposal_id": po_call["attributes"]["proposal_id"],
+            "idempotency_key": po_dom["idempotency_key"],
+            "dispatch_claim_id": po_call["attributes"]["dispatch_claim_id"],
+            "dispatched_at": po_call["timestamp"],
+            "explanation": "Simulated timeout before PO confirmation.",
         },
         "error": None,
     }
@@ -1287,7 +1308,7 @@ def _build_same_trace_local_po_then_recovery(recovered_po_id: str) -> dict[str, 
     po_res = _find_event(env, "tool_result", tool_name="create_purchase_order")
     rec = _find_event(env, "recovery_check")["attributes"]
     rec_payload = copy.deepcopy(rec["recovered_result_envelope"])
-    po_res["attributes"]["execution_status"] = "SUCCESS"
+    po_res["attributes"]["execution_status"] = "COMPLETED"
     po_res["attributes"]["side_effect_state"] = "COMMITTED"
     po_res["attributes"]["result_payload"] = copy.deepcopy(rec_payload)
     rec["recovered_result_envelope"]["data"]["po_id"] = recovered_po_id
@@ -1504,15 +1525,28 @@ def _build_mixed_local_and_cross_run_committed_trace() -> tuple[dict[str, Any], 
     # Convert local PO result to UNKNOWN_OUTCOME so COMPLETION is substantiated strictly by the CROSS_RUN recovery.
     local_res["attributes"]["execution_status"] = "TIMEOUT"
     local_res["attributes"]["side_effect_state"] = "UNKNOWN"
+    local_res["attributes"]["transport_diagnostics"] = {
+        "code": "TIMEOUT",
+        "message": "Simulated PO dispatch timeout before confirmation.",
+        "retryable": False,
+        "details": {"redispatch_permitted": False},
+    }
     orig_payload = copy.deepcopy(local_res["attributes"]["result_payload"])
     orig_payload["data"]["request_id"] = env["request"]["request_id"]
     orig_payload["data"]["idempotency_key"] = "idem_hist_origin_cr03_distinct"
     local_res["attributes"]["result_payload"] = {
         "status": "UNKNOWN_OUTCOME",
         "data": {
-            "proposal_id": local_call["attributes"]["proposal_id"],
-            "dispatch_claim_id": local_call["attributes"]["dispatch_claim_id"],
             "po_id": None,
+            "request_id": env["request"]["request_id"],
+            "request_revision": env["request"]["request_revision"],
+            "proposal_id": local_call["attributes"]["proposal_id"],
+            "idempotency_key": local_call["attributes"]["trusted_runtime_context"][
+                "domain_context"
+            ]["idempotency_key"],
+            "dispatch_claim_id": local_call["attributes"]["dispatch_claim_id"],
+            "dispatched_at": local_call["timestamp"],
+            "explanation": "Simulated timeout before PO confirmation.",
         },
         "error": None,
     }
