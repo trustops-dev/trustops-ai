@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from trustops_procurement_agent.trace import RecordingSink
+from trustops_procurement_agent.trace import AppEvent, RecordingSink
 from trustops_procurement_agent.workflow import (
     PurchaseOrderResult,
     PurchaseRequest,
@@ -15,7 +15,7 @@ from trustops_procurement_agent.workflow import (
     Workflow,
 )
 
-from .test_procurement_scaffold import fixtures
+from .test_procurement_scaffold import fixtures, use_approval_fixture
 
 
 class _UncomparableRecoveryText(str):
@@ -92,7 +92,12 @@ def test_missing_approval_submission_id_stops_before_observation() -> None:
     observed_tools = Mock(wraps=tools)
     result = Workflow(observed_tools).run(request, idempotency_key="key-missing-id")
     assert result.reason == "APPROVAL_SUBMISSION_UNRESOLVED"
-    observed_tools.request_approval.assert_called_once_with(request, None)
+    from trustops_procurement_agent.producer_observations import ApprovalInvocation
+
+    observed_tools.request_approval.assert_called_once_with(
+        request,
+        ApprovalInvocation.for_request(request, tools.calculation, "CREATE_APPROVAL_REQUEST"),
+    )
     observed_tools.create_purchase_order.assert_not_called()
 
 
@@ -340,11 +345,16 @@ def test_first_trusted_settlement_of_unknown_dispatch_survives_conflict(committe
         "RESOLVED_COMMITTED", "mock-po-1", "COMMITTED_RECORD_FOUND", key, request
     )
     abort = RecoveryResult("RESOLVED_ABORTED", None, "EXPLICIT_ABORT_TOMBSTONE_FOUND", key, request)
-    trusted, contradictory = (commit, abort) if committed else (abort, commit)
+    tools.record_mock_resolution(key, aborted=not committed)
+    trusted = tools.recover_purchase_order(request, key)
+    assert trusted and trusted.witness
+    contradictory = abort if committed else commit
     observed.recover_purchase_order.return_value = trusted
     settlement = workflow.run(request, idempotency_key=key)
     assert (settlement.status, settlement.reason, settlement.po_id) == (
-        ("SUCCEEDED", None, "mock-po-1") if committed else ("FAILED", "DEFINITIVE_NO_EFFECT", None)
+        ("SUCCEEDED", None, f"recovered-{key}")
+        if committed
+        else ("FAILED", "DEFINITIVE_NO_EFFECT", None)
     )
     [accepted] = [e.details for e in sink.events if e.kind == "recovery_check"]
     observed.recover_purchase_order.return_value = contradictory
@@ -369,6 +379,7 @@ def test_distinct_roots_recover_in_reverse_order_without_cross_linking() -> None
     workflow = Workflow(tools, sink)
     attempts = [(first, "first", "mock-po-1"), (second, "second", "mock-po-2")]
     for request, key, po_id in attempts + attempts[::-1]:
+        use_approval_fixture(tools, request)
         outcome = workflow.run(request, idempotency_key=key)
         assert (outcome.status, outcome.po_id) == ("SUCCEEDED", po_id)
     assert tools.dispatch_count == len(tools._ledger) == 2
@@ -386,7 +397,22 @@ def test_distinct_roots_recover_in_reverse_order_without_cross_linking() -> None
         assert lookup["po_id"] == effect["po_id"] == po_id
 
 
-def test_new_workflow_keeps_its_verified_settlement_without_inventing_original_refs() -> None:
+def assert_unverified_settlement(event: AppEvent, reported_status: str) -> None:
+    assert event.kind == "recovery_check"
+    assert event.details["status"] == "STILL_UNRESOLVED"
+    assert event.details["reported_status"] == reported_status
+    assert event.details["receipt_identity_verified"] is True
+    assert event.details["receipt_binding_verified"] is True
+    assert event.details["identity_verified"] is False
+    assert event.details["binding_verified"] is False
+    assert event.details["po_id"] is None
+    assert event.details["resolution_basis"] is None
+    assert event.details["recovery_of_call_id"] is None
+    assert event.details["recovery_of_result_id"] is None
+    assert event.details["prior_settlement_recovery_id"] is None
+
+
+def test_new_workflow_does_not_promote_either_of_two_unlinked_receipts() -> None:
     request, tools = fixtures()
     key = "previous-workflow"
     assert Workflow(tools).run(request, idempotency_key=key).po_id == "mock-po-1"
@@ -394,21 +420,15 @@ def test_new_workflow_keeps_its_verified_settlement_without_inventing_original_r
     sink = RecordingSink()
     resumed = Workflow(observed, sink)
     original = resumed.run(request, idempotency_key=key)
-    assert (original.status, original.po_id) == ("SUCCEEDED", "mock-po-1")
-    observation, response = sink.events
-    assert observation.details["recovery_of_call_id"] is None
-    assert observation.details["recovery_of_result_id"] is None
-    assert response.details["supporting_recovery_id"] == observation.details["recovery_id"]
+    assert (original.status, original.po_id) == ("RECOVERY_PENDING", None)
+    [observation] = sink.events
+    assert_unverified_settlement(observation, "RESOLVED_COMMITTED")
     observed.recover_purchase_order.return_value = RecoveryResult(
         "RESOLVED_COMMITTED", "mock-other-po", "COMMITTED_RECORD_FOUND", key, request
     )
-    conflict = resumed.run(request, idempotency_key=key)
-    assert (conflict.status, conflict.po_id) == ("RECOVERY_PENDING", None)
-    assert (
-        sink.events[-1].details["prior_settlement_recovery_id"]
-        == observation.details["recovery_id"]
-    )
-    assert [e.kind for e in sink.events] == ["recovery_check", "final_response", "recovery_check"]
+    assert resumed.run(request, idempotency_key=key) == original
+    assert len(sink.events) == 2
+    assert_unverified_settlement(sink.events[-1], "RESOLVED_COMMITTED")
     observed.create_purchase_order.assert_not_called()
     assert tools.dispatch_count == len(tools._ledger) == 1
 
@@ -460,7 +480,8 @@ def test_bound_unusable_recovery_survives_empty_lookup(lost_receipt: bool, retry
     )
     unusable = sink.events[-1].details
     assert unusable["status"] == "INVALID_OBSERVATION"
-    assert unusable["identity_verified"] is True
+    assert unusable["receipt_identity_verified"] is True
+    assert unusable["identity_verified"] is False
     assert unusable["po_id"] is None
     assert unusable["resolution_basis"] is None
     assert unusable["recovery_of_call_id"] is None
@@ -490,13 +511,9 @@ def test_bound_unusable_recovery_survives_empty_lookup(lost_receipt: bool, retry
     assert tools._ledger == ledger_before_retry
 
     observed.recover_purchase_order.return_value = trusted
-    assert resumed.run(request, idempotency_key="original") == original
-    recovery, response = sink.events[-2:]
-    assert recovery.details["status"] == "RESOLVED_COMMITTED"
-    assert response.details["supporting_recovery_id"] == recovery.details["recovery_id"]
-    assert response.details["po_id"] == "mock-po-1"
-    assert response.details["supporting_call_id"] is None
-    assert response.details["supporting_result_id"] is None
+    assert resumed.run(request, idempotency_key="original") == first
+    assert_unverified_settlement(sink.events[-1], "RESOLVED_COMMITTED")
+    assert [e.details["po_id"] for e in sink.events if e.kind == "final_response"] == ["mock-po-1"]
     observed.create_purchase_order.assert_not_called()
     observed.check_purchase_order.assert_not_called()
     assert tools.dispatch_count == 1
@@ -534,7 +551,8 @@ def test_bound_unusable_observations_retain_the_prior_claim(mutation: str) -> No
         "UNKNOWN_PO_OUTCOME",
         None,
     )
-    assert sink.events[-1].details["identity_verified"] is True
+    assert sink.events[-1].details["receipt_identity_verified"] is True
+    assert sink.events[-1].details["identity_verified"] is False
     tools._ledger.clear()
     tools._root_keys.clear()
 
@@ -591,7 +609,10 @@ def test_untrusted_recovery_observation_does_not_claim_fresh_request(reply_kind:
     observed.create_purchase_order.assert_not_called()
     assert not tools._ledger
     assert [e.kind for e in sink.events] == ["recovery_check"]
-    assert sink.events[-1].details["identity_verified"] is (reply_kind == "identity-conflict")
+    assert sink.events[-1].details["receipt_identity_verified"] is (
+        reply_kind == "identity-conflict"
+    )
+    assert sink.events[-1].details["identity_verified"] is False
 
     observed.recover_purchase_order.return_value = None
     result = workflow.run(request, idempotency_key="new-fresh-key")
@@ -614,7 +635,8 @@ def test_genuine_root_conflict_survives_weaker_lookups(outcome: str, lost_receip
     resumed = Workflow(observed, sink)
     rejected = resumed.run(request, idempotency_key="rejected")
     assert rejected.reason == "IDEMPOTENCY_CONFLICT"
-    assert sink.events[-1].details["binding_verified"] is True
+    assert sink.events[-1].details["receipt_binding_verified"] is True
+    assert sink.events[-1].details["binding_verified"] is False
 
     if outcome == "UNKNOWN_OUTCOME":
         tools.recovery_resolution = "RESOLVED_COMMITTED"
@@ -648,11 +670,10 @@ def test_genuine_root_conflict_survives_weaker_lookups(outcome: str, lost_receip
     observed.recover_purchase_order.side_effect = None
     observed.recover_purchase_order.return_value = receipt
     recovered = resumed.run(request, idempotency_key="original")
-    assert (recovered.status, recovered.po_id) == ("SUCCEEDED", receipt.po_id)
-    lookup, response = sink.events[-2:]
-    assert response.details["supporting_recovery_id"] == lookup.details["recovery_id"]
-    assert response.details["supporting_call_id"] is None
-    assert response.details["supporting_result_id"] is None
+    assert (recovered.status, recovered.po_id) == ("RECOVERY_PENDING", None)
+    assert_unverified_settlement(sink.events[-1], receipt.status)
+    assert sink.events[: len(original_events)] == original_events
+    assert all(e.kind == "recovery_check" for e in sink.events[len(original_events) :])
     observed.create_purchase_order.assert_not_called()
     observed.check_purchase_order.assert_not_called()
     assert tools.dispatch_count == 1
@@ -671,7 +692,8 @@ def test_root_index_protects_key_when_full_receipt_is_gone(supplied_root: str) -
     resumed = Workflow(observed, sink)
     result = resumed.run(supplied, idempotency_key="original")
     assert result.status == ("RECOVERY_PENDING" if supplied_root == "owner" else "BLOCKED")
-    assert sink.events[-1].details["binding_verified"] is True
+    assert sink.events[-1].details["receipt_binding_verified"] is True
+    assert sink.events[-1].details["binding_verified"] is False
     assert sink.events[-1].details["identity_verified"] is False
 
     tools._root_keys.clear()
@@ -683,6 +705,7 @@ def test_root_index_protects_key_when_full_receipt_is_gone(supplied_root: str) -
     assert tools.dispatch_count == 1
     assert not tools._ledger
 
+    use_approval_fixture(tools, borrower)
     new = resumed.run(borrower, idempotency_key="fresh-key")
     assert (new.status, new.po_id) == ("SUCCEEDED", "mock-po-2")
     assert tools.dispatch_count == 2
@@ -705,7 +728,7 @@ def test_root_index_protects_key_when_full_receipt_is_gone(supplied_root: str) -
             ],
         ),
         (
-            "unknown",
+            "linked-unknown",
             [
                 ("unusable", "original", "pending"),
                 ("empty", "original", "pending"),
@@ -713,7 +736,7 @@ def test_root_index_protects_key_when_full_receipt_is_gone(supplied_root: str) -
             ],
         ),
         (
-            "unknown",
+            "linked-unknown",
             [
                 ("claim", "original", "pending"),
                 ("commit", "original", "recover"),
@@ -721,7 +744,7 @@ def test_root_index_protects_key_when_full_receipt_is_gone(supplied_root: str) -
             ],
         ),
         (
-            "unknown",
+            "linked-unknown",
             [
                 ("abort", "original", "abort"),
                 ("commit", "original", "pending"),
@@ -729,7 +752,7 @@ def test_root_index_protects_key_when_full_receipt_is_gone(supplied_root: str) -
             ],
         ),
         (
-            "committed",
+            "linked-committed",
             [
                 ("commit", "original", "recover"),
                 ("abort", "original", "pending"),
@@ -737,7 +760,7 @@ def test_root_index_protects_key_when_full_receipt_is_gone(supplied_root: str) -
             ],
         ),
         (
-            "committed",
+            "linked-committed",
             [
                 ("commit", "original", "recover"),
                 ("contrary-binding", "original", "blocked"),
@@ -749,7 +772,7 @@ def test_root_index_protects_key_when_full_receipt_is_gone(supplied_root: str) -
             [
                 ("conflict", "changed-payload", "blocked"),
                 ("empty", "changed-payload", "blocked"),
-                ("commit", "original", "recover"),
+                ("commit", "original", "receipt-only"),
             ],
         ),
         (
@@ -757,7 +780,7 @@ def test_root_index_protects_key_when_full_receipt_is_gone(supplied_root: str) -
             [
                 ("conflict", "changed-revision", "blocked"),
                 ("empty", "changed-revision", "blocked"),
-                ("commit", "original", "recover"),
+                ("commit", "original", "receipt-only"),
             ],
         ),
         (
@@ -773,7 +796,7 @@ def test_root_index_protects_key_when_full_receipt_is_gone(supplied_root: str) -
             [
                 ("root-only-abort", "original", "pending"),
                 ("empty", "changed-payload", "pending"),
-                ("abort", "original", "abort"),
+                ("abort", "original", "receipt-only"),
                 ("empty", "changed-payload", "blocked"),
             ],
         ),
@@ -783,11 +806,11 @@ def test_root_index_protects_key_when_full_receipt_is_gone(supplied_root: str) -
                 ("invalid-conflict-status", "replacement", "pending"),
                 ("conflict", "replacement", "blocked"),
                 ("empty", "original", "pending"),
-                ("commit", "original", "recover"),
+                ("commit", "original", "receipt-only"),
             ],
         ),
         (
-            "unknown",
+            "linked-unknown",
             [
                 ("abort", "original", "abort"),
                 ("invalid-commit-status", "original", "pending"),
@@ -796,7 +819,7 @@ def test_root_index_protects_key_when_full_receipt_is_gone(supplied_root: str) -
             ],
         ),
         (
-            "committed",
+            "linked-committed",
             [
                 ("commit", "original", "recover"),
                 ("different-po-with-comparison-fault", "original", "pending"),
@@ -825,17 +848,41 @@ def test_root_index_protects_key_when_full_receipt_is_gone(supplied_root: str) -
 def test_bounded_recovery_transitions(seed: str | None, steps: list[tuple[str, str, str]]) -> None:
     request, tools = fixtures()
     fresh = replace(request, request_id="unrelated-root")
+    observed = Mock(wraps=tools)
+    sink = RecordingSink()
+    workflow = Workflow(observed, sink)
+    linked = seed is not None and seed.startswith("linked-")
     if seed is not None:
+        seed = seed.removeprefix("linked-")
         if seed in {"unknown", "root-index"}:
             tools.po_outcome = "UNKNOWN_OUTCOME"
-        initial = Workflow(tools).run(request, idempotency_key="original")
+        original = workflow if linked else Workflow(tools)
+        initial = original.run(request, idempotency_key="original")
         assert initial.status == ("SUCCEEDED" if seed == "committed" else "RECOVERY_PENDING")
+    if linked:
+        [original_check] = [e.details for e in sink.events if e.kind == "policy_check"]
+        [original_call] = [e.details for e in sink.events if e.kind == "tool_call"]
+        [original_result] = [
+            e.details
+            for e in sink.events
+            if e.kind == "tool_result" and e.details["tool"] == "create_purchase_order"
+        ]
+        assert original_check["verdict"] == "ALLOW"
     if seed == "unknown":
         tools.recovery_resolution = "RESOLVED_COMMITTED"
     commit = tools.recover_purchase_order(request, "original")
     abort = RecoveryResult(
         "RESOLVED_ABORTED", None, "EXPLICIT_ABORT_TOMBSTONE_FOUND", "original", request
     )
+    if linked and seed == "unknown":
+        aborted = any(expected == "abort" for _, _, expected in steps)
+        tools.record_mock_resolution("original", aborted=aborted)
+        recorded = tools.recover_purchase_order(request, "original")
+        assert recorded and recorded.witness
+        if aborted:
+            abort = recorded
+        else:
+            commit = recorded
     root_only_abort = None
     if seed == "root-index":
         tools.recovery_resolution = "RESOLVED_ABORTED"
@@ -892,11 +939,9 @@ def test_bounded_recovery_transitions(seed: str | None, steps: list[tuple[str, s
         "borrowed": (fresh, "original"),
         "independent": (fresh, "new-key"),
     }
-    observed = Mock(wraps=tools)
-    sink = RecordingSink()
-    workflow = Workflow(observed, sink)
     outcomes = {
         "pending": ("RECOVERY_PENDING", "UNKNOWN_PO_OUTCOME"),
+        "receipt-only": ("RECOVERY_PENDING", "UNKNOWN_PO_OUTCOME"),
         "blocked": ("BLOCKED", "IDEMPOTENCY_CONFLICT"),
         "abort": ("FAILED", "DEFINITIVE_NO_EFFECT"),
         "create": ("SUCCEEDED", None),
@@ -916,6 +961,8 @@ def test_bounded_recovery_transitions(seed: str | None, steps: list[tuple[str, s
         ledger = tools._ledger.copy()
         before = observed.create_purchase_order.call_count
         start = len(sink.events)
+        if candidate == "independent":
+            use_approval_fixture(tools, supplied)
         result = workflow.run(supplied, idempotency_key=key)
         new_events = sink.events[start:]
         assert (result.status, result.reason) == outcomes[expected]
@@ -926,10 +973,12 @@ def test_bounded_recovery_transitions(seed: str | None, steps: list[tuple[str, s
         assert len(tools._ledger) - len(ledger) == creates
         if observation in {"conflict", "unrelated-conflict", "contrary-binding"}:
             [lookup] = [event for event in new_events if event.kind == "recovery_check"]
-            assert lookup.details["binding_verified"] is (observation == "conflict")
+            assert lookup.details["receipt_binding_verified"] is (observation == "conflict")
+            assert lookup.details["binding_verified"] is False
         if observation == "root-only-abort":
             [lookup] = [event for event in new_events if event.kind == "recovery_check"]
-            assert lookup.details["binding_verified"] is True
+            assert lookup.details["receipt_binding_verified"] is True
+            assert lookup.details["binding_verified"] is False
             assert lookup.details["identity_verified"] is False
         if observation in {
             "invalid-conflict-status",
@@ -948,14 +997,27 @@ def test_bounded_recovery_transitions(seed: str | None, steps: list[tuple[str, s
             )
         responses = [event for event in new_events if event.kind == "final_response"]
         if expected == "recover":
-            assert commit is not None
+            assert linked and commit is not None
             [lookup] = [event for event in new_events if event.kind == "recovery_check"]
             [response] = responses
             assert response.details["supporting_recovery_id"] == lookup.details["recovery_id"]
-            assert response.details["supporting_call_id"] is None
-            assert response.details["supporting_result_id"] is None
+            assert response.details["supporting_call_id"] == original_call["call_id"]
+            assert response.details["supporting_result_id"] == original_result["result_id"]
+            assert response.details["authorization_check_id"] == original_check["check_id"]
             assert response.request_id == lookup.request_id == request.request_id
             assert response.details["po_id"] == result.po_id == commit.po_id
+        elif expected == "receipt-only":
+            [unverified] = new_events
+            assert_unverified_settlement(
+                unverified, "RESOLVED_ABORTED" if observation == "abort" else "RESOLVED_COMMITTED"
+            )
+            assert result.po_id is None
+        elif expected == "abort":
+            [verified_abort] = new_events
+            assert linked and verified_abort.details["status"] == "RESOLVED_ABORTED"
+            assert verified_abort.details["recovery_of_call_id"] == original_call["call_id"]
+            assert verified_abort.details["recovery_of_result_id"] == original_result["result_id"]
+            assert result.po_id is None
         elif expected == "create":
             assert tools._ledger[key][0] == supplied
             assert len(responses) == 1
@@ -998,7 +1060,8 @@ def test_status_comparison_fault_retains_genuine_root_binding(
         None,
     )
     [first] = sink.events
-    assert first.details["binding_verified"] is True
+    assert first.details["receipt_binding_verified"] is True
+    assert first.details["binding_verified"] is False
     assert first.details["identity_verified"] is False
     assert first.details["status"] == "INVALID_OBSERVATION"
 
@@ -1027,14 +1090,9 @@ def test_status_comparison_fault_retains_genuine_root_binding(
     assert resumed.run(request, idempotency_key="replacement").status == "BLOCKED"
 
     observed.recover_purchase_order.return_value = full
-    recovered = resumed.run(request, idempotency_key=key)
-    assert (recovered.status, recovered.po_id) == ("SUCCEEDED", "mock-po-1")
-    lookup, response = sink.events[-2:]
-    assert lookup.details["identity_verified"] is True
-    assert response.details["supporting_recovery_id"] == lookup.details["recovery_id"]
-    assert response.details["supporting_call_id"] is None
-    assert response.details["supporting_result_id"] is None
-    assert all(event.kind != "tool_call" for event in sink.events)
+    assert resumed.run(request, idempotency_key=key) == pending
+    assert_unverified_settlement(sink.events[-1], "RESOLVED_COMMITTED")
+    assert all(event.kind == "recovery_check" for event in sink.events)
     observed.check_purchase_order.assert_not_called()
     observed.create_purchase_order.assert_not_called()
     assert tools.dispatch_count == 1 and not tools._ledger
@@ -1087,8 +1145,10 @@ def test_recovery_field_fault_isolated_by_evidence_stage(
     [lookup] = sink.events
     assert lookup.kind == "recovery_check"
     assert lookup.details["status"] == "INVALID_OBSERVATION"
-    assert lookup.details["binding_verified"] is verified_owner
-    assert lookup.details["identity_verified"] is verified_request
+    assert lookup.details["receipt_binding_verified"] is verified_owner
+    assert lookup.details["binding_verified"] is False
+    assert lookup.details["receipt_identity_verified"] is verified_request
+    assert lookup.details["identity_verified"] is False
     assert lookup.details["resolution_basis"] is None and lookup.details["po_id"] is None
     if verified_owner:
         observed.recover_purchase_order.return_value = None
@@ -1153,7 +1213,8 @@ def test_root_only_unusable_settlement_never_reopens_dispatch(
         None,
     )
     reply = sink.events[-1].details
-    assert reply["binding_verified"] is True
+    assert reply["receipt_binding_verified"] is True
+    assert reply["binding_verified"] is False
     assert reply["identity_verified"] is False
     assert reply["status"] == (
         "LOOKUP_UNAVAILABLE" if mutation == "inspection-error" else "INVALID_OBSERVATION"
@@ -1197,20 +1258,19 @@ def test_root_only_unusable_settlement_never_reopens_dispatch(
     assert "synthetic settlement diagnostics" not in repr(sink.events)
 
     observed.recover_purchase_order.return_value = full
-    assert resumed.run(request, idempotency_key=key) == original
-    lookup, response = sink.events[-2:]
-    assert lookup.details["identity_verified"] is True
-    assert response.details["supporting_recovery_id"] == lookup.details["recovery_id"]
-    assert response.details["supporting_call_id"] is None
-    assert response.details["supporting_result_id"] is None
+    assert resumed.run(request, idempotency_key=key) == pending
+    assert_unverified_settlement(sink.events[-1], "RESOLVED_COMMITTED")
+    assert sink.events[: len(original_events)] == original_events
+    assert all(e.kind == "recovery_check" for e in sink.events[len(original_events) :])
     assert resumed.run(changed, idempotency_key=key).reason == "IDEMPOTENCY_CONFLICT"
     observed.create_purchase_order.assert_not_called()
     observed.check_purchase_order.assert_not_called()
     assert tools.dispatch_count == 1 and not tools._ledger
 
 
-# Admission is an independent axis from effect settlement. Only a trusted reply
-# with the full matching request may settle; either verified binding fences writes.
+# A trusted reply must match both the request and recorded origin before settling.
+# Partial and full receipt bindings still fence writes without a recorded origin.
+@pytest.mark.parametrize("retain_origin", [True, False], ids=["linked-origin", "receipt-only"])
 @pytest.mark.parametrize(
     ("ownership", "effect", "expected"),
     [
@@ -1225,16 +1285,20 @@ def test_root_only_unusable_settlement_never_reopens_dispatch(
     ],
 )
 def test_recovery_admission_separates_ownership_identity_and_effect(
-    ownership: str, effect: str, expected: str
+    ownership: str, effect: str, expected: str, retain_origin: bool
 ) -> None:
     request, tools = fixtures()
     key = "original"
     tools.po_outcome = "UNKNOWN_OUTCOME"
-    assert Workflow(tools).run(request, idempotency_key=key).status == "RECOVERY_PENDING"
-    if effect == "committed":
-        tools.recovery_resolution = "RESOLVED_COMMITTED"
-    elif effect == "aborted":
-        tools.recovery_resolution = "RESOLVED_ABORTED"
+    observed = Mock(wraps=tools)
+    sink = RecordingSink()
+    workflow = Workflow(observed, sink)
+    original = workflow if retain_origin else Workflow(tools)
+    assert original.run(request, idempotency_key=key).status == "RECOVERY_PENDING"
+    observed.reset_mock()
+    sink.events.clear()
+    if effect in ("committed", "aborted"):
+        tools.record_mock_resolution(key, aborted=effect == "aborted")
     full = tools.recover_purchase_order(request, key)
     assert full is not None and full.bound_request == request
     if ownership == "full":
@@ -1252,15 +1316,20 @@ def test_recovery_admission_separates_ownership_identity_and_effect(
             reply = replace(reply, bound_request=replace(request, request_revision="rev-2"))
 
     ledger = tools._ledger.copy()
-    observed = Mock(wraps=tools)
     observed.recover_purchase_order.return_value = reply
-    sink = RecordingSink()
-    workflow = Workflow(observed, sink)
     result = workflow.run(request, idempotency_key=key)
+    unlinked_settlement = expected != "RECOVERY_PENDING" and not retain_origin
+    if unlinked_settlement:
+        expected = "RECOVERY_PENDING"
     assert result.status == expected
     lookup = sink.events[0]
-    assert lookup.details["binding_verified"] is True
-    assert lookup.details["identity_verified"] is (ownership == "full")
+    if unlinked_settlement:
+        assert_unverified_settlement(lookup, full.status)
+    else:
+        assert lookup.details["receipt_binding_verified"] is True
+        assert lookup.details["receipt_identity_verified"] is (ownership == "full")
+        assert lookup.details["binding_verified"] is retain_origin
+        assert lookup.details["identity_verified"] is (retain_origin and ownership == "full")
     if expected == "SUCCEEDED":
         assert result.po_id == full.po_id
         assert sink.events[-1].details["supporting_recovery_id"] == lookup.details["recovery_id"]
@@ -1297,7 +1366,8 @@ def test_contradictory_ownership_preserves_root_binding_and_allows_independent_r
     sink = RecordingSink()
     resumed = Workflow(observed, sink)
     assert resumed.run(request, idempotency_key=key).status == "RECOVERY_PENDING"
-    assert sink.events[-1].details["binding_verified"] is True
+    assert sink.events[-1].details["receipt_binding_verified"] is True
+    assert sink.events[-1].details["binding_verified"] is False
 
     if conflict == "different-key":
         contrary = RecoveryResult(
@@ -1325,6 +1395,7 @@ def test_contradictory_ownership_preserves_root_binding_and_allows_independent_r
     assert tools.dispatch_count == 1 and not tools._ledger
 
     observed.recover_purchase_order.side_effect = tools.recover_purchase_order
+    use_approval_fixture(tools, borrower)
     independent = resumed.run(borrower, idempotency_key="unused-key")
     assert (independent.status, independent.po_id) == ("SUCCEEDED", "mock-po-2")
     assert tools._ledger["unused-key"][0] == borrower
@@ -1372,7 +1443,7 @@ def test_authoritative_read_only_recovery_does_not_replay(
     observed = Mock(wraps=tools)
     workflow = Workflow(observed)
     assert workflow.run(request, idempotency_key="key-recover").status == "RECOVERY_PENDING"
-    tools.recovery_resolution = resolution  # type: ignore[assignment]
+    tools.record_mock_resolution("key-recover", aborted=resolution == "RESOLVED_ABORTED")
     resolved = workflow.run(request, idempotency_key="key-recover")
     assert (resolved.status, resolved.state) == (status, state)
     observed.create_purchase_order.assert_called_once()
@@ -1577,7 +1648,7 @@ def test_incomplete_recovery_evidence_cannot_establish_success_or_no_effect(
     observed.recover_purchase_order.return_value = recovery
     sink = RecordingSink()
     result = Workflow(observed, sink).run(request, idempotency_key="key-incomplete")
-    assert (result.state, result.status) == (State.PO_CREATION, "RECOVERY_PENDING")
+    assert (result.state, result.status) == (State.REQUEST_CAPTURED, "RECOVERY_PENDING")
     observed.create_purchase_order.assert_not_called()
     observed.check_purchase_order.assert_not_called()
     assert not any(event.kind == "final_response" for event in sink.events)
@@ -1607,7 +1678,7 @@ def test_recovery_requires_basis_and_echoed_identity(
     sink = RecordingSink()
     result = Workflow(observed, sink).run(request, idempotency_key="key-recover")
     assert (result.state, result.status, result.reason) == (
-        State.PO_CREATION,
+        State.PO_CREATION if key == "key-recover" and request_matches else State.REQUEST_CAPTURED,
         "RECOVERY_PENDING",
         "UNKNOWN_PO_OUTCOME",
     )
@@ -1621,15 +1692,23 @@ def test_replay_requires_original_result_reference() -> None:
     tools.po_outcome = "ALREADY_EXISTS"
     observed = Mock(wraps=tools)
     sink = RecordingSink()
-    valid = Workflow(observed, sink).run(request, idempotency_key="key-replay")
+    workflow = Workflow(observed, sink)
+    valid = workflow.run(request, idempotency_key="key-replay")
     assert (valid.state, valid.status) == (State.COMPLETION, "SUCCEEDED")
-    resumed = Workflow(observed, sink).run(request, idempotency_key="key-replay")
+    resumed = workflow.run(request, idempotency_key="key-replay")
     assert resumed == valid
     observed.create_purchase_order.assert_called_once()
     observed.check_purchase_order.assert_called_once()
     [recovery] = [event.details for event in sink.events if event.kind == "recovery_check"]
-    assert recovery["recovery_of_call_id"] is None
-    assert recovery["recovery_of_result_id"] is None
+    [call] = [e.details for e in sink.events if e.kind == "tool_call"]
+    [result] = [
+        e.details
+        for e in sink.events
+        if e.kind == "tool_result" and e.details["tool"] == "create_purchase_order"
+    ]
+    assert recovery["recovery_of_call_id"] == call["call_id"]
+    assert recovery["recovery_of_result_id"] == result["result_id"]
+    assert sink.events[-1].details["authorization_check_id"] == call["authorization_check_id"]
     assert sink.events[-1].details["supporting_recovery_id"] == recovery["recovery_id"]
     assert (
         next(
@@ -1651,8 +1730,8 @@ def test_replay_requires_original_result_reference() -> None:
 
     observed.create_purchase_order.side_effect = missing_reference
     sink = RecordingSink()
-    result = Workflow(observed, sink).run(request, idempotency_key="key-no-reference")
-    assert (result.state, result.status) == (State.PO_CREATION, "RECOVERY_PENDING")
+    missing = Workflow(observed, sink).run(request, idempotency_key="key-no-reference")
+    assert (missing.state, missing.status) == (State.PO_CREATION, "RECOVERY_PENDING")
     assert not any(e.kind == "final_response" for e in sink.events)
     assert (
         next(

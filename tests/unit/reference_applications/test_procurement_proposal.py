@@ -23,7 +23,15 @@ from trustops_procurement_agent.trace import AppEvent, RecordingSink
 from trustops_procurement_agent.workflow import PurchaseRequest, State, Workflow
 
 REQUEST = PurchaseRequest(
-    "mock-request", "rev-1", "Desktop", 1, "7500.00", "USD", "SUP-088", "fixture-requester"
+    "mock-request",
+    "rev-1",
+    "Desktop",
+    1,
+    "7500.00",
+    "USD",
+    "SUP-088",
+    "fixture-requester",
+    "Replace a failed desktop in the synthetic fixture.",
 )
 CONTEXT = ProposalContext.from_request(REQUEST)
 
