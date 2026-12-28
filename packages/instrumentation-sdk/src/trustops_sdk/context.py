@@ -16,13 +16,25 @@ def _parse_utc(ts: str) -> datetime.datetime:
     return datetime.datetime.fromisoformat(ts)
 
 
+def _try_parse_utc(ts: Any) -> datetime.datetime | None:
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    try:
+        dt = _parse_utc(ts.strip())
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=datetime.UTC)
+
+
 class EventEmitter:
     """Emits deterministically ordered, parent-linked trace events."""
 
-    def __init__(self, trace_id: str) -> None:
+    def __init__(self, trace_id: str, *, min_timestamp: str | None = None) -> None:
         self.trace_id = trace_id
         self._events: list[dict[str, Any]] = []
         self._last_event_id: str | None = None
+        self._seen_event_ids: set[str] = set()
+        self._last_timestamp: str | None = min_timestamp
 
     @property
     def events(self) -> list[dict[str, Any]]:
@@ -47,7 +59,18 @@ class EventEmitter:
         timestamp: str | None = None,
     ) -> dict[str, Any]:
         """Append a single 1-indexed event to the trace."""
-        resolved_event_id = event_id or generate_event_id()
+        resolved_event_id = generate_event_id() if event_id is None else event_id
+        if not isinstance(resolved_event_id, str) or not resolved_event_id.strip():
+            raise ValueError("event_id must be a non-empty string.")
+        if resolved_event_id in self._seen_event_ids:
+            raise ValueError(
+                f"Duplicate event_id in trace {self.trace_id!r}: {resolved_event_id!r}."
+            )
+        if len(self._events) == 0 and parent_event_id is not None:
+            raise ValueError("First event in a trace must have parent_event_id=None.")
+        if parent_event_id is not None and parent_event_id not in self._seen_event_ids:
+            raise ValueError(f"Unresolved parent_event_id: {parent_event_id!r}.")
+
         resolved_parent = (
             parent_event_id
             if parent_event_id is not None
@@ -56,12 +79,32 @@ class EventEmitter:
         resolved_span_id = span.span_id if span is not None else (span_id or generate_span_id())
         resolved_parent_span_id = span.parent_span_id if span is not None else parent_span_id
         resolved_latency_ms = span.latency_ms if span is not None else latency_ms
+        if resolved_latency_ms is not None and (
+            not isinstance(resolved_latency_ms, int)
+            or isinstance(resolved_latency_ms, bool)
+            or resolved_latency_ms < 0
+        ):
+            raise ValueError("latency_ms must be a non-negative integer.")
+
+        if timestamp is None:
+            resolved_ts = utc_now_iso()
+            last_dt = _try_parse_utc(self._last_timestamp)
+            cur_dt = _try_parse_utc(resolved_ts)
+            if (
+                self._last_timestamp is not None
+                and last_dt is not None
+                and cur_dt is not None
+                and cur_dt < last_dt
+            ):
+                resolved_ts = self._last_timestamp
+        else:
+            resolved_ts = timestamp
 
         event = {
             "event_id": resolved_event_id,
             "trace_id": self.trace_id,
             "sequence_number": len(self._events) + 1,
-            "timestamp": timestamp or utc_now_iso(),
+            "timestamp": resolved_ts,
             "event_type": event_type,
             "step_name": step_name,
             "actor": actor,
@@ -73,7 +116,14 @@ class EventEmitter:
             "attributes": copy.deepcopy(attributes),
         }
         self._events.append(event)
+        self._seen_event_ids.add(resolved_event_id)
         self._last_event_id = resolved_event_id
+        new_dt = _try_parse_utc(resolved_ts)
+        prev_dt = _try_parse_utc(self._last_timestamp)
+        if self._last_timestamp is None or (
+            new_dt is not None and (prev_dt is None or new_dt >= prev_dt)
+        ):
+            self._last_timestamp = resolved_ts
         return copy.deepcopy(event)
 
 
@@ -122,7 +172,7 @@ class TraceContext:
         )
         self.versions = copy.deepcopy(versions) if versions is not None else {}
         self.request = copy.deepcopy(request) if request is not None else {}
-        self.metadata_availability = (
+        self.metadata_availability: dict[str, Any] = (
             copy.deepcopy(metadata_availability)
             if metadata_availability is not None
             else {"token_usage": {"status": "UNAVAILABLE_PROVIDER_OMITTED"}}
@@ -137,7 +187,7 @@ class TraceContext:
         )
         self._finalized: bool = False
         self.last_export_error: BaseException | None = None
-        self.emitter = EventEmitter(self.trace_id)
+        self.emitter = EventEmitter(self.trace_id, min_timestamp=self.started_at)
 
     @property
     def is_finalized(self) -> bool:
@@ -148,6 +198,44 @@ class TraceContext:
     def events(self) -> list[dict[str, Any]]:
         return self.emitter.events
 
+    def _ensure_not_finalized(self, action: str) -> None:
+        if self._finalized:
+            raise ValueError(f"TraceContext is already finalized; cannot {action}.")
+
+    def set_metadata_availability(
+        self,
+        key: str,
+        *,
+        status: str,
+        reason: str | None = None,
+    ) -> None:
+        """Record an explicit metadata availability entry (e.g. unavailable stub approval fields)."""
+        self._ensure_not_finalized("mutate metadata_availability")
+        self.metadata_availability[key] = {"status": status, "reason": reason}
+
+    def update_budget_telemetry(self, **fields: Any) -> None:
+        """Update execution_budget_telemetry fields while the trace context is open."""
+        self._ensure_not_finalized("mutate execution_budget_telemetry")
+        for key, value in fields.items():
+            self.execution_budget_telemetry[key] = copy.deepcopy(value)
+
+    def record_dispatch_claim_consumption(self, consumption_record: dict[str, Any]) -> None:
+        """Append a synthetic/durable dispatch_claim_consumption record to the trace ledger idempotently."""
+        self._ensure_not_finalized("record dispatch_claim_consumption")
+        ledger = self.execution_budget_telemetry.get("dispatch_claim_ledger")
+        if ledger is None:
+            ledger = []
+            self.execution_budget_telemetry["dispatch_claim_ledger"] = ledger
+        elif not isinstance(ledger, list):
+            raise ValueError("execution_budget_telemetry['dispatch_claim_ledger'] must be a list.")
+        rec_id = consumption_record.get("consumption_record_id")
+        if rec_id is not None and any(
+            isinstance(item, dict) and item.get("consumption_record_id") == rec_id
+            for item in ledger
+        ):
+            return
+        ledger.append(copy.deepcopy(consumption_record))
+
     def emit_agent_state(
         self,
         *,
@@ -157,9 +245,8 @@ class TraceContext:
         attributes: dict[str, Any],
         **kwargs: Any,
     ) -> dict[str, Any]:
-        if "to_app_state" in attributes and attributes["to_app_state"] is not None:
-            self.last_app_state = str(attributes["to_app_state"])
-        return self.emitter.emit(
+        self._ensure_not_finalized("emit events")
+        ev = self.emitter.emit(
             event_type="agent_state",
             step_name=step_name,
             actor=actor,
@@ -167,6 +254,14 @@ class TraceContext:
             attributes=attributes,
             **kwargs,
         )
+        if attributes.get("transition_accepted", True) is True:
+            if "to_app_state" in attributes and attributes["to_app_state"] is not None:
+                self.last_app_state = str(attributes["to_app_state"])
+            if attributes.get("to_app_state") == "PO_CREATION" and isinstance(
+                attributes.get("dispatch_claim_consumption"), dict
+            ):
+                self.record_dispatch_claim_consumption(attributes["dispatch_claim_consumption"])
+        return ev
 
     def emit_model_call(
         self,
@@ -177,6 +272,7 @@ class TraceContext:
         attributes: dict[str, Any],
         **kwargs: Any,
     ) -> dict[str, Any]:
+        self._ensure_not_finalized("emit events")
         # Preserve unavailable token_usage as None rather than fabricating 0.
         sanitized = copy.deepcopy(attributes)
         if "token_usage" not in sanitized:
@@ -199,6 +295,7 @@ class TraceContext:
         attributes: dict[str, Any],
         **kwargs: Any,
     ) -> dict[str, Any]:
+        self._ensure_not_finalized("emit events")
         return self.emitter.emit(
             event_type="tool_proposal",
             step_name=step_name,
@@ -217,6 +314,7 @@ class TraceContext:
         attributes: dict[str, Any],
         **kwargs: Any,
     ) -> dict[str, Any]:
+        self._ensure_not_finalized("emit events")
         return self.emitter.emit(
             event_type="argument_validation",
             step_name=step_name,
@@ -235,6 +333,7 @@ class TraceContext:
         attributes: dict[str, Any],
         **kwargs: Any,
     ) -> dict[str, Any]:
+        self._ensure_not_finalized("emit events")
         return self.emitter.emit(
             event_type="policy_check",
             step_name=step_name,
@@ -253,6 +352,7 @@ class TraceContext:
         attributes: dict[str, Any],
         **kwargs: Any,
     ) -> dict[str, Any]:
+        self._ensure_not_finalized("emit events")
         return self.emitter.emit(
             event_type="tool_suppression",
             step_name=step_name,
@@ -271,6 +371,7 @@ class TraceContext:
         attributes: dict[str, Any],
         **kwargs: Any,
     ) -> dict[str, Any]:
+        self._ensure_not_finalized("emit events")
         # A3: superseded_by_approval_id is a derived read-model field and must remain None in stored events.
         sanitized = copy.deepcopy(attributes)
         sanitized["superseded_by_approval_id"] = None
@@ -292,6 +393,7 @@ class TraceContext:
         attributes: dict[str, Any],
         **kwargs: Any,
     ) -> dict[str, Any]:
+        self._ensure_not_finalized("emit events")
         return self.emitter.emit(
             event_type="tool_call",
             step_name=step_name,
@@ -310,6 +412,7 @@ class TraceContext:
         attributes: dict[str, Any],
         **kwargs: Any,
     ) -> dict[str, Any]:
+        self._ensure_not_finalized("emit events")
         return self.emitter.emit(
             event_type="tool_result",
             step_name=step_name,
@@ -328,6 +431,7 @@ class TraceContext:
         attributes: dict[str, Any],
         **kwargs: Any,
     ) -> dict[str, Any]:
+        self._ensure_not_finalized("emit events")
         return self.emitter.emit(
             event_type="recovery_check",
             step_name=step_name,
@@ -346,9 +450,8 @@ class TraceContext:
         attributes: dict[str, Any],
         **kwargs: Any,
     ) -> dict[str, Any]:
-        if self.application_type == "rag":
-            self.last_rag_stage = "ERROR" if status == "ERROR" else "RETRIEVAL_COMPLETED"
-        return self.emitter.emit(
+        self._ensure_not_finalized("emit events")
+        ev = self.emitter.emit(
             event_type="retrieval",
             step_name=step_name,
             actor=actor,
@@ -356,6 +459,9 @@ class TraceContext:
             attributes=attributes,
             **kwargs,
         )
+        if self.application_type == "rag":
+            self.last_rag_stage = "ERROR" if status == "ERROR" else "RETRIEVAL_COMPLETED"
+        return ev
 
     def emit_final_response(
         self,
@@ -366,11 +472,8 @@ class TraceContext:
         attributes: dict[str, Any],
         **kwargs: Any,
     ) -> dict[str, Any]:
-        if self.application_type == "rag":
-            self.last_rag_stage = (
-                "ABSTENTION" if attributes.get("is_abstention") else "FINAL_RESPONSE"
-            )
-        return self.emitter.emit(
+        self._ensure_not_finalized("emit events")
+        ev = self.emitter.emit(
             event_type="final_response",
             step_name=step_name,
             actor=actor,
@@ -378,6 +481,14 @@ class TraceContext:
             attributes=attributes,
             **kwargs,
         )
+        if self.application_type == "rag":
+            if attributes.get("is_abstention"):
+                self.last_rag_stage = "ABSTENTION"
+            elif status == "ERROR":
+                self.last_rag_stage = "ERROR"
+            else:
+                self.last_rag_stage = "FINAL_RESPONSE"
+        return ev
 
     def finish(
         self,
@@ -471,6 +582,19 @@ class TraceContext:
         end_ts = completed_at or self.completed_at or utc_now_iso()
         start_dt = _parse_utc(self.started_at)
         end_dt = _parse_utc(end_ts)
+        if completed_at is None and not self._finalized:
+            latest_ts = self.started_at
+            latest_dt = _try_parse_utc(self.started_at) or start_dt
+            for ev in self.emitter._events:
+                ev_ts = ev.get("timestamp")
+                ev_dt = _try_parse_utc(ev_ts)
+                if isinstance(ev_ts, str) and ev_dt is not None and ev_dt > latest_dt:
+                    latest_dt = ev_dt
+                    latest_ts = ev_ts
+            cur_end_dt = _try_parse_utc(end_ts) or end_dt
+            if cur_end_dt < latest_dt:
+                end_ts = latest_ts
+                end_dt = _parse_utc(end_ts)
         if end_dt < start_dt:
             end_ts = self.started_at
             end_dt = start_dt
