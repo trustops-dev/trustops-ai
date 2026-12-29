@@ -57,7 +57,10 @@ def _collect_domain_violations(
         return
     if isinstance(obj, int):
         if not (_INT64_MIN <= obj <= _INT64_MAX):
-            violations.append(f"{path}: integer out of signed 64-bit bounds ({obj})")
+            violations.append(
+                f"{path}: integer out of signed 64-bit bounds "
+                f"(bit_length={obj.bit_length()}, negative={obj < 0})"
+            )
         return
     if isinstance(obj, float):
         if not math.isfinite(obj):

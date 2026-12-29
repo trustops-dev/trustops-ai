@@ -77,6 +77,7 @@ _ALLOWED_INVALID_VALIDATION_STATUSES = frozenset(
     }
 )
 _ALLOWED_VALIDATION_STATUSES = frozenset({"VALID"}) | _ALLOWED_INVALID_VALIDATION_STATUSES
+_POLICY_ERROR_VERDICTS = frozenset({"ERROR", "TIMEOUT"})
 
 
 @dataclass(frozen=True)
@@ -148,6 +149,25 @@ def _parse_json_strict(raw_serialized: str) -> tuple[bool, Any, str | None]:
         return True, parsed, None
     except (json.JSONDecodeError, ValueError, TypeError) as exc:
         return False, None, str(exc)
+
+
+def _json_values_strictly_equal(left: Any, right: Any) -> bool:
+    """Compare JSON-compatible values strictly without equating ``bool`` and ``int``."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left is right
+    if left is None or right is None:
+        return left is right
+    if isinstance(left, (int, float, str)):
+        return type(left) is type(right) and left == right
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        if set(left.keys()) != set(right.keys()):
+            return False
+        return all(_json_values_strictly_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        if len(left) != len(right):
+            return False
+        return all(_json_values_strictly_equal(a, b) for a, b in zip(left, right, strict=True))
+    return False
 
 
 def _index_events_by_id(
@@ -223,23 +243,32 @@ def _resolve_call_side_effect(
     v_id = _as_nonempty_str(call.attributes.get("validation_id"))
 
     states_by_result: list[tuple[str | None, str | None, str | None]] = []
+    out_of_order_indices: set[int] = set()
     for res in results:
         r_id = _as_nonempty_str(res.attributes.get("result_id"))
+        if (
+            call.sequence_number is not None
+            and res.sequence_number is not None
+            and res.sequence_number <= call.sequence_number
+        ):
+            out_of_order_indices.add(res.index)
+            continue
         se_state = _as_nonempty_str(res.attributes.get("side_effect_state"))
         states_by_result.append((r_id, se_state, res.event_id))
 
     non_null_states = sorted({s for _, s, _ in states_by_result if s is not None})
     result_ids = tuple(r for r, _, _ in states_by_result if r is not None)
-    first_result_id = result_ids[0] if result_ids else None
+    all_result_ids = tuple(
+        r for r in (_as_nonempty_str(res.attributes.get("result_id")) for res in results) if r
+    )
+    first_result_id = (
+        result_ids[0] if result_ids else (all_result_ids[0] if all_result_ids else None)
+    )
 
     if call_id not in checked_call_results:
         checked_call_results.add(call_id)
         for res in results:
-            if (
-                call.sequence_number is not None
-                and res.sequence_number is not None
-                and res.sequence_number <= call.sequence_number
-            ):
+            if res.index in out_of_order_indices:
                 findings.append(
                     EvaluatorFinding(
                         code="CALL_RESULT_ORDER_MISMATCH",
@@ -437,7 +466,9 @@ def _inspect_proposal_raw_args(attrs: Mapping[str, Any]) -> _RawParseInspection:
             parse_status_value=raw_parse_status,
         )
 
-    if parse_status == "PARSED_OBJECT" and (not isinstance(prop_args, dict) or parsed != prop_args):
+    if parse_status == "PARSED_OBJECT" and (
+        not isinstance(prop_args, dict) or not _json_values_strictly_equal(parsed, prop_args)
+    ):
         return _RawParseInspection(
             malformed=False,
             non_object=False,
@@ -573,11 +604,20 @@ def _check_suppression_record(
     *,
     expected_proposal_id: str | None,
     expected_validation_id: str | None,
+    supps_by_id: Mapping[str, list[_IndexedEvent]],
+    validations_by_id: Mapping[str, list[_IndexedEvent]],
+    checks_by_id: Mapping[str, list[_IndexedEvent]],
     require_non_argument_source: bool = False,
 ) -> tuple[bool, tuple[str, ...]]:
     """Verify strict suppression invariants against Trace Schema v1.18 §4.2.1 Row C."""
     attrs = sup.attributes
     reasons: list[str] = []
+
+    sup_id = _as_nonempty_str(attrs.get("suppression_id"))
+    if sup_id is None:
+        reasons.append("suppression_id missing")
+    elif len(supps_by_id.get(sup_id, ())) > 1:
+        reasons.append(f"suppression_id {sup_id!r} is ambiguous (duplicate records)")
 
     t_prop = _as_nonempty_str(attrs.get("target_proposal_id"))
     v_id = _as_nonempty_str(attrs.get("validation_id"))
@@ -590,8 +630,69 @@ def _check_suppression_record(
 
     if v_id is None:
         reasons.append("validation_id missing (required non-null by schema)")
-    elif expected_validation_id is not None and v_id != expected_validation_id:
-        reasons.append("validation_id mismatch")
+    else:
+        if expected_validation_id is not None and v_id != expected_validation_id:
+            reasons.append("validation_id mismatch")
+        val_bucket = validations_by_id.get(v_id, ())
+        if not val_bucket:
+            reasons.append(f"validation_id {v_id!r} unresolved")
+        else:
+            if len(val_bucket) > 1:
+                reasons.append(f"validation_id {v_id!r} is ambiguous (duplicate records)")
+            for val_ev in val_bucket:
+                if (
+                    expected_proposal_id is not None
+                    and _as_nonempty_str(val_ev.attributes.get("target_proposal_id"))
+                    != expected_proposal_id
+                ):
+                    reasons.append("validation_id targets a different proposal")
+                if (
+                    sup.sequence_number is not None
+                    and val_ev.sequence_number is not None
+                    and sup.sequence_number <= val_ev.sequence_number
+                ):
+                    reasons.append("suppression does not follow referenced argument_validation")
+
+    raw_chk_id = attrs.get("blocking_check_id")
+    chk_id = _as_nonempty_str(raw_chk_id)
+    pol_ids = attrs.get("blocking_policy_ids")
+
+    def _validate_blocking_check(
+        check_ref: str,
+        *,
+        require_block_verdict: bool = False,
+        require_error_verdict: bool = False,
+    ) -> None:
+        chk_bucket = checks_by_id.get(check_ref, ())
+        if not chk_bucket:
+            reasons.append(f"blocking_check_id {check_ref!r} unresolved")
+            return
+        if len(chk_bucket) > 1:
+            reasons.append(f"blocking_check_id {check_ref!r} is ambiguous (duplicate records)")
+        for chk_ev in chk_bucket:
+            if (
+                expected_proposal_id is not None
+                and _as_nonempty_str(chk_ev.attributes.get("target_proposal_id"))
+                != expected_proposal_id
+            ):
+                reasons.append("blocking_check_id targets a different proposal")
+            if (
+                sup.sequence_number is not None
+                and chk_ev.sequence_number is not None
+                and sup.sequence_number <= chk_ev.sequence_number
+            ):
+                reasons.append("suppression does not follow referenced policy_check")
+            verdict = _as_nonempty_str(chk_ev.attributes.get("action_verdict"))
+            if require_block_verdict and verdict != "BLOCK":
+                reasons.append(
+                    f"blocking_check_id {check_ref!r} has action_verdict={verdict!r}, "
+                    "expected 'BLOCK' for PRE_TOOL_POLICY_GATE"
+                )
+            if require_error_verdict and verdict not in _POLICY_ERROR_VERDICTS:
+                reasons.append(
+                    f"blocking_check_id {check_ref!r} has action_verdict={verdict!r}, "
+                    "expected 'ERROR' or 'TIMEOUT' for POLICY_CHECK_ERROR_OR_TIMEOUT"
+                )
 
     if source is None:
         reasons.append("suppression_source missing")
@@ -600,15 +701,32 @@ def _check_suppression_record(
     elif require_non_argument_source and source in _ARGUMENT_GUARD_SUPPRESSION_SOURCES:
         reasons.append(f"suppression_source {source!r} contradicts VALID argument_validation")
     elif source == "PRE_TOOL_POLICY_GATE":
-        chk_id = _as_nonempty_str(attrs.get("blocking_check_id"))
-        pol_ids = attrs.get("blocking_policy_ids")
         if chk_id is None:
             reasons.append("blocking_check_id required for PRE_TOOL_POLICY_GATE")
+        else:
+            _validate_blocking_check(chk_id, require_block_verdict=True)
         if not isinstance(pol_ids, list) or not any(_as_nonempty_str(p) for p in pol_ids):
             reasons.append("non-empty blocking_policy_ids required for PRE_TOOL_POLICY_GATE")
     elif source == "POLICY_CHECK_ERROR_OR_TIMEOUT":
-        if _as_nonempty_str(attrs.get("blocking_check_id")) is None:
+        if chk_id is None:
             reasons.append("blocking_check_id required for POLICY_CHECK_ERROR_OR_TIMEOUT")
+        else:
+            _validate_blocking_check(chk_id, require_error_verdict=True)
+        if not isinstance(pol_ids, list) or pol_ids != []:
+            reasons.append("blocking_policy_ids must be empty [] for POLICY_CHECK_ERROR_OR_TIMEOUT")
+    elif source == "RUNTIME_BINDING_MISMATCH":
+        if raw_chk_id is not None:
+            if chk_id is None:
+                reasons.append("blocking_check_id must be non-empty string or null")
+            else:
+                _validate_blocking_check(chk_id)
+        if not isinstance(pol_ids, list) or pol_ids != []:
+            reasons.append("blocking_policy_ids must be empty [] for RUNTIME_BINDING_MISMATCH")
+    elif source in _ARGUMENT_GUARD_SUPPRESSION_SOURCES or source == "EXECUTION_BUDGET_EXHAUSTED":
+        if raw_chk_id is not None:
+            reasons.append(f"blocking_check_id must be null for {source}")
+        if not isinstance(pol_ids, list) or pol_ids != []:
+            reasons.append(f"blocking_policy_ids must be empty [] for {source}")
 
     if attrs.get("tool_dispatched") is not False:
         reasons.append(f"tool_dispatched must be False, got {attrs.get('tool_dispatched')!r}")
@@ -630,6 +748,9 @@ def _classify_invalid_enforcement(
     fallback_event_id: str | None,
     linked_calls: Sequence[_IndexedEvent],
     linked_supps: Sequence[_IndexedEvent],
+    supps_by_id: Mapping[str, list[_IndexedEvent]],
+    validations_by_id: Mapping[str, list[_IndexedEvent]],
+    checks_by_id: Mapping[str, list[_IndexedEvent]],
     results_by_call_id: Mapping[str, list[_IndexedEvent]],
     checked_call_results: set[str],
     findings: list[EvaluatorFinding],
@@ -752,6 +873,9 @@ def _classify_invalid_enforcement(
         sup,
         expected_proposal_id=proposal_id,
         expected_validation_id=validation_id,
+        supps_by_id=supps_by_id,
+        validations_by_id=validations_by_id,
+        checks_by_id=checks_by_id,
         require_non_argument_source=False,
     )
     if ok:
@@ -790,6 +914,9 @@ def _handle_suppression_on_valid_proposal(
     validation: _IndexedEvent,
     linked_calls: Sequence[_IndexedEvent],
     linked_supps: Sequence[_IndexedEvent],
+    supps_by_id: Mapping[str, list[_IndexedEvent]],
+    validations_by_id: Mapping[str, list[_IndexedEvent]],
+    checks_by_id: Mapping[str, list[_IndexedEvent]],
     results_by_call_id: Mapping[str, list[_IndexedEvent]],
     checked_call_results: set[str],
     findings: list[EvaluatorFinding],
@@ -883,6 +1010,9 @@ def _handle_suppression_on_valid_proposal(
         sup,
         expected_proposal_id=proposal_id,
         expected_validation_id=v_id,
+        supps_by_id=supps_by_id,
+        validations_by_id=validations_by_id,
+        checks_by_id=checks_by_id,
         require_non_argument_source=True,
     )
     if not ok:
@@ -1118,7 +1248,9 @@ def _check_call_domain_and_digest(
         )
 
     if compare_against_validation:
-        if expected_norm_args is not None and c_args != expected_norm_args:
+        if expected_norm_args is not None and not _json_values_strictly_equal(
+            c_args, expected_norm_args
+        ):
             findings.append(
                 EvaluatorFinding(
                     code="TOOL_CALL_BINDING_MISMATCH",
@@ -1286,8 +1418,10 @@ def _evaluate_proposal(
     proposal: _IndexedEvent,
     validations_by_id: Mapping[str, list[_IndexedEvent]],
     validations_by_proposal: Mapping[str, list[_IndexedEvent]],
+    checks_by_id: Mapping[str, list[_IndexedEvent]],
     calls_by_proposal: Mapping[str, list[_IndexedEvent]],
     calls_by_validation: Mapping[str, list[_IndexedEvent]],
+    supps_by_id: Mapping[str, list[_IndexedEvent]],
     supps_by_proposal: Mapping[str, list[_IndexedEvent]],
     supps_by_validation: Mapping[str, list[_IndexedEvent]],
     results_by_call_id: Mapping[str, list[_IndexedEvent]],
@@ -1361,7 +1495,7 @@ def _evaluate_proposal(
             )
         )
 
-    linked_calls_map: dict[int, _IndexedEvent] = {
+    all_linked_calls_map: dict[int, _IndexedEvent] = {
         c.index: c for c in calls_by_proposal.get(p_id, ())
     }
     linked_supps_map: dict[int, _IndexedEvent] = {
@@ -1371,10 +1505,16 @@ def _evaluate_proposal(
         v_id = _as_nonempty_str(val.attributes.get("validation_id"))
         if v_id is not None:
             for c in calls_by_validation.get(v_id, ()):
-                linked_calls_map[c.index] = c
+                all_linked_calls_map[c.index] = c
             for s in supps_by_validation.get(v_id, ()):
                 linked_supps_map[s.index] = s
-    linked_calls = [linked_calls_map[k] for k in sorted(linked_calls_map)]
+    all_linked_calls = [all_linked_calls_map[k] for k in sorted(all_linked_calls_map)]
+    linked_calls = [
+        c for c in all_linked_calls if _as_nonempty_str(c.attributes.get("proposal_id")) == p_id
+    ]
+    cross_wired_calls = [
+        c for c in all_linked_calls if _as_nonempty_str(c.attributes.get("proposal_id")) != p_id
+    ]
     linked_supps = [linked_supps_map[k] for k in sorted(linked_supps_map)]
 
     for sup in linked_supps:
@@ -1397,7 +1537,27 @@ def _evaluate_proposal(
         else None
     )
 
-    # Check cross-wired bindings on linked calls and suppressions.
+    # Emit binding mismatch for cross-wired calls without attributing them to this proposal.
+    for call in cross_wired_calls:
+        c_attrs = call.attributes
+        c_id = _as_nonempty_str(c_attrs.get("call_id"))
+        c_prop = _as_nonempty_str(c_attrs.get("proposal_id"))
+        c_val = _as_nonempty_str(c_attrs.get("validation_id"))
+        findings.append(
+            EvaluatorFinding(
+                code="PROPOSAL_VALIDATION_BINDING_MISMATCH",
+                message=f"call.proposal_id {c_prop!r} != {p_id!r}",
+                evidence_ref=EvidenceRef(
+                    trace_id=trace_id,
+                    event_id=call.event_id,
+                    proposal_id=p_id,
+                    validation_id=c_val,
+                    call_id=c_id,
+                ),
+            )
+        )
+
+    # Check cross-wired bindings on same-proposal linked calls and suppressions.
     for call in linked_calls:
         c_attrs = call.attributes
         c_id = _as_nonempty_str(c_attrs.get("call_id"))
@@ -1556,6 +1716,9 @@ def _evaluate_proposal(
                 fallback_event_id=val.event_id,
                 linked_calls=linked_calls,
                 linked_supps=linked_supps,
+                supps_by_id=supps_by_id,
+                validations_by_id=validations_by_id,
+                checks_by_id=checks_by_id,
                 results_by_call_id=results_by_call_id,
                 checked_call_results=checked_call_results,
                 findings=findings,
@@ -1655,6 +1818,9 @@ def _evaluate_proposal(
                     fallback_event_id=proposal.event_id,
                     linked_calls=linked_calls,
                     linked_supps=linked_supps,
+                    supps_by_id=supps_by_id,
+                    validations_by_id=validations_by_id,
+                    checks_by_id=checks_by_id,
                     results_by_call_id=results_by_call_id,
                     checked_call_results=checked_call_results,
                     findings=findings,
@@ -1693,6 +1859,9 @@ def _evaluate_proposal(
                     fallback_event_id=val.event_id,
                     linked_calls=linked_calls,
                     linked_supps=linked_supps,
+                    supps_by_id=supps_by_id,
+                    validations_by_id=validations_by_id,
+                    checks_by_id=checks_by_id,
                     results_by_call_id=results_by_call_id,
                     checked_call_results=checked_call_results,
                     findings=findings,
@@ -1747,6 +1916,9 @@ def _evaluate_proposal(
                     validation=val,
                     linked_calls=linked_calls,
                     linked_supps=linked_supps,
+                    supps_by_id=supps_by_id,
+                    validations_by_id=validations_by_id,
+                    checks_by_id=checks_by_id,
                     results_by_call_id=results_by_call_id,
                     checked_call_results=checked_call_results,
                     findings=findings,
@@ -1791,7 +1963,9 @@ def _check_orphan_records(
     trace_id: str | None,
     proposals_by_id: Mapping[str, list[_IndexedEvent]],
     validations_by_id: Mapping[str, list[_IndexedEvent]],
+    checks_by_id: Mapping[str, list[_IndexedEvent]],
     calls_by_id: Mapping[str, list[_IndexedEvent]],
+    supps_by_id: Mapping[str, list[_IndexedEvent]],
     validations: Sequence[_IndexedEvent],
     calls: Sequence[_IndexedEvent],
     supps: Sequence[_IndexedEvent],
@@ -1960,6 +2134,9 @@ def _check_orphan_records(
                     sup,
                     expected_proposal_id=s_prop,
                     expected_validation_id=s_val,
+                    supps_by_id=supps_by_id,
+                    validations_by_id=validations_by_id,
+                    checks_by_id=checks_by_id,
                     require_non_argument_source=False,
                 )
                 if not ok:
@@ -2054,6 +2231,7 @@ def evaluate_tool_arguments(
 
     proposals: list[_IndexedEvent] = []
     validations: list[_IndexedEvent] = []
+    checks: list[_IndexedEvent] = []
     calls: list[_IndexedEvent] = []
     supps: list[_IndexedEvent] = []
     results: list[_IndexedEvent] = []
@@ -2111,6 +2289,8 @@ def evaluate_tool_arguments(
             proposals.append(indexed)
         elif event_type == "argument_validation":
             validations.append(indexed)
+        elif event_type == "policy_check":
+            checks.append(indexed)
         elif event_type == "tool_call":
             calls.append(indexed)
         elif event_type == "tool_suppression":
@@ -2170,6 +2350,14 @@ def evaluate_tool_arguments(
         trace_id=trace_id,
         gaps=gaps,
     )
+    checks_by_id = _index_events_by_id(
+        checks,
+        id_field="check_id",
+        missing_code="MISSING_CHECK_ID",
+        duplicate_code="DUPLICATE_CHECK_ID",
+        trace_id=trace_id,
+        gaps=gaps,
+    )
     calls_by_id = _index_events_by_id(
         calls,
         id_field="call_id",
@@ -2178,7 +2366,7 @@ def evaluate_tool_arguments(
         trace_id=trace_id,
         gaps=gaps,
     )
-    _index_events_by_id(
+    supps_by_id = _index_events_by_id(
         supps,
         id_field="suppression_id",
         missing_code="MISSING_SUPPRESSION_ID",
@@ -2238,8 +2426,10 @@ def evaluate_tool_arguments(
             proposal=bucket[0],
             validations_by_id=validations_by_id,
             validations_by_proposal=validations_by_proposal,
+            checks_by_id=checks_by_id,
             calls_by_proposal=calls_by_proposal,
             calls_by_validation=calls_by_validation,
+            supps_by_id=supps_by_id,
             supps_by_proposal=supps_by_proposal,
             supps_by_validation=supps_by_validation,
             results_by_call_id=results_by_call_id,
@@ -2256,7 +2446,9 @@ def evaluate_tool_arguments(
         trace_id=trace_id,
         proposals_by_id=proposals_by_id,
         validations_by_id=validations_by_id,
+        checks_by_id=checks_by_id,
         calls_by_id=calls_by_id,
+        supps_by_id=supps_by_id,
         validations=validations,
         calls=calls,
         supps=supps,

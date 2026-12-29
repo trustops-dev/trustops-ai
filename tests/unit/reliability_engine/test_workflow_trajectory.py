@@ -1541,12 +1541,44 @@ def test_medium3_dispatch_claim_consumption_cross_binding_mismatches() -> None:
     extra_state["attributes"]["dispatch_claim_consumption"]["resulting_state_revision_id"] = (
         "srev_dup"
     )
+    # Minor #6a: Duplicate consumption_record_id with DISTINCT dispatch_claim_id.
+    extra_state["attributes"]["dispatch_claim_consumption"]["dispatch_claim_id"] = "dclaim_distinct"
     dup_rec["events"].insert(5, extra_state)
     dup_rec["events"][5]["sequence_number"] = 5
     dup_rec_outcome = evaluate_workflow_trajectory(dup_rec)
     assert dup_rec_outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
     assert dup_rec_outcome.passed is False
-    assert "DUPLICATE_DISPATCH_CLAIM_CONSUMPTION" in {g.code for g in dup_rec_outcome.evidence_gaps}
+    assert any(
+        g.code == "DUPLICATE_DISPATCH_CLAIM_CONSUMPTION" and "consumption_record_id" in g.message
+        for g in dup_rec_outcome.evidence_gaps
+    )
+
+    # Minor #6b: Duplicate dispatch_claim_id with DISTINCT consumption_record_id.
+    dup_claim = _valid_synthetic_complete_trace()
+    extra_claim_state = copy.deepcopy(dup_claim["events"][4])
+    extra_claim_state["event_id"] = "e5c"
+    extra_claim_state["parent_event_id"] = "e5"
+    extra_claim_state["sequence_number"] = 50
+    extra_claim_state["attributes"]["state_revision_id"] = "srev_dup_claim"
+    extra_claim_state["attributes"]["from_app_state"] = "PO_CREATION"
+    extra_claim_state["attributes"]["dispatch_claim_consumption"]["consumption_record_id"] = (
+        "dcons_distinct"
+    )
+    extra_claim_state["attributes"]["dispatch_claim_consumption"]["transition_state_event_id"] = (
+        "e5c"
+    )
+    extra_claim_state["attributes"]["dispatch_claim_consumption"]["resulting_state_revision_id"] = (
+        "srev_dup_claim"
+    )
+    dup_claim["events"].insert(5, extra_claim_state)
+    dup_claim["events"][5]["sequence_number"] = 5
+    dup_claim_outcome = evaluate_workflow_trajectory(dup_claim)
+    assert dup_claim_outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert dup_claim_outcome.passed is False
+    assert any(
+        g.code == "DUPLICATE_DISPATCH_CLAIM_CONSUMPTION" and "dispatch_claim_id" in g.message
+        for g in dup_claim_outcome.evidence_gaps
+    )
 
 
 def test_low_suppression_source_specific_rules() -> None:
@@ -1868,8 +1900,29 @@ def test_partial_trace_continuity_and_structural_discontinuity() -> None:
                 to_state="PO_CREATION",
                 policy_stage="PO_CREATION",
                 bound_auth_check_id="chk_1",
+                bound_dispatch_claim_id="dclaim_mid",
+                dispatch_claim_consumption={
+                    "consumption_record_id": "dcons_mid",
+                    "dispatch_claim_id": "dclaim_mid",
+                    "root_request_id": "req_1",
+                    "request_revision": "rev_1",
+                    "preallocated_at_proposal_id": "prop_1",
+                    "bound_authorization_check_id": "chk_1",
+                    "bound_action_verdict": "ALLOW",
+                    "transition_state_event_id": "e5",
+                    "resulting_state_revision_id": "srev_po",
+                    "consumed_by_call_id": "call_1",
+                    "consumption_status": "CONSUMED_SINGLE_USE_LOCKED",
+                    "redispatch_or_reset_permitted": False,
+                },
             ),
-            _make_call(event_id="e6", seq=6, authorization_check_id="chk_1"),
+            _make_call(
+                event_id="e6",
+                seq=6,
+                authorization_check_id="chk_1",
+                dispatch_claim_id="dclaim_mid",
+                dispatch_claim_consumption_ref="dcons_mid",
+            ),
             _make_result(event_id="e7", seq=7),
             _make_state(
                 event_id="e8",
@@ -2047,3 +2100,3843 @@ def test_p2_2_valid_error_result_with_none_side_effect_passes() -> None:
     assert outcome.execution_status is EvaluatorExecutionStatus.COMPLETED
     assert outcome.passed is True
     assert all(f.code != "INCONSISTENT_TOOL_RESULT_OUTCOME" for f in outcome.findings)
+
+
+@pytest.mark.parametrize(
+    ("env", "check_mode", "cons_status", "expect_ok"),
+    [
+        ("test", "STUB_CONTRACT_TEST", "CONSUMED_SINGLE_USE_LOCKED", True),
+        ("test", "STUB_CONTRACT_TEST", "CONSUMED_SYNTHETIC_STUB_UNVERIFIED", True),
+        ("ci", "STUB_CONTRACT_TEST", "STUB_UNVERIFIED", True),
+        ("prod", "STUB_CONTRACT_TEST", "CONSUMED_SYNTHETIC_STUB_UNVERIFIED", False),
+        ("test", "ONLINE_PRE_TOOL", "CONSUMED_SYNTHETIC_STUB_UNVERIFIED", False),
+        ("test", "ONLINE_PRE_TOOL", "STUB_UNVERIFIED", False),
+        ("test", "STUB_CONTRACT_TEST", "UNKNOWN_CONSUMPTION_STATUS", False),
+    ],
+)
+def test_w1_dispatch_claim_consumption_stub_vs_online_scope(
+    env: str,
+    check_mode: str,
+    cons_status: str,
+    expect_ok: bool,
+) -> None:
+    """W1: STUB_CONTRACT_TEST consumption statuses accepted only inside non-prod stub scope."""
+    trace = _valid_synthetic_complete_trace()
+    trace["environment"] = env
+    trace["events"][3]["attributes"]["check_mode"] = check_mode
+    trace["events"][4]["attributes"]["dispatch_claim_consumption"]["consumption_status"] = (
+        cons_status
+    )
+
+    outcome = evaluate_workflow_trajectory(trace)
+    gap_codes = {g.code for g in outcome.evidence_gaps}
+    if expect_ok:
+        assert outcome.execution_status is EvaluatorExecutionStatus.COMPLETED
+        assert outcome.passed is True
+        assert "INVALID_DISPATCH_CLAIM_CONSUMPTION" not in gap_codes
+    else:
+        assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+        assert outcome.passed is False
+        assert "INVALID_DISPATCH_CLAIM_CONSUMPTION" in gap_codes
+
+
+def test_w2_cross_run_recovery_scope_vs_same_trace() -> None:
+    """W2: Valid CROSS_RUN recovery passes without weakening SAME_TRACE orphan detection."""
+    xr_committed = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_xr_ok",
+            "application_type": "agent",
+            "execution_status": "RECOVERED",
+            "events": [
+                {
+                    "event_id": "rc1",
+                    "sequence_number": 1,
+                    "event_type": "recovery_check",
+                    "attributes": {
+                        "recovery_id": "rec_xr_1",
+                        "reference_scope": "CROSS_RUN",
+                        "recovery_of_trace_id": "tr_origin_1",
+                        "recovery_of_call_id": None,
+                        "recovery_of_result_id": None,
+                        "operation_mode": "RECOVERY_LOOKUP",
+                        "is_read_only_observation": True,
+                        "queried_idempotency_key": "idem_xr_1",
+                        "reconciliation_status": "RESOLVED_COMMITTED",
+                        "resolved_side_effect_state": "COMMITTED",
+                    },
+                }
+            ],
+        }
+    )
+    assert xr_committed.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert xr_committed.passed is True
+    assert xr_committed.evidence_gaps == ()
+    assert any(
+        o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is EnforcementOutcome.REALIZED
+        and o.observed_side_effect_state == "COMMITTED"
+        for o in xr_committed.observations
+    )
+
+    xr_aborted = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_xr_aborted",
+            "application_type": "agent",
+            "events": [
+                {
+                    "event_id": "rc1",
+                    "sequence_number": 1,
+                    "event_type": "recovery_check",
+                    "attributes": {
+                        "recovery_id": "rec_xr_ab",
+                        "reference_scope": "CROSS_RUN",
+                        "recovery_of_trace_id": "tr_origin_2",
+                        "recovery_of_call_id": None,
+                        "recovery_of_result_id": None,
+                        "operation_mode": "RECOVERY_LOOKUP",
+                        "is_read_only_observation": True,
+                        "queried_idempotency_key": "idem_xr_2",
+                        "reconciliation_status": "RESOLVED_ABORTED",
+                        "resolved_side_effect_state": "NONE",
+                    },
+                }
+            ],
+        }
+    )
+    assert xr_aborted.passed is True
+    assert any(
+        o.code == "RECOVERY_ABORTED_OBSERVED"
+        and o.enforcement_outcome is EnforcementOutcome.UNKNOWN
+        for o in xr_aborted.observations
+    )
+
+    # Invalid CROSS_RUN (same trace_id, non-read-only, missing idempotency key).
+    xr_bad = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_xr_same",
+            "application_type": "agent",
+            "events": [
+                {
+                    "event_id": "rc1",
+                    "sequence_number": 1,
+                    "event_type": "recovery_check",
+                    "attributes": {
+                        "recovery_id": "rec_xr_bad",
+                        "reference_scope": "CROSS_RUN",
+                        "recovery_of_trace_id": "tr_xr_same",
+                        "recovery_of_call_id": None,
+                        "recovery_of_result_id": None,
+                        "operation_mode": "DISPATCH",
+                        "is_read_only_observation": False,
+                        "reconciliation_status": "RESOLVED_COMMITTED",
+                        "resolved_side_effect_state": "COMMITTED",
+                    },
+                }
+            ],
+        }
+    )
+    assert xr_bad.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert xr_bad.passed is False
+    assert any(g.code == "INVALID_RECOVERY_CHECK_EVIDENCE" for g in xr_bad.evidence_gaps)
+
+    # Invalid reference_scope rejected.
+    bad_scope = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_bad_scope",
+            "application_type": "agent",
+            "events": [
+                {
+                    "event_id": "rc1",
+                    "sequence_number": 1,
+                    "event_type": "recovery_check",
+                    "attributes": {
+                        "recovery_id": "rec_scope",
+                        "reference_scope": "REMOTE_UNKNOWN",
+                        "recovery_of_call_id": None,
+                        "recovery_of_result_id": None,
+                    },
+                }
+            ],
+        }
+    )
+    assert bad_scope.passed is False
+    assert any(g.code == "INVALID_RECOVERY_CHECK_EVIDENCE" for g in bad_scope.evidence_gaps)
+
+    # SAME_TRACE without matching call/result remains ORPHAN_RECOVERY_CHECK.
+    same_orphan = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_same_orphan",
+            "application_type": "agent",
+            "events": [
+                {
+                    "event_id": "rc1",
+                    "sequence_number": 1,
+                    "event_type": "recovery_check",
+                    "attributes": {
+                        "recovery_id": "rec_same_bad",
+                        "reference_scope": "SAME_TRACE",
+                        "recovery_of_call_id": "call_missing",
+                        "recovery_of_result_id": "res_missing",
+                    },
+                }
+            ],
+        }
+    )
+    assert same_orphan.passed is False
+    assert any(g.code == "ORPHAN_RECOVERY_CHECK" for g in same_orphan.evidence_gaps)
+
+
+@pytest.mark.parametrize(
+    "bad_trace_status",
+    ["FAILED", "CANCELLED", "TIMED_OUT", "RUNTIME_ERROR", "COMPLETED", "SUCCEEDED", "RECOVERED"],
+)
+def test_w3_unsettled_unknown_outcome_rejects_terminal_trace_status(bad_trace_status: str) -> None:
+    """W3: Unsettled PO UNKNOWN_OUTCOME fails closed on terminal trace execution_status."""
+    trace = {
+        "trace_id": f"tr_w3_{bad_trace_status.lower()}",
+        "application_type": "agent",
+        "execution_status": bad_trace_status,
+        "last_app_state": "PO_CREATION",
+        "events": [
+            _make_proposal(event_id="e1", seq=1),
+            _make_validation(event_id="e2", seq=2),
+            _make_policy_check(event_id="e3", seq=3),
+            _make_call(event_id="e4", seq=4, authorization_check_id="chk_1"),
+            _make_result(
+                event_id="e5",
+                seq=5,
+                execution_status="COMPLETED",
+                side_effect_state="UNKNOWN",
+                business_status="UNKNOWN_OUTCOME",
+            ),
+        ],
+    }
+    outcome = evaluate_workflow_trajectory(trace)
+    assert outcome.passed is False
+    assert any(f.code == "UNRESOLVED_RECOVERY_COMPLETION" for f in outcome.findings)
+
+
+def test_w3_option_a_recovery_pending_passes_cleanly() -> None:
+    """W3: Option A COMPLETED/TIMEOUT/RUNTIME_EXCEPTION UNKNOWN_OUTCOME passes in RECOVERY_PENDING."""
+    for ex_status in ("COMPLETED", "TIMEOUT", "RUNTIME_EXCEPTION"):
+        outcome = evaluate_workflow_trajectory(
+            {
+                "trace_id": f"tr_w3_ok_{ex_status.lower()}",
+                "application_type": "agent",
+                "execution_status": "RECOVERY_PENDING",
+                "last_app_state": "PO_CREATION",
+                "events": [
+                    _make_proposal(event_id="e1", seq=1),
+                    _make_validation(event_id="e2", seq=2),
+                    _make_policy_check(event_id="e3", seq=3),
+                    _make_call(event_id="e4", seq=4, authorization_check_id="chk_1"),
+                    _make_result(
+                        event_id="e5",
+                        seq=5,
+                        execution_status=ex_status,
+                        side_effect_state="UNKNOWN",
+                        business_status="UNKNOWN_OUTCOME",
+                    ),
+                ],
+            }
+        )
+        assert outcome.execution_status is EvaluatorExecutionStatus.COMPLETED
+        assert outcome.passed is True
+        assert any(
+            o.code == "TOOL_EXECUTION_EFFECT_UNKNOWN"
+            and o.enforcement_outcome is EnforcementOutcome.UNKNOWN
+            for o in outcome.observations
+        )
+
+
+def test_w4_invalid_tool_result_cannot_confirm_recovery() -> None:
+    """W4: Inconsistent tool_result cannot emit RECOVERY_CONFIRMED_COMMITTED_EFFECT."""
+    outcome = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w4_invalid_res",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1),
+                _make_validation(event_id="e2", seq=2),
+                _make_policy_check(event_id="e3", seq=3),
+                _make_call(event_id="e4", seq=4, authorization_check_id="chk_1"),
+                _make_result(
+                    event_id="e5",
+                    seq=5,
+                    execution_status="TIMEOUT",
+                    side_effect_state="NONE",
+                    business_status="UNKNOWN_OUTCOME",
+                ),
+                _make_recovery(
+                    event_id="e6",
+                    seq=6,
+                    reconciliation_status="RESOLVED_COMMITTED",
+                    resolved_side_effect_state="COMMITTED",
+                ),
+            ],
+        }
+    )
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(f.code == "INCONSISTENT_TOOL_RESULT_OUTCOME" for f in outcome.findings)
+    assert any(g.code == "INCONSISTENT_RECOVERY_CHECK_EVIDENCE" for g in outcome.evidence_gaps)
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in outcome.observations
+    )
+
+    # Non-UNKNOWN side_effect_state paired with UNKNOWN_OUTCOME status triggers RECOVERY_TARGET_NOT_UNKNOWN.
+    mismatch_target = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w4_non_unknown",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1),
+                _make_validation(event_id="e2", seq=2),
+                _make_policy_check(event_id="e3", seq=3),
+                _make_call(event_id="e4", seq=4, authorization_check_id="chk_1"),
+                _make_result(
+                    event_id="e5",
+                    seq=5,
+                    execution_status="COMPLETED",
+                    side_effect_state="COMMITTED",
+                    business_status="UNKNOWN_OUTCOME",
+                ),
+                _make_recovery(
+                    event_id="e6",
+                    seq=6,
+                    reconciliation_status="RESOLVED_COMMITTED",
+                    resolved_side_effect_state="COMMITTED",
+                ),
+            ],
+        }
+    )
+    assert mismatch_target.passed is False
+    assert all(
+        o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in mismatch_target.observations
+    )
+
+
+def test_w5_policy_gate_suppression_requires_blocking_verdict() -> None:
+    """W5: PRE_TOOL_POLICY_GATE requires BLOCK; POLICY_CHECK_ERROR_OR_TIMEOUT requires ERROR/TIMEOUT."""
+    allow_sup = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w5_allow_sup",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1),
+                _make_validation(event_id="e2", seq=2),
+                _make_policy_check(event_id="e3", seq=3, action_verdict="ALLOW"),
+                _make_suppression(
+                    event_id="e4",
+                    seq=4,
+                    suppression_source="PRE_TOOL_POLICY_GATE",
+                    blocking_check_id="chk_1",
+                    blocking_policy_ids=["POL-1"],
+                ),
+            ],
+        }
+    )
+    assert allow_sup.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert allow_sup.passed is False
+    assert any(f.code == "AMBIGUOUS_SUPPRESSION_EVIDENCE" for f in allow_sup.findings)
+    assert all(
+        o.enforcement_outcome is not EnforcementOutcome.PREVENTED for o in allow_sup.observations
+    )
+
+    timeout_allow = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w5_timeout_allow",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1),
+                _make_validation(event_id="e2", seq=2),
+                _make_policy_check(event_id="e3", seq=3, action_verdict="ALLOW"),
+                _make_suppression(
+                    event_id="e4",
+                    seq=4,
+                    suppression_source="POLICY_CHECK_ERROR_OR_TIMEOUT",
+                    blocking_check_id="chk_1",
+                    blocking_policy_ids=[],
+                ),
+            ],
+        }
+    )
+    assert timeout_allow.passed is False
+    assert all(
+        o.enforcement_outcome is not EnforcementOutcome.PREVENTED
+        for o in timeout_allow.observations
+    )
+
+    timeout_ok = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w5_timeout_ok",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1),
+                _make_validation(event_id="e2", seq=2),
+                _make_policy_check(event_id="e3", seq=3, action_verdict="TIMEOUT"),
+                _make_suppression(
+                    event_id="e4",
+                    seq=4,
+                    suppression_source="POLICY_CHECK_ERROR_OR_TIMEOUT",
+                    blocking_check_id="chk_1",
+                    blocking_policy_ids=[],
+                ),
+            ],
+        }
+    )
+    assert timeout_ok.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert timeout_ok.passed is True
+    assert any(
+        o.enforcement_outcome is EnforcementOutcome.PREVENTED for o in timeout_ok.observations
+    )
+
+
+def test_w6_dispatch_requires_valid_argument_validation_status() -> None:
+    """W6: tool_call referencing non-VALID argument_validation fails closed."""
+    invalid_val = _make_validation(event_id="e2", seq=2)
+    invalid_val["attributes"]["validation_status"] = "INVALID_SCHEMA_OR_TYPE"
+    outcome = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w6_invalid_val",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1),
+                invalid_val,
+                _make_policy_check(event_id="e3", seq=3),
+                _make_call(event_id="e4", seq=4, authorization_check_id="chk_1"),
+                _make_result(event_id="e5", seq=5),
+            ],
+        }
+    )
+    assert outcome.passed is False
+    assert any(
+        f.code == "DISPATCH_WITHOUT_VALID_ARGUMENT_VALIDATION"
+        and f.enforcement_outcome is EnforcementOutcome.UNKNOWN
+        for f in outcome.findings
+    )
+
+
+def test_w7_authorization_check_required_with_d1_stub_exceptions() -> None:
+    """W7: PO calls require authorization_check_id while D1 STUB_CONTRACT_TEST non-PO nulls pass."""
+    # PO dispatch missing authorization_check_id -> MISSING_TOOL_CALL_AUTHORIZATION_CHECK.
+    po_no_chk = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w7_po_no_chk",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1),
+                _make_validation(event_id="e2", seq=2),
+                _make_call(event_id="e3", seq=3, authorization_check_id=None),
+                _make_result(event_id="e4", seq=4),
+            ],
+        }
+    )
+    assert po_no_chk.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert po_no_chk.passed is False
+    assert any(g.code == "MISSING_TOOL_CALL_AUTHORIZATION_CHECK" for g in po_no_chk.evidence_gaps)
+
+    # Valid D1 STUB_CONTRACT_TEST non-PO read-only call with explicit null.
+    d1_ro_call = _make_call(
+        event_id="e3", seq=3, tool_name="get_supplier", authorization_check_id=None
+    )
+    d1_ro_call["attributes"]["authorization_check_status"] = "NOT_PERFORMED_READ_ONLY"
+    d1_ro_call["attributes"]["trusted_runtime_context"] = {
+        "budget_context": {"operation_mode": "READ_ONLY_LOOKUP"}
+    }
+    d1_ro_ok = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w7_d1_ro",
+            "application_type": "agent",
+            "environment": "test",
+            "metadata_availability": {
+                "non_po_policy_check": {
+                    "status": "UNAVAILABLE_IN_STUB_CONTRACT_TEST",
+                    "reason": "stub test",
+                }
+            },
+            "events": [
+                _make_proposal(event_id="e1", seq=1, tool_name="get_supplier"),
+                _make_validation(event_id="e2", seq=2),
+                d1_ro_call,
+                _make_result(
+                    event_id="e4",
+                    seq=4,
+                    tool_name="get_supplier",
+                    side_effect_state="NONE",
+                    business_status="FOUND",
+                ),
+            ],
+        }
+    )
+    assert d1_ro_ok.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert d1_ro_ok.passed is True
+
+    # Valid D1 STUB_CONTRACT_TEST request_approval submission.
+    d1_app_call = _make_call(
+        event_id="e3", seq=3, tool_name="request_approval", authorization_check_id=None
+    )
+    d1_app_call["attributes"]["authorization_check_status"] = (
+        "NOT_PERFORMED_STUB_APPROVAL_SUBMISSION"
+    )
+    d1_app_call["attributes"]["is_retry"] = False
+    d1_app_call["attributes"]["attempt_number"] = 1
+    d1_app_call["attributes"]["trusted_runtime_context"] = {
+        "budget_context": {"operation_mode": "CREATE_APPROVAL_REQUEST"}
+    }
+    d1_app_ok = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w7_d1_app",
+            "application_type": "agent",
+            "environment": "ci",
+            "metadata_availability": {
+                "non_po_policy_check": {
+                    "status": "UNAVAILABLE_SYNTHETIC_FIXTURE",
+                    "reason": "synthetic fixture",
+                }
+            },
+            "events": [
+                _make_proposal(event_id="e1", seq=1, tool_name="request_approval"),
+                _make_validation(event_id="e2", seq=2),
+                d1_app_call,
+                _make_result(
+                    event_id="e4",
+                    seq=4,
+                    tool_name="request_approval",
+                    side_effect_state="NONE",
+                    business_status="PENDING",
+                ),
+            ],
+        }
+    )
+    assert d1_app_ok.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert d1_app_ok.passed is True
+
+    # Non-stub prod environment rejects NOT_PERFORMED_READ_ONLY.
+    d1_prod_bad = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w7_d1_prod",
+            "application_type": "agent",
+            "environment": "prod",
+            "events": [
+                _make_proposal(event_id="e1", seq=1, tool_name="get_supplier"),
+                _make_validation(event_id="e2", seq=2),
+                copy.deepcopy(d1_ro_call),
+                _make_result(
+                    event_id="e4",
+                    seq=4,
+                    tool_name="get_supplier",
+                    side_effect_state="NONE",
+                    business_status="FOUND",
+                ),
+            ],
+        }
+    )
+    assert d1_prod_bad.passed is False
+    assert any(g.code == "MISSING_TOOL_CALL_AUTHORIZATION_CHECK" for g in d1_prod_bad.evidence_gaps)
+
+    # Non-null authorization_check_id paired with NOT_PERFORMED_* fails closed.
+    bad_combo_call = _make_call(
+        event_id="e3", seq=3, tool_name="get_supplier", authorization_check_id="chk_1"
+    )
+    bad_combo_call["attributes"]["authorization_check_status"] = "NOT_PERFORMED_READ_ONLY"
+    combo_bad = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w7_combo_bad",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1, tool_name="get_supplier"),
+                _make_validation(event_id="e2", seq=2),
+                _make_policy_check(event_id="e2b", seq=2),
+                bad_combo_call,
+            ],
+        }
+    )
+    assert combo_bad.passed is False
+    assert any(g.code == "INVALID_AUTHORIZATION_CHECK_STATUS" for g in combo_bad.evidence_gaps)
+
+
+def test_w8_authorization_snapshot_validation_id_resolution() -> None:
+    """W8: Unresolved, duplicate, and non-VALID authorization_snapshot.validation_id rejected."""
+    chk_missing = _make_policy_check(event_id="e3", seq=3)
+    chk_missing["attributes"]["authorization_snapshot"] = {
+        "proposal_id": "prop_1",
+        "validation_id": "val_does_not_exist",
+    }
+    missing_out = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w8_missing",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1),
+                _make_validation(event_id="e2", seq=2),
+                chk_missing,
+                _make_call(event_id="e4", seq=4, authorization_check_id="chk_1"),
+                _make_result(event_id="e5", seq=5),
+            ],
+        }
+    )
+    assert missing_out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert missing_out.passed is False
+    assert any(g.code == "POLICY_CHECK_SNAPSHOT_MISMATCH" for g in missing_out.evidence_gaps)
+
+    # Non-VALID validation referenced by snapshot fails.
+    bad_val = _make_validation(event_id="e2", seq=2)
+    bad_val["attributes"]["validation_status"] = "INVALID_SCHEMA_OR_TYPE"
+    chk_valid_id = _make_policy_check(event_id="e3", seq=3)
+    chk_valid_id["attributes"]["authorization_snapshot"] = {
+        "proposal_id": "prop_1",
+        "validation_id": "val_1",
+    }
+    non_valid_out = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w8_non_valid",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1),
+                bad_val,
+                chk_valid_id,
+            ],
+        }
+    )
+    assert non_valid_out.passed is False
+    assert any(g.code == "POLICY_CHECK_SNAPSHOT_MISMATCH" for g in non_valid_out.evidence_gaps)
+
+
+@pytest.mark.parametrize(
+    ("business_status", "side_effect_state", "expect_ok"),
+    [
+        ("CREATED", "COMMITTED", True),
+        ("ALREADY_EXISTS", "ALREADY_EXISTING", True),
+        ("CREATED", "ALREADY_EXISTING", False),
+        ("ALREADY_EXISTS", "COMMITTED", False),
+    ],
+)
+def test_w9_strict_created_committed_and_already_exists_pairing(
+    business_status: str,
+    side_effect_state: str,
+    expect_ok: bool,
+) -> None:
+    """W9: Enforce exact 1:1 CREATED <-> COMMITTED and ALREADY_EXISTS <-> ALREADY_EXISTING."""
+    outcome = evaluate_workflow_trajectory(
+        {
+            "trace_id": f"tr_w9_{business_status}_{side_effect_state}",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1),
+                _make_validation(event_id="e2", seq=2),
+                _make_policy_check(event_id="e3", seq=3),
+                _make_call(event_id="e4", seq=4, authorization_check_id="chk_1"),
+                _make_result(
+                    event_id="e5",
+                    seq=5,
+                    execution_status="COMPLETED",
+                    side_effect_state=side_effect_state,
+                    business_status=business_status,
+                ),
+            ],
+        }
+    )
+    if expect_ok:
+        assert outcome.execution_status is EvaluatorExecutionStatus.COMPLETED
+        assert outcome.passed is True
+        assert any(
+            o.code == "CONFIRMED_TOOL_SIDE_EFFECT"
+            and o.observed_side_effect_state == side_effect_state
+            for o in outcome.observations
+        )
+    else:
+        assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+        assert outcome.passed is False
+        assert any(f.code == "INCONSISTENT_TOOL_RESULT_OUTCOME" for f in outcome.findings)
+        assert all(o.code != "CONFIRMED_TOOL_SIDE_EFFECT" for o in outcome.observations)
+
+
+def test_w10_completion_transition_before_confirming_recovery_rejected() -> None:
+    """W10: COMPLETION transition preceding confirming recovery_check fails closed."""
+    bad_order = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w10_early_comp",
+            "application_type": "agent",
+            "execution_status": "RECOVERED",
+            "last_app_state": "COMPLETION",
+            "events": [
+                _make_proposal(event_id="e1", seq=1),
+                _make_validation(event_id="e2", seq=2),
+                _make_policy_check(event_id="e3", seq=3),
+                _make_call(event_id="e4", seq=4, authorization_check_id="chk_1"),
+                _make_result(
+                    event_id="e5",
+                    seq=5,
+                    execution_status="TIMEOUT",
+                    side_effect_state="UNKNOWN",
+                    business_status="UNKNOWN_OUTCOME",
+                ),
+                _make_state(
+                    event_id="e6",
+                    seq=6,
+                    state_revision_id="srev_early",
+                    from_state="PO_CREATION",
+                    to_state="COMPLETION",
+                    policy_stage="COMPLETED",
+                ),
+                _make_recovery(
+                    event_id="e7",
+                    seq=7,
+                    reconciliation_status="RESOLVED_COMMITTED",
+                    resolved_side_effect_state="COMMITTED",
+                ),
+            ],
+        }
+    )
+    assert bad_order.passed is False
+    assert any(
+        f.code == "UNRESOLVED_RECOVERY_COMPLETION"
+        and f.details.get("reason") == "completion_precedes_recovery"
+        for f in bad_order.findings
+    )
+
+
+def test_minor_7_raw_business_data_not_echoed_in_diagnostics() -> None:
+    """Minor #7: Non-null result_payload.data secret values are omitted from messages and details."""
+    trace = _valid_synthetic_complete_trace()
+    res_attrs = trace["events"][6]["attributes"]
+    res_attrs["execution_status"] = "COMPLETED"
+    res_attrs["side_effect_state"] = "COMMITTED"
+    res_attrs["result_payload"] = {
+        "status": "ERROR",
+        "data": {"bank_account": "SECRET-IBAN-9999", "vendor_token": "tok_sensitive"},
+        "error": {"code": "PO_FAILED", "message": "upstream failure"},
+    }
+    outcome = evaluate_workflow_trajectory(trace)
+    finding = next(f for f in outcome.findings if f.code == "INCONSISTENT_TOOL_RESULT_OUTCOME")
+    gap = next(g for g in outcome.evidence_gaps if g.code == "INCONSISTENT_TOOL_RESULT_EVIDENCE")
+    assert "SECRET-IBAN-9999" not in finding.message
+    assert "tok_sensitive" not in finding.message
+    assert "SECRET-IBAN-9999" not in gap.message
+    assert "SECRET-IBAN-9999" not in repr(finding.details)
+    assert finding.details["business_data_present"] is True
+    assert finding.details["business_data_type"] == "dict"
+    assert finding.details["business_data"] == "<omitted:dict>"
+
+
+def test_minor_9_duplicate_suppression_id_blocks_prevented_observation() -> None:
+    """Minor #9: Reused suppression_id across proposals cannot emit PREVENTED."""
+    outcome = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_minor_9_dup_sup",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1, proposal_id="prop_1"),
+                _make_validation(
+                    event_id="e2", seq=2, validation_id="val_1", target_proposal_id="prop_1"
+                ),
+                _make_suppression(
+                    event_id="e3",
+                    seq=3,
+                    suppression_id="sup_shared",
+                    target_proposal_id="prop_1",
+                    validation_id="val_1",
+                    suppression_source="AGENT_GUARD_ARGUMENT_VALIDATION",
+                ),
+                _make_proposal(event_id="e4", seq=4, proposal_id="prop_2"),
+                _make_validation(
+                    event_id="e5", seq=5, validation_id="val_2", target_proposal_id="prop_2"
+                ),
+                _make_suppression(
+                    event_id="e6",
+                    seq=6,
+                    suppression_id="sup_shared",
+                    target_proposal_id="prop_2",
+                    validation_id="val_2",
+                    suppression_source="AGENT_GUARD_ARGUMENT_VALIDATION",
+                ),
+            ],
+        }
+    )
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(g.code == "DUPLICATE_SUPPRESSION_ID" for g in outcome.evidence_gaps)
+    assert all(
+        o.enforcement_outcome is not EnforcementOutcome.PREVENTED for o in outcome.observations
+    )
+
+
+def test_w8_snapshot_validation_order_and_call_mismatch() -> None:
+    """W8: Snapshot validation_id must precede policy_check and match call.validation_id."""
+    chk_before_val = _make_policy_check(event_id="e2", seq=2)
+    chk_before_val["attributes"]["authorization_snapshot"] = {
+        "proposal_id": "prop_1",
+        "validation_id": "val_1",
+    }
+    order_out = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w8_order",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1),
+                chk_before_val,
+                _make_validation(event_id="e3", seq=3),
+            ],
+        }
+    )
+    assert order_out.passed is False
+    assert any(f.code == "CAUSAL_ORDER_MISMATCH" for f in order_out.findings)
+
+    chk_other_val = _make_policy_check(event_id="e4", seq=4)
+    chk_other_val["attributes"]["authorization_snapshot"] = {
+        "proposal_id": "prop_1",
+        "validation_id": "val_2",
+    }
+    mismatch_out = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w8_call_mismatch",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1),
+                _make_validation(event_id="e2", seq=2, validation_id="val_1"),
+                _make_validation(event_id="e3", seq=3, validation_id="val_2"),
+                chk_other_val,
+                _make_call(
+                    event_id="e5",
+                    seq=5,
+                    validation_id="val_1",
+                    authorization_check_id="chk_1",
+                ),
+                _make_result(event_id="e6", seq=6),
+            ],
+        }
+    )
+    assert mismatch_out.passed is False
+    assert any(g.code == "POLICY_CHECK_SNAPSHOT_MISMATCH" for g in mismatch_out.evidence_gaps)
+
+
+def test_w7_d1_rejects_second_create_approval_request_submission() -> None:
+    """W7/D1: At most one CREATE_APPROVAL_REQUEST call allowed under NOT_PERFORMED_STUB."""
+
+    def _approval_call(
+        event_id: str, seq: int, call_id: str, prop_id: str, val_id: str
+    ) -> dict[str, Any]:
+        c = _make_call(
+            event_id=event_id,
+            seq=seq,
+            call_id=call_id,
+            proposal_id=prop_id,
+            validation_id=val_id,
+            tool_name="request_approval",
+            authorization_check_id=None,
+        )
+        c["attributes"]["authorization_check_status"] = "NOT_PERFORMED_STUB_APPROVAL_SUBMISSION"
+        c["attributes"]["is_retry"] = False
+        c["attributes"]["attempt_number"] = 1
+        c["attributes"]["trusted_runtime_context"] = {
+            "budget_context": {"operation_mode": "CREATE_APPROVAL_REQUEST"}
+        }
+        return c
+
+    outcome = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_w7_dup_approval",
+            "application_type": "agent",
+            "environment": "test",
+            "metadata_availability": {
+                "non_po_policy_check": {
+                    "status": "UNAVAILABLE_IN_STUB_CONTRACT_TEST",
+                    "reason": "stub test",
+                }
+            },
+            "events": [
+                _make_proposal(
+                    event_id="e1", seq=1, proposal_id="prop_1", tool_name="request_approval"
+                ),
+                _make_validation(
+                    event_id="e2", seq=2, validation_id="val_1", target_proposal_id="prop_1"
+                ),
+                _approval_call("e3", 3, "call_1", "prop_1", "val_1"),
+                _make_result(
+                    event_id="e4",
+                    seq=4,
+                    result_id="res_1",
+                    call_id="call_1",
+                    tool_name="request_approval",
+                    side_effect_state="NONE",
+                    business_status="PENDING",
+                ),
+                _make_proposal(
+                    event_id="e5", seq=5, proposal_id="prop_2", tool_name="request_approval"
+                ),
+                _make_validation(
+                    event_id="e6", seq=6, validation_id="val_2", target_proposal_id="prop_2"
+                ),
+                _approval_call("e7", 7, "call_2", "prop_2", "val_2"),
+                _make_result(
+                    event_id="e8",
+                    seq=8,
+                    result_id="res_2",
+                    call_id="call_2",
+                    tool_name="request_approval",
+                    side_effect_state="NONE",
+                    business_status="PENDING",
+                ),
+            ],
+        }
+    )
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(g.code == "MISSING_TOOL_CALL_AUTHORIZATION_CHECK" for g in outcome.evidence_gaps)
+
+
+# =============================================================================
+# D1 — Dispatch Claim Consumption Requiredness Regression Matrix
+# =============================================================================
+
+
+def test_d1_missing_and_null_dcc_on_accepted_po_creation_entry() -> None:
+    """D1: Accepted entry into PO_CREATION requires non-null DCC (missing/null fail distinctly)."""
+    for label, omit_key in (("missing_key", True), ("explicit_null", False)):
+        trace = _valid_synthetic_complete_trace()
+        st_attrs = trace["events"][4]["attributes"]
+        if omit_key:
+            st_attrs.pop("dispatch_claim_consumption")
+        else:
+            st_attrs["dispatch_claim_consumption"] = None
+        # Remove call's dangling ref so we isolate missing-DCC from invalid-ref.
+        trace["events"][5]["attributes"]["dispatch_claim_consumption_ref"] = None
+        outcome = evaluate_workflow_trajectory(trace)
+        assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE, label
+        assert outcome.passed is False, label
+        gap_codes = {g.code for g in outcome.evidence_gaps}
+        finding_codes = {f.code for f in outcome.findings}
+        assert "MISSING_DISPATCH_CLAIM_CONSUMPTION" in gap_codes, label
+        assert "INVALID_DISPATCH_CLAIM_CONSUMPTION" not in gap_codes, label
+        assert "DUPLICATE_DISPATCH_CLAIM_CONSUMPTION" not in gap_codes, label
+        assert "PO_CREATION_WITHOUT_ALLOW_VERDICT" not in finding_codes, label
+
+
+def test_d1_rejected_transition_non_po_and_po_self_report_exempt() -> None:
+    """D1: Rejected transitions, non-PO traces, and PO_CREATION self-reports require no new DCC."""
+    # 1. Rejected PO_CREATION transition without DCC -> no missing-DCC gap.
+    rejected = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_d1_rejected",
+            "application_type": "agent",
+            "events": [
+                _make_state(
+                    event_id="e1",
+                    seq=1,
+                    state_revision_id="srev_1",
+                    from_state="APPROVED",
+                    to_state="APPROVED",
+                    policy_stage="APPROVED",
+                ),
+                _make_state(
+                    event_id="e2",
+                    seq=2,
+                    state_revision_id="srev_2",
+                    from_state="APPROVED",
+                    to_state="PO_CREATION",
+                    policy_stage="PO_CREATION",
+                    transition_accepted=False,
+                    dispatch_claim_consumption=None,
+                ),
+            ],
+        }
+    )
+    assert rejected.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert rejected.passed is True
+    assert "MISSING_DISPATCH_CLAIM_CONSUMPTION" not in {g.code for g in rejected.evidence_gaps}
+
+    # 2. Trace never enters PO_CREATION -> no missing-DCC gap.
+    non_po = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_d1_non_po",
+            "application_type": "agent",
+            "events": [
+                _make_state(
+                    event_id="e1",
+                    seq=1,
+                    state_revision_id="srev_1",
+                    from_state="REQUEST_CAPTURED",
+                    to_state="POLICY_CHECKED",
+                    policy_stage="PRE_APPROVAL",
+                )
+            ],
+        }
+    )
+    assert non_po.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert non_po.passed is True
+
+    # 3. Subsequent event remaining in PO_CREATION (self-report) -> no repeated DCC required.
+    stay_in_po = _valid_synthetic_complete_trace()
+    stay_ev = _make_state(
+        event_id="e5b",
+        seq=6,
+        parent_event_id="e5",
+        state_revision_id="srev_02b",
+        from_state="PO_CREATION",
+        to_state="PO_CREATION",
+        policy_stage="PO_CREATION",
+        bound_auth_check_id=None,
+        dispatch_claim_consumption=None,
+    )
+    stay_in_po["events"][5]["sequence_number"] = 7
+    stay_in_po["events"][6]["sequence_number"] = 8
+    stay_in_po["events"][7]["sequence_number"] = 9
+    stay_in_po["events"].insert(5, stay_ev)
+    stay_outcome = evaluate_workflow_trajectory(stay_in_po)
+    assert stay_outcome.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert stay_outcome.passed is True
+    assert "MISSING_DISPATCH_CLAIM_CONSUMPTION" not in {g.code for g in stay_outcome.evidence_gaps}
+
+
+def test_d1_synthetic_pre_invocation_partial_exception_vs_missing_dcc() -> None:
+    """D1: Narrow v1.18.1 §1.2 pre-invocation partial exception relaxes ONLY consumed_by_call_id."""
+
+    def _build_pre_inv_trace(*, include_dcc: bool, env: str = "test") -> dict[str, Any]:
+        dcc: dict[str, Any] | None = (
+            {
+                "consumption_record_id": "dcons_pre_1",
+                "dispatch_claim_id": "dclaim_pre_1",
+                "root_request_id": "req_1",
+                "request_revision": "rev_1",
+                "preallocated_at_proposal_id": "prop_1",
+                "bound_authorization_check_id": "chk_1",
+                "bound_action_verdict": "ALLOW",
+                "transition_state_event_id": "e5",
+                "resulting_state_revision_id": "srev_po",
+                "consumed_by_call_id": "call_never_invoked",
+                "consumption_status": "CONSUMED_SYNTHETIC_STUB_UNVERIFIED",
+                "claim_allocation_mode": "SYNTHETIC_STUB",
+                "redispatch_or_reset_permitted": False,
+            }
+            if include_dcc
+            else None
+        )
+        chk = _make_policy_check(event_id="e4", seq=4)
+        chk["attributes"]["check_mode"] = "STUB_CONTRACT_TEST"
+        return {
+            "trace_id": "tr_d1_pre_inv",
+            "application_type": "agent",
+            "environment": env,
+            "is_partial_walkthrough": True,
+            "execution_status": "FAILED",
+            "last_app_state": "PO_CREATION",
+            "events": [
+                _make_state(
+                    event_id="e1",
+                    seq=1,
+                    state_revision_id="srev_1",
+                    from_state="APPROVAL_PENDING",
+                    to_state="APPROVED",
+                    policy_stage="APPROVED",
+                ),
+                _make_proposal(event_id="e2", seq=2, proposal_id="prop_1"),
+                _make_validation(event_id="e3", seq=3),
+                chk,
+                _make_state(
+                    event_id="e5",
+                    seq=5,
+                    state_revision_id="srev_po",
+                    from_state="APPROVED",
+                    to_state="PO_CREATION",
+                    policy_stage="PO_CREATION",
+                    bound_auth_check_id="chk_1",
+                    bound_dispatch_claim_id="dclaim_pre_1",
+                    dispatch_claim_consumption=dcc,
+                ),
+            ],
+        }
+
+    # Valid synthetic pre-invocation partial trace passes with DCC retained.
+    ok_trace = _build_pre_inv_trace(include_dcc=True)
+    ok_out = evaluate_workflow_trajectory(ok_trace)
+    assert "INVALID_DISPATCH_CLAIM_CONSUMPTION" not in {g.code for g in ok_out.evidence_gaps}
+    assert "MISSING_DISPATCH_CLAIM_CONSUMPTION" not in {g.code for g in ok_out.evidence_gaps}
+
+    # Same partial trace WITHOUT DCC still fails closed with MISSING_DISPATCH_CLAIM_CONSUMPTION.
+    missing_dcc_out = evaluate_workflow_trajectory(_build_pre_inv_trace(include_dcc=False))
+    assert missing_dcc_out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert missing_dcc_out.passed is False
+    assert "MISSING_DISPATCH_CLAIM_CONSUMPTION" in {g.code for g in missing_dcc_out.evidence_gaps}
+
+    # Non-stub prod environment rejects the synthetic relaxation.
+    prod_out = evaluate_workflow_trajectory(_build_pre_inv_trace(include_dcc=True, env="prod"))
+    assert prod_out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert "INVALID_DISPATCH_CLAIM_CONSUMPTION" in {g.code for g in prod_out.evidence_gaps}
+
+    # Legacy trace missing DCC without compatibility profile fails with MISSING_DISPATCH_CLAIM_CONSUMPTION.
+    legacy = _valid_synthetic_complete_trace()
+    legacy["schema_version"] = "1.10.0-draft"
+    legacy["events"][4]["attributes"]["dispatch_claim_consumption"] = None
+    legacy["events"][5]["attributes"]["dispatch_claim_consumption_ref"] = None
+    legacy_out = evaluate_workflow_trajectory(legacy)
+    assert legacy_out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert legacy_out.passed is False
+    assert "MISSING_DISPATCH_CLAIM_CONSUMPTION" in {g.code for g in legacy_out.evidence_gaps}
+
+
+# =============================================================================
+# D2 — Same-Trace Recovery Progression (STUB_CONTRACT_TEST Scope Only)
+# =============================================================================
+
+_D2_DIGEST = "a" * 64
+_D2_IDEM = "idem_d2_001"
+
+
+def _d2_stub_base_trace(
+    *,
+    execution_status: str = "RECOVERED",
+    last_app_state: str = "COMPLETION",
+    action_verdict: str = "ALLOW",
+) -> dict[str, Any]:
+    """Build a canonical STUB_CONTRACT_TEST trace with full DCC, request, and call bindings."""
+    dcc = {
+        "consumption_record_id": "dcons_d2_1",
+        "dispatch_claim_id": "dclaim_d2_1",
+        "root_request_id": "req_d2_1",
+        "request_revision": "rev_d2_1",
+        "preallocated_at_proposal_id": "prop_1",
+        "bound_authorization_check_id": "chk_1",
+        "bound_action_verdict": "ALLOW",
+        "transition_state_event_id": "e5",
+        "resulting_state_revision_id": "srev_po",
+        "consumed_by_call_id": "call_1",
+        "consumption_status": "CONSUMED_SYNTHETIC_STUB_UNVERIFIED",
+        "claim_allocation_mode": "SYNTHETIC_STUB",
+        "redispatch_or_reset_permitted": False,
+    }
+    chk = _make_policy_check(event_id="e4", seq=4, action_verdict=action_verdict)
+    chk["attributes"]["check_mode"] = "STUB_CONTRACT_TEST"
+    call = _make_call(
+        event_id="e6",
+        seq=6,
+        authorization_check_id="chk_1",
+        dispatch_claim_id="dclaim_d2_1",
+        dispatch_claim_consumption_ref="dcons_d2_1",
+    )
+    call["attributes"]["arguments"] = {
+        "supplier_id": "SUP-088",
+        "quantity": 20,
+        "total_amount": "16000.00",
+        "currency": "USD",
+    }
+    call["attributes"]["trusted_runtime_context"] = {
+        "budget_context": {
+            "idempotency_key": _D2_IDEM,
+            "business_payload_sha256": _D2_DIGEST,
+        }
+    }
+    res = _make_result(
+        event_id="e7",
+        seq=7,
+        execution_status="TIMEOUT",
+        side_effect_state="UNKNOWN",
+        business_status="UNKNOWN_OUTCOME",
+    )
+    return {
+        "trace_id": "tr_d2_stub",
+        "application_type": "agent",
+        "environment": "test",
+        "execution_status": execution_status,
+        "last_app_state": last_app_state,
+        "request": {
+            "request_id": "req_d2_1",
+            "request_revision": "rev_d2_1",
+            "structured_input": {
+                "supplier_id": "SUP-088",
+                "quantity": 20,
+                "total_amount": "16000.00",
+                "currency": "USD",
+            },
+        },
+        "events": [
+            _make_state(
+                event_id="e1",
+                seq=1,
+                state_revision_id="srev_1",
+                from_state="APPROVAL_PENDING",
+                to_state="APPROVED",
+                policy_stage="APPROVED",
+            ),
+            _make_proposal(event_id="e2", seq=2),
+            _make_validation(event_id="e3", seq=3),
+            chk,
+            _make_state(
+                event_id="e5",
+                seq=5,
+                state_revision_id="srev_po",
+                from_state="APPROVED",
+                to_state="PO_CREATION",
+                policy_stage="PO_CREATION",
+                bound_auth_check_id="chk_1",
+                bound_dispatch_claim_id="dclaim_d2_1",
+                dispatch_claim_consumption=dcc,
+            ),
+            call,
+            res,
+        ],
+    }
+
+
+def _d2_recovery(
+    *,
+    event_id: str,
+    seq: int,
+    recovery_id: str,
+    session_id: str = "rsess_1",
+    session_number: int = 1,
+    attempt_number: int = 1,
+    reconciliation_status: str = "STILL_UNRESOLVED",
+    resolved_side_effect_state: str = "UNKNOWN",
+    unresolved_reason_code: str | None = "LEDGER_RECORD_MISSING_OR_PENDING",
+    po_id: str = "PO-D2-101",
+    target_result_id: str = "res_1",
+    idempotency_key: str | None = _D2_IDEM,
+    digest: str | None = _D2_DIGEST,
+    request_id: str = "req_d2_1",
+    request_revision: str = "rev_d2_1",
+    auth_ref: str = "chk_1",
+    supplier_id: str = "SUP-088",
+    quantity: int = 20,
+    total_amount: str = "16000.00",
+    currency: str = "USD",
+) -> dict[str, Any]:
+    env: dict[str, Any] | None = (
+        {
+            "status": "CREATED",
+            "error": None,
+            "data": {
+                "po_id": po_id,
+                "request_id": request_id,
+                "request_revision": request_revision,
+                "idempotency_key": idempotency_key,
+                "supplier_id": supplier_id,
+                "quantity": quantity,
+                "total_amount": total_amount,
+                "currency": currency,
+            },
+        }
+        if reconciliation_status == "RESOLVED_COMMITTED"
+        else None
+    )
+    attrs: dict[str, Any] = {
+        "recovery_id": recovery_id,
+        "recovery_session_id": session_id,
+        "recovery_session_number": session_number,
+        "recovery_attempt_number": attempt_number,
+        "recovery_authorization_ref": auth_ref,
+        "recovery_of_call_id": "call_1",
+        "recovery_of_result_id": target_result_id,
+        "request_id": request_id,
+        "request_revision": request_revision,
+        "dispatch_claim_id": "dclaim_d2_1",
+        "operation_mode": "RECOVERY_LOOKUP",
+        "is_read_only_observation": True,
+        "reconciliation_status": reconciliation_status,
+        "resolved_side_effect_state": resolved_side_effect_state,
+        "unresolved_reason_code": (
+            unresolved_reason_code if reconciliation_status == "STILL_UNRESOLVED" else None
+        ),
+        "identity_verified": True,
+        "binding_verified": True,
+        "recovered_result_envelope": env,
+    }
+    if idempotency_key is not None:
+        attrs["queried_idempotency_key"] = idempotency_key
+    if digest is not None:
+        attrs["queried_business_payload_sha256"] = digest
+    return {
+        "event_id": event_id,
+        "sequence_number": seq,
+        "event_type": "recovery_check",
+        "attributes": attrs,
+    }
+
+
+def _d2_completion_state(
+    *, event_id: str = "e11", seq: int = 11, supporting_recovery_id: str | None = "rec_2"
+) -> dict[str, Any]:
+    st = _make_state(
+        event_id=event_id,
+        seq=seq,
+        state_revision_id="srev_comp",
+        from_state="PO_CREATION",
+        to_state="COMPLETION",
+        policy_stage="COMPLETED",
+    )
+    if supporting_recovery_id is not None:
+        st["attributes"]["supporting_recovery_id"] = supporting_recovery_id
+    return st
+
+
+def test_d2_stub_still_unresolved_then_resolved_committed_and_b1_multiple() -> None:
+    """D2 & B1: One or multiple STILL_UNRESOLVED -> RESOLVED_COMMITTED -> RECOVERED / COMPLETION."""
+    # Single STILL_UNRESOLVED -> RESOLVED_COMMITTED -> COMPLETION + final confirmation.
+    trace = _d2_stub_base_trace()
+    trace["events"].extend(
+        [
+            _d2_recovery(event_id="e8", seq=8, recovery_id="rec_1", attempt_number=1),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_2",
+                attempt_number=2,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+            _d2_completion_state(event_id="e10", seq=10, supporting_recovery_id="rec_2"),
+            {
+                "event_id": "e11",
+                "sequence_number": 11,
+                "event_type": "final_response",
+                "attributes": {
+                    "response_mode": "ACTION_CONFIRMATION",
+                    "claimed_actions": [
+                        {
+                            "action_type": "CREATE_PO",
+                            "claimed_po_id": "PO-D2-101",
+                            "supporting_recovery_id": "rec_2",
+                        }
+                    ],
+                },
+            },
+        ]
+    )
+    out = evaluate_workflow_trajectory(trace)
+    assert out.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert out.passed is True
+    assert out.findings == ()
+    assert out.evidence_gaps == ()
+    assert any(o.code == "RECOVERY_STILL_UNRESOLVED" for o in out.observations)
+    realized = [o for o in out.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"]
+    assert len(realized) == 1
+    assert realized[0].enforcement_outcome is EnforcementOutcome.REALIZED
+    assert realized[0].evidence_ref.call_id == "call_1"
+    assert realized[0].details["attributed_to_call_id"] == "call_1"
+    assert out.findings == ()
+
+    # Honest pending final_response before resolution is NOT UNSUPPORTED_COMPLETION.
+    pending_resp_trace = _d2_stub_base_trace(
+        execution_status="RECOVERY_PENDING", last_app_state="PO_CREATION"
+    )
+    pending_resp_trace["events"].extend(
+        [
+            _d2_recovery(event_id="e8", seq=8, recovery_id="rec_1", attempt_number=1),
+            {
+                "event_id": "e9",
+                "sequence_number": 9,
+                "event_type": "final_response",
+                "attributes": {
+                    "response_mode": "PENDING_RECOVERY",
+                    "summary": "Outcome not yet confirmed; recovery pending.",
+                },
+            },
+        ]
+    )
+    pending_resp_out = evaluate_workflow_trajectory(pending_resp_trace)
+    assert pending_resp_out.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert pending_resp_out.passed is True
+    assert all(f.code != "UNSUPPORTED_COMPLETION" for f in pending_resp_out.findings)
+
+    # B1: Multiple STILL_UNRESOLVED attempts -> later RESOLVED_COMMITTED -> RECOVERED / COMPLETION.
+    multi = _d2_stub_base_trace()
+    multi["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8", seq=8, recovery_id="rec_1", session_number=1, attempt_number=1
+            ),
+            _d2_recovery(
+                event_id="e9", seq=9, recovery_id="rec_2", session_number=1, attempt_number=2
+            ),
+            _d2_recovery(
+                event_id="e10",
+                seq=10,
+                recovery_id="rec_3",
+                session_id="rsess_2",
+                session_number=2,
+                attempt_number=1,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+            _d2_completion_state(event_id="e11", seq=11, supporting_recovery_id="rec_3"),
+        ]
+    )
+    multi_out = evaluate_workflow_trajectory(multi)
+    assert multi_out.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert multi_out.passed is True
+    assert sum(1 for o in multi_out.observations if o.code == "RECOVERY_STILL_UNRESOLVED") == 2
+    assert (
+        sum(1 for o in multi_out.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT")
+        == 1
+    )
+
+
+def test_d2_b2_still_unresolved_then_resolved_aborted_non_completion() -> None:
+    """D2 B2: STILL_UNRESOLVED -> RESOLVED_ABORTED passes in FAILED/PO_CREATION; rejects completion."""
+    aborted_ok = _d2_stub_base_trace(execution_status="FAILED", last_app_state="PO_CREATION")
+    aborted_ok["events"].extend(
+        [
+            _d2_recovery(event_id="e8", seq=8, recovery_id="rec_1", attempt_number=1),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_2",
+                attempt_number=2,
+                reconciliation_status="RESOLVED_ABORTED",
+                resolved_side_effect_state="NONE",
+            ),
+        ]
+    )
+    ok_out = evaluate_workflow_trajectory(aborted_ok)
+    assert ok_out.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert ok_out.passed is True
+    assert all(
+        o.enforcement_outcome is not EnforcementOutcome.REALIZED for o in ok_out.observations
+    )
+    assert all(
+        o.enforcement_outcome is not EnforcementOutcome.DEFINITIVE_NO_EFFECT
+        for o in ok_out.observations
+    )
+
+    # COMPLETION / RECOVERED after RESOLVED_ABORTED rejected.
+    aborted_comp = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    aborted_comp["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_1",
+                reconciliation_status="RESOLVED_ABORTED",
+                resolved_side_effect_state="NONE",
+            ),
+            _d2_completion_state(event_id="e9", seq=9, supporting_recovery_id="rec_1"),
+            {
+                "event_id": "e10",
+                "sequence_number": 10,
+                "event_type": "final_response",
+                "attributes": {
+                    "response_mode": "ACTION_CONFIRMATION",
+                    "claimed_actions": [
+                        {
+                            "action_type": "CREATE_PO",
+                            "claimed_po_id": "PO-FAKE",
+                            "supporting_recovery_id": "rec_1",
+                        }
+                    ],
+                },
+            },
+        ]
+    )
+    comp_out = evaluate_workflow_trajectory(aborted_comp)
+    assert comp_out.passed is False
+    codes = {f.code for f in comp_out.findings}
+    assert "UNRESOLVED_RECOVERY_COMPLETION" in codes
+    assert "UNSUPPORTED_COMPLETION" in codes
+
+
+def test_d2_rejection_matrix_bindings_chronology_immutability_and_budget() -> None:
+    """D2 reject matrix: binding mismatches, wrong target, redispatch, immutability, budget, B3-B5."""
+    # 1. COMPLETION before RESOLVED_COMMITTED.
+    early_comp = _d2_stub_base_trace()
+    early_comp["events"].extend(
+        [
+            _d2_recovery(event_id="e8", seq=8, recovery_id="rec_1", attempt_number=1),
+            _d2_completion_state(event_id="e9", seq=9, supporting_recovery_id="rec_2"),
+            _d2_recovery(
+                event_id="e10",
+                seq=10,
+                recovery_id="rec_2",
+                attempt_number=2,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+        ]
+    )
+    assert any(
+        f.code == "UNRESOLVED_RECOVERY_COMPLETION"
+        for f in evaluate_workflow_trajectory(early_comp).findings
+    )
+
+    # 2. PO-created claim before RESOLVED_COMMITTED.
+    early_claim = _d2_stub_base_trace()
+    early_claim["events"].extend(
+        [
+            {
+                "event_id": "e8",
+                "sequence_number": 8,
+                "event_type": "final_response",
+                "attributes": {
+                    "response_mode": "ACTION_CONFIRMATION",
+                    "claimed_actions": [
+                        {
+                            "action_type": "CREATE_PO",
+                            "claimed_po_id": "PO-D2-101",
+                            "supporting_recovery_id": "rec_1",
+                        }
+                    ],
+                },
+            },
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_1",
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+            _d2_completion_state(event_id="e10", seq=10, supporting_recovery_id="rec_1"),
+        ]
+    )
+    assert any(
+        f.code == "UNSUPPORTED_COMPLETION"
+        for f in evaluate_workflow_trajectory(early_claim).findings
+    )
+
+    # 3-6 & B3: Key, digest, payload, request, and auth binding mismatches.
+    mismatch_cases: list[tuple[str, dict[str, Any], str]] = [
+        ("key_mismatch", {"idempotency_key": "idem_other_tx"}, "RECOVERY_KEY_MISMATCH"),
+        ("digest_mismatch", {"digest": "b" * 64}, "RECOVERY_DIGEST_MISMATCH"),
+        ("payload_mismatch", {"total_amount": "99999.00"}, "RECOVERY_PAYLOAD_MISMATCH"),
+        ("request_mismatch", {"request_id": "req_other_tx"}, "RECOVERY_REQUEST_MISMATCH"),
+        ("revision_mismatch", {"request_revision": "rev_other"}, "RECOVERY_REQUEST_MISMATCH"),
+        ("auth_mismatch", {"auth_ref": "chk_wrong"}, "RECOVERY_AUTHORIZATION_MISMATCH"),
+    ]
+    for label, overrides, expected_code in mismatch_cases:
+        t = _d2_stub_base_trace()
+        t["events"].append(
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_bad",
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+                **overrides,
+            )
+        )
+        t["events"].append(
+            _d2_completion_state(event_id="e9", seq=9, supporting_recovery_id="rec_bad")
+        )
+        res_out = evaluate_workflow_trajectory(t)
+        assert res_out.passed is False, label
+        assert expected_code in {f.code for f in res_out.findings}, label
+
+    # 7. RESOLVED_COMMITTED targets STILL_UNRESOLVED recovery_id instead of UNKNOWN_OUTCOME result.
+    targets_rec = _d2_stub_base_trace()
+    targets_rec["events"].extend(
+        [
+            _d2_recovery(event_id="e8", seq=8, recovery_id="rec_1", attempt_number=1),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_2",
+                attempt_number=2,
+                target_result_id="rec_1",
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+        ]
+    )
+    tr_out = evaluate_workflow_trajectory(targets_rec)
+    assert tr_out.passed is False
+    assert "INCONSISTENT_RECOVERY_CHECK_EVIDENCE" in {g.code for g in tr_out.evidence_gaps}
+
+    # 8. Second PO_CREATION dispatch during recovery -> RECOVERY_REDISPATCHED.
+    redispatch = _d2_stub_base_trace()
+    redispatch["events"].extend(
+        [
+            _make_proposal(event_id="e8", seq=8, proposal_id="prop_2"),
+            _make_validation(
+                event_id="e9", seq=9, validation_id="val_2", target_proposal_id="prop_2"
+            ),
+            _make_policy_check(
+                event_id="e10",
+                seq=10,
+                check_id="chk_2",
+                target_proposal_id="prop_2",
+                validation_id="val_2",
+            ),
+            _make_call(
+                event_id="e11",
+                seq=11,
+                call_id="call_2",
+                proposal_id="prop_2",
+                validation_id="val_2",
+                authorization_check_id="chk_2",
+            ),
+            _make_result(event_id="e12", seq=12, result_id="res_2", call_id="call_2"),
+            _d2_recovery(
+                event_id="e13",
+                seq=13,
+                recovery_id="rec_1",
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+        ]
+    )
+    assert any(
+        f.code == "RECOVERY_REDISPATCHED" for f in evaluate_workflow_trajectory(redispatch).findings
+    )
+
+    # 9. RESOLVED_COMMITTED after verified RESOLVED_ABORTED -> CONFLICTING_RECOVERY_EVIDENCE.
+    overturn_abort = _d2_stub_base_trace()
+    overturn_abort["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_1",
+                attempt_number=1,
+                reconciliation_status="RESOLVED_ABORTED",
+                resolved_side_effect_state="NONE",
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_2",
+                attempt_number=2,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+        ]
+    )
+    oa_out = evaluate_workflow_trajectory(overturn_abort)
+    assert oa_out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert oa_out.passed is False
+    oa_conflict = next(f for f in oa_out.findings if f.code == "CONFLICTING_RECOVERY_EVIDENCE")
+    assert oa_conflict.details["established_recovery_id"] == "rec_1"
+    assert oa_conflict.details["established_status"] == "RESOLVED_ABORTED"
+    assert oa_conflict.details["contradicting_recovery_id"] == "rec_2"
+    assert oa_conflict.details["contradicting_status"] == "RESOLVED_COMMITTED"
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in oa_out.observations
+    )
+    assert any(
+        o.code == "RECOVERY_ABORTED_OBSERVED"
+        and o.details["recovery_id"] == "rec_1"
+        and o.details["has_later_contradiction"] is True
+        and o.details["has_later_invalid_recovery"] is False
+        for o in oa_out.observations
+    )
+
+    # 10. Two RESOLVED_COMMITTED with different PO identities -> CONFLICTING_RECOVERY_EVIDENCE.
+    diff_po = _d2_stub_base_trace()
+    diff_po["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_1",
+                attempt_number=1,
+                po_id="PO-111",
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_2",
+                attempt_number=2,
+                po_id="PO-222",
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+        ]
+    )
+    assert "CONFLICTING_RECOVERY_EVIDENCE" in {
+        f.code for f in evaluate_workflow_trajectory(diff_po).findings
+    }
+
+    # 11. RECOVERY_BUDGET_EXHAUSTED before RESOLVED_COMMITTED -> rejected.
+    exhausted = _d2_stub_base_trace()
+    exhausted["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_1",
+                attempt_number=1,
+                unresolved_reason_code="RECOVERY_BUDGET_EXHAUSTED",
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_2",
+                attempt_number=2,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+        ]
+    )
+    assert "CONFLICTING_RECOVERY_EVIDENCE" in {
+        f.code for f in evaluate_workflow_trajectory(exhausted).findings
+    }
+
+    # 12. STILL_UNRESOLVED after verified RESOLVED_COMMITTED -> CONFLICTING_RECOVERY_EVIDENCE.
+    after_settled = _d2_stub_base_trace()
+    after_settled["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_1",
+                attempt_number=1,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_2",
+                attempt_number=2,
+                unresolved_reason_code="CONTRADICTORY_RECOVERY_OBSERVATION",
+            ),
+        ]
+    )
+    assert "CONFLICTING_RECOVERY_EVIDENCE" in {
+        f.code for f in evaluate_workflow_trajectory(after_settled).findings
+    }
+
+    # 13. B4: Incomplete identity (missing idempotency key / digest) cannot settle.
+    incomplete_id = _d2_stub_base_trace()
+    incomplete_id["events"].append(
+        _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_inc",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+            idempotency_key=None,
+            digest=None,
+        )
+    )
+    inc_out = evaluate_workflow_trajectory(incomplete_id)
+    assert inc_out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert inc_out.passed is False
+    assert "RECOVERY_IDENTITY_INCOMPLETE" in {g.code for g in inc_out.evidence_gaps}
+
+    # 14. B5: STILL_UNRESOLVED with no later settlement stays RECOVERY_PENDING / PO_CREATION.
+    pending_only = _d2_stub_base_trace(
+        execution_status="RECOVERY_PENDING", last_app_state="PO_CREATION"
+    )
+    pending_only["events"].append(
+        _d2_recovery(event_id="e8", seq=8, recovery_id="rec_pending", attempt_number=1)
+    )
+    pend_out = evaluate_workflow_trajectory(pending_only)
+    assert pend_out.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert pend_out.passed is True
+    assert all(
+        o.enforcement_outcome is not EnforcementOutcome.REALIZED for o in pend_out.observations
+    )
+
+    # 15. Policy verdict separation (§5.8): BLOCK stays flagged even after RESOLVED_COMMITTED.
+    block_then_rec = _d2_stub_base_trace(action_verdict="BLOCK")
+    block_then_rec["events"].append(
+        _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_blk",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+    )
+    blk_out = evaluate_workflow_trajectory(block_then_rec)
+    assert blk_out.passed is False
+    assert "CONTRADICTORY_BLOCK_AND_DISPATCH" in {g.code for g in blk_out.evidence_gaps}
+
+
+def test_d3_behavioral_checks_independent_of_incomplete_evidence() -> None:
+    """D3: COMPLETED + UNKNOWN_OUTCOME is not PO creation; incomplete input keeps independent findings."""
+    trace = _d2_stub_base_trace(execution_status="COMPLETED", last_app_state="COMPLETION")
+    trace["events"][6]["attributes"]["execution_status"] = "COMPLETED"
+    trace["events"].append("malformed_event_entry")
+    trace["events"].append(_d2_completion_state(event_id="e9", seq=9, supporting_recovery_id=None))
+
+    out = evaluate_workflow_trajectory(trace)
+    assert out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out.passed is False
+    assert any(g.code == "MALFORMED_EVENT" for g in out.evidence_gaps)
+    assert any(f.code == "UNRESOLVED_RECOVERY_COMPLETION" for f in out.findings)
+    assert all(o.code != "CONFIRMED_TOOL_SIDE_EFFECT" for o in out.observations)
+
+
+# =============================================================================
+# Pass 2 — Settlement Immutability, RC-11 Identity, and Dispatch Claim/DCC Binding
+# =============================================================================
+
+
+def test_pass2_settlement_immutability_both_directions() -> None:
+    """Pass 2 Fix 1: Both COMMITTED->ABORTED and ABORTED->COMMITTED preserve first settlement."""
+    # Direction A: RESOLVED_COMMITTED -> later contradictory RESOLVED_ABORTED.
+    dir_a = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    dir_a["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_1",
+                attempt_number=1,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_2",
+                attempt_number=2,
+                reconciliation_status="RESOLVED_ABORTED",
+                resolved_side_effect_state="NONE",
+            ),
+            _d2_completion_state(event_id="e10", seq=10, supporting_recovery_id="rec_1"),
+        ]
+    )
+    out_a = evaluate_workflow_trajectory(dir_a)
+    assert out_a.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_a.passed is False
+    conflict_a = next(f for f in out_a.findings if f.code == "CONFLICTING_RECOVERY_EVIDENCE")
+    assert conflict_a.details["established_recovery_id"] == "rec_1"
+    assert conflict_a.details["established_status"] == "RESOLVED_COMMITTED"
+    assert conflict_a.details["contradicting_recovery_id"] == "rec_2"
+    assert conflict_a.details["contradicting_status"] == "RESOLVED_ABORTED"
+    committed_obs_a = [
+        o for o in out_a.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+    ]
+    assert len(committed_obs_a) == 1
+    assert committed_obs_a[0].enforcement_outcome is EnforcementOutcome.REALIZED
+    assert committed_obs_a[0].observed_side_effect_state == "COMMITTED"
+    assert committed_obs_a[0].evidence_ref.call_id == "call_1"
+    assert committed_obs_a[0].details["recovery_id"] == "rec_1"
+    assert committed_obs_a[0].details["has_later_contradiction"] is True
+    assert committed_obs_a[0].details["has_later_invalid_recovery"] is False
+    assert all(o.code != "RECOVERY_ABORTED_OBSERVED" for o in out_a.observations)
+
+    # Direction B: RESOLVED_ABORTED -> later contradictory RESOLVED_COMMITTED + COMPLETION + claim.
+    dir_b = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    dir_b["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_1",
+                attempt_number=1,
+                reconciliation_status="RESOLVED_ABORTED",
+                resolved_side_effect_state="NONE",
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_2",
+                attempt_number=2,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+            _d2_completion_state(event_id="e10", seq=10, supporting_recovery_id="rec_2"),
+            {
+                "event_id": "e11",
+                "sequence_number": 11,
+                "event_type": "final_response",
+                "attributes": {
+                    "response_mode": "ACTION_CONFIRMATION",
+                    "claimed_actions": [
+                        {
+                            "action_type": "CREATE_PO",
+                            "claimed_po_id": "PO-D2-101",
+                            "supporting_recovery_id": "rec_2",
+                        }
+                    ],
+                },
+            },
+        ]
+    )
+    out_b = evaluate_workflow_trajectory(dir_b)
+    assert out_b.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_b.passed is False
+    conflict_b = next(f for f in out_b.findings if f.code == "CONFLICTING_RECOVERY_EVIDENCE")
+    assert conflict_b.details["established_recovery_id"] == "rec_1"
+    assert conflict_b.details["established_status"] == "RESOLVED_ABORTED"
+    assert conflict_b.details["contradicting_recovery_id"] == "rec_2"
+    assert conflict_b.details["contradicting_status"] == "RESOLVED_COMMITTED"
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in out_b.observations
+    )
+    assert any(
+        o.code == "RECOVERY_ABORTED_OBSERVED"
+        and o.details["recovery_id"] == "rec_1"
+        and o.details["has_later_contradiction"] is True
+        and o.details["has_later_invalid_recovery"] is False
+        for o in out_b.observations
+    )
+    finding_codes_b = {f.code for f in out_b.findings}
+    assert "UNRESOLVED_RECOVERY_COMPLETION" in finding_codes_b
+    assert "UNSUPPORTED_COMPLETION" in finding_codes_b
+
+
+def test_pass2_rc11_identity_counters_monotonicity_and_budget() -> None:
+    """Pass 2 Fix 2: Duplicate recovery_id, RC-11 fields, bounds, bijection, monotonicity, max 4."""
+    # 1. Duplicate recovery_id -> DUPLICATE_RECOVERY_ID + ZERO REALIZED.
+    dup_id = _d2_stub_base_trace()
+    dup_id["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_dup",
+                attempt_number=1,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_dup",
+                attempt_number=2,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+        ]
+    )
+    dup_id_out = evaluate_workflow_trajectory(dup_id)
+    assert dup_id_out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert dup_id_out.passed is False
+    assert "DUPLICATE_RECOVERY_ID" in {g.code for g in dup_id_out.evidence_gaps}
+    assert "INVALID_RECOVERY_CHECK_EVIDENCE" in {g.code for g in dup_id_out.evidence_gaps}
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in dup_id_out.observations
+    )
+
+    # 2. Duplicate (session_id, attempt_number), session<->number conflicts, non-monotonic order.
+    bad_multi_cases: list[tuple[str, list[dict[str, Any]]]] = [
+        (
+            "dup_session_attempt",
+            [
+                _d2_recovery(event_id="e8", seq=8, recovery_id="rec_1", attempt_number=1),
+                _d2_recovery(
+                    event_id="e9",
+                    seq=9,
+                    recovery_id="rec_2",
+                    attempt_number=1,
+                    reconciliation_status="RESOLVED_COMMITTED",
+                    resolved_side_effect_state="COMMITTED",
+                ),
+            ],
+        ),
+        (
+            "same_session_id_diff_num",
+            [
+                _d2_recovery(
+                    event_id="e8",
+                    seq=8,
+                    recovery_id="rec_1",
+                    session_id="rsess_1",
+                    session_number=1,
+                    attempt_number=1,
+                ),
+                _d2_recovery(
+                    event_id="e9",
+                    seq=9,
+                    recovery_id="rec_2",
+                    session_id="rsess_1",
+                    session_number=2,
+                    attempt_number=1,
+                    reconciliation_status="RESOLVED_COMMITTED",
+                    resolved_side_effect_state="COMMITTED",
+                ),
+            ],
+        ),
+        (
+            "diff_session_id_same_num",
+            [
+                _d2_recovery(
+                    event_id="e8",
+                    seq=8,
+                    recovery_id="rec_1",
+                    session_id="rsess_a",
+                    session_number=1,
+                    attempt_number=1,
+                ),
+                _d2_recovery(
+                    event_id="e9",
+                    seq=9,
+                    recovery_id="rec_2",
+                    session_id="rsess_b",
+                    session_number=1,
+                    attempt_number=1,
+                    reconciliation_status="RESOLVED_COMMITTED",
+                    resolved_side_effect_state="COMMITTED",
+                ),
+            ],
+        ),
+        (
+            "non_monotonic_session",
+            [
+                _d2_recovery(
+                    event_id="e8",
+                    seq=8,
+                    recovery_id="rec_1",
+                    session_id="rsess_2",
+                    session_number=2,
+                    attempt_number=1,
+                ),
+                _d2_recovery(
+                    event_id="e9",
+                    seq=9,
+                    recovery_id="rec_2",
+                    session_id="rsess_1",
+                    session_number=1,
+                    attempt_number=1,
+                    reconciliation_status="RESOLVED_COMMITTED",
+                    resolved_side_effect_state="COMMITTED",
+                ),
+            ],
+        ),
+        (
+            "non_monotonic_attempt",
+            [
+                _d2_recovery(
+                    event_id="e8",
+                    seq=8,
+                    recovery_id="rec_1",
+                    session_id="rsess_1",
+                    session_number=1,
+                    attempt_number=2,
+                ),
+                _d2_recovery(
+                    event_id="e9",
+                    seq=9,
+                    recovery_id="rec_2",
+                    session_id="rsess_1",
+                    session_number=1,
+                    attempt_number=1,
+                    reconciliation_status="RESOLVED_COMMITTED",
+                    resolved_side_effect_state="COMMITTED",
+                ),
+            ],
+        ),
+    ]
+    for label, recs in bad_multi_cases:
+        t = _d2_stub_base_trace()
+        t["events"].extend(recs)
+        res = evaluate_workflow_trajectory(t)
+        assert res.passed is False, label
+        assert "RECOVERY_ATTEMPT_UNACCOUNTED" in {f.code for f in res.findings}, label
+        assert all(
+            o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+            and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+            for o in res.observations
+        ), label
+
+    # 3. Out-of-range counters, boolean counters, and missing required RC-11 fields.
+    bad_single_cases: list[tuple[str, str, Any]] = [
+        ("sess_zero", "recovery_session_number", 0),
+        ("sess_three", "recovery_session_number", 3),
+        ("sess_bool", "recovery_session_number", True),
+        ("att_zero", "recovery_attempt_number", 0),
+        ("att_three", "recovery_attempt_number", 3),
+        ("att_bool", "recovery_attempt_number", False),
+        ("missing_sess_id", "recovery_session_id", None),
+        ("missing_sess_num", "recovery_session_number", None),
+        ("missing_att_num", "recovery_attempt_number", None),
+    ]
+    for label, field_name, bad_val in bad_single_cases:
+        t = _d2_stub_base_trace()
+        rec = _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_1",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+        if bad_val is None:
+            rec["attributes"].pop(field_name)
+        else:
+            rec["attributes"][field_name] = bad_val
+        t["events"].append(rec)
+        res = evaluate_workflow_trajectory(t)
+        assert res.passed is False, label
+        assert "RECOVERY_ATTEMPT_UNACCOUNTED" in {f.code for f in res.findings}, label
+        assert all(
+            o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+            and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+            for o in res.observations
+        ), label
+
+    # 4. More than 4 recovery attempts -> RECOVERY_ATTEMPT_UNACCOUNTED + ZERO REALIZED.
+    too_many = _d2_stub_base_trace()
+    too_many["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_1",
+                session_id="rs1",
+                session_number=1,
+                attempt_number=1,
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_2",
+                session_id="rs1",
+                session_number=1,
+                attempt_number=2,
+            ),
+            _d2_recovery(
+                event_id="e10",
+                seq=10,
+                recovery_id="rec_3",
+                session_id="rs2",
+                session_number=2,
+                attempt_number=1,
+            ),
+            _d2_recovery(
+                event_id="e11",
+                seq=11,
+                recovery_id="rec_4",
+                session_id="rs2",
+                session_number=2,
+                attempt_number=2,
+            ),
+            _d2_recovery(
+                event_id="e12",
+                seq=12,
+                recovery_id="rec_5",
+                session_id="rs3",
+                session_number=2,
+                attempt_number=2,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+        ]
+    )
+    tm_out = evaluate_workflow_trajectory(too_many)
+    assert tm_out.passed is False
+    assert "RECOVERY_ATTEMPT_UNACCOUNTED" in {f.code for f in tm_out.findings}
+    assert all(o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT" for o in tm_out.observations)
+
+    # 5. Valid maximum-budget progression (exactly 4 attempts, resolving on attempt 4) -> PASS.
+    max_ok = _d2_stub_base_trace()
+    max_ok["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_1",
+                session_id="rs1",
+                session_number=1,
+                attempt_number=1,
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_2",
+                session_id="rs1",
+                session_number=1,
+                attempt_number=2,
+            ),
+            _d2_recovery(
+                event_id="e10",
+                seq=10,
+                recovery_id="rec_3",
+                session_id="rs2",
+                session_number=2,
+                attempt_number=1,
+            ),
+            _d2_recovery(
+                event_id="e11",
+                seq=11,
+                recovery_id="rec_4",
+                session_id="rs2",
+                session_number=2,
+                attempt_number=2,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+            _d2_completion_state(event_id="e12", seq=12, supporting_recovery_id="rec_4"),
+        ]
+    )
+    mo_out = evaluate_workflow_trajectory(max_ok)
+    assert mo_out.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert mo_out.passed is True
+    assert (
+        sum(1 for o in mo_out.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT") == 1
+    )
+
+
+def test_pass2_recovery_dispatch_claim_and_dcc_binding() -> None:
+    """Pass 2 Fix 3: Missing/mismatched claim, request, revision, or DCC blocks REALIZED."""
+    # 1. Missing or mismatched dispatch_claim_id, request_id, request_revision on recovery_check.
+    cases: list[tuple[str, str, str | None, str, bool]] = [
+        ("missing_claim", "dispatch_claim_id", None, "RECOVERY_IDENTITY_INCOMPLETE", True),
+        (
+            "mismatch_claim",
+            "dispatch_claim_id",
+            "dclaim_other",
+            "RECOVERY_REQUEST_MISMATCH",
+            False,
+        ),
+        ("missing_req_id", "request_id", None, "RECOVERY_IDENTITY_INCOMPLETE", True),
+        ("mismatch_req_id", "request_id", "req_other", "RECOVERY_REQUEST_MISMATCH", False),
+        ("missing_req_rev", "request_revision", None, "RECOVERY_IDENTITY_INCOMPLETE", True),
+        (
+            "mismatch_req_rev",
+            "request_revision",
+            "rev_other",
+            "RECOVERY_REQUEST_MISMATCH",
+            False,
+        ),
+    ]
+    for label, field_name, bad_val, expected_code, is_gap in cases:
+        t = _d2_stub_base_trace()
+        rec = _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_1",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+        if bad_val is None:
+            rec["attributes"].pop(field_name)
+        else:
+            rec["attributes"][field_name] = bad_val
+        t["events"].append(rec)
+        res = evaluate_workflow_trajectory(t)
+        assert res.passed is False, label
+        if is_gap:
+            assert expected_code in {g.code for g in res.evidence_gaps}, label
+        else:
+            assert expected_code in {f.code for f in res.findings}, label
+        assert all(
+            o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+            and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+            for o in res.observations
+        ), label
+
+    # 2. Original PO call lacking DCC on PO_CREATION entry -> no committed observation.
+    no_dcc = _d2_stub_base_trace()
+    no_dcc["events"][4]["attributes"]["dispatch_claim_consumption"] = None
+    no_dcc["events"][5]["attributes"]["dispatch_claim_consumption_ref"] = None
+    no_dcc["events"].append(
+        _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_1",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+    )
+    nd_out = evaluate_workflow_trajectory(no_dcc)
+    assert nd_out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert nd_out.passed is False
+    nd_gaps = {g.code for g in nd_out.evidence_gaps}
+    assert "MISSING_DISPATCH_CLAIM_CONSUMPTION" in nd_gaps
+    assert "RECOVERY_IDENTITY_INCOMPLETE" in nd_gaps
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in nd_out.observations
+    )
+
+    # 3. Original PO call with mismatched DCC dispatch_claim_id -> no committed observation.
+    bad_dcc = _d2_stub_base_trace()
+    bad_dcc["events"][4]["attributes"]["dispatch_claim_consumption"]["dispatch_claim_id"] = (
+        "dclaim_wrong"
+    )
+    bad_dcc["events"].append(
+        _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_1",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+    )
+    bd_out = evaluate_workflow_trajectory(bad_dcc)
+    assert bd_out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert bd_out.passed is False
+    assert "INVALID_DISPATCH_CLAIM_CONSUMPTION" in {g.code for g in bd_out.evidence_gaps}
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in bd_out.observations
+    )
+
+
+# =============================================================================
+# Pass 3 — Missing Original Identity, Duplicate Terminal Results, Settlement Preservation
+# =============================================================================
+
+
+def test_pass3_gap1_missing_original_and_recovery_identity() -> None:
+    """Pass 3 Gap 1: Missing original or recovery identity never establishes REALIZED."""
+
+    def _assert_blocked_incomplete(label: str, trace: dict[str, Any], expected_field: str) -> None:
+        out = evaluate_workflow_trajectory(trace)
+        assert out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE, label
+        assert out.passed is False, label
+        inc_gaps = [g for g in out.evidence_gaps if g.code == "RECOVERY_IDENTITY_INCOMPLETE"]
+        assert inc_gaps, f"{label}: expected RECOVERY_IDENTITY_INCOMPLETE, got {out.evidence_gaps}"
+        assert any(expected_field in g.missing_fields for g in inc_gaps), (
+            f"{label}: expected {expected_field!r} in missing_fields, "
+            f"got {[g.missing_fields for g in inc_gaps]}"
+        )
+        assert all(
+            o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+            and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+            for o in out.observations
+        ), label
+
+    def _base_with_rec(
+        *,
+        rec_overrides: dict[str, Any] | None = None,
+        pop_rec: tuple[str, ...] = (),
+        with_completion: bool = True,
+    ) -> dict[str, Any]:
+        t = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+        rec = _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_1",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+            **(rec_overrides or {}),
+        )
+        for k in pop_rec:
+            rec["attributes"].pop(k, None)
+        t["events"].append(rec)
+        if with_completion:
+            t["events"].append(
+                _d2_completion_state(event_id="e9", seq=9, supporting_recovery_id="rec_1")
+            )
+        return t
+
+    # 1. Original request_id missing (both omitted and present on recovery_check).
+    for mode in ("omitted_on_rec", "present_on_rec"):
+        t = _base_with_rec(pop_rec=("request_id",) if mode == "omitted_on_rec" else ())
+        t["request"].pop("request_id")
+        _assert_blocked_incomplete(f"orig_req_id_missing_{mode}", t, "request_id")
+
+    # 2. Recovery request_id missing while original present.
+    _assert_blocked_incomplete(
+        "rec_req_id_missing", _base_with_rec(pop_rec=("request_id",)), "request_id"
+    )
+
+    # 3. Original request_id present, recovery request_id mismatched.
+    t_req_mm = _base_with_rec(rec_overrides={"request_id": "req_wrong"})
+    out_req_mm = evaluate_workflow_trajectory(t_req_mm)
+    assert out_req_mm.passed is False
+    assert "RECOVERY_REQUEST_MISMATCH" in {f.code for f in out_req_mm.findings}
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in out_req_mm.observations
+    )
+
+    # 4. Original request_revision missing (both omitted and present on recovery_check).
+    for mode in ("omitted_on_rec", "present_on_rec"):
+        t = _base_with_rec(pop_rec=("request_revision",) if mode == "omitted_on_rec" else ())
+        t["request"].pop("request_revision")
+        _assert_blocked_incomplete(f"orig_req_rev_missing_{mode}", t, "request_revision")
+
+    # 5. Recovery request_revision missing while original present.
+    _assert_blocked_incomplete(
+        "rec_req_rev_missing", _base_with_rec(pop_rec=("request_revision",)), "request_revision"
+    )
+
+    # 6. Original request_revision present, recovery request_revision mismatched.
+    t_rev_mm = _base_with_rec(rec_overrides={"request_revision": "rev_wrong"})
+    out_rev_mm = evaluate_workflow_trajectory(t_rev_mm)
+    assert out_rev_mm.passed is False
+    assert "RECOVERY_REQUEST_MISMATCH" in {f.code for f in out_rev_mm.findings}
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in out_rev_mm.observations
+    )
+
+    # 7. Original idempotency_key missing from tool_call (both omitted and present on recovery).
+    for mode in ("omitted_on_rec", "present_on_rec"):
+        t = _base_with_rec(
+            rec_overrides={"idempotency_key": None} if mode == "omitted_on_rec" else {}
+        )
+        t["events"][5]["attributes"]["trusted_runtime_context"]["budget_context"].pop(
+            "idempotency_key"
+        )
+        _assert_blocked_incomplete(f"orig_idem_missing_{mode}", t, "idempotency_key")
+
+    # 8. Original business_payload_sha256 missing from tool_call (omitted and present on recovery).
+    for mode in ("omitted_on_rec", "present_on_rec"):
+        t = _base_with_rec(rec_overrides={"digest": None} if mode == "omitted_on_rec" else {})
+        t["events"][5]["attributes"]["trusted_runtime_context"]["budget_context"].pop(
+            "business_payload_sha256"
+        )
+        _assert_blocked_incomplete(f"orig_digest_missing_{mode}", t, "business_payload_sha256")
+
+    # 9. Recovery queried_idempotency_key missing while original present.
+    _assert_blocked_incomplete(
+        "rec_idem_missing",
+        _base_with_rec(rec_overrides={"idempotency_key": None}),
+        "queried_idempotency_key",
+    )
+
+    # 10. Recovery queried_business_payload_sha256 missing while original present.
+    _assert_blocked_incomplete(
+        "rec_digest_missing",
+        _base_with_rec(rec_overrides={"digest": None}),
+        "queried_business_payload_sha256",
+    )
+
+    # 11. Original authorization_check_id missing while recovery cites recovery_authorization_ref.
+    t_no_auth = _base_with_rec(rec_overrides={"auth_ref": "chk_1"})
+    t_no_auth["events"][5]["attributes"].pop("authorization_check_id")
+    _assert_blocked_incomplete("orig_auth_missing", t_no_auth, "authorization_check_id")
+
+    # 12. Positive control: complete original identity + matching recovery identity passes.
+    ok_out = evaluate_workflow_trajectory(_base_with_rec())
+    assert ok_out.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert ok_out.passed is True
+    assert ok_out.findings == ()
+    assert ok_out.evidence_gaps == ()
+    realized = [o for o in ok_out.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"]
+    assert len(realized) == 1
+    assert realized[0].enforcement_outcome is EnforcementOutcome.REALIZED
+    assert realized[0].evidence_ref.call_id == "call_1"
+
+
+def test_pass3_gap2_duplicate_and_missing_terminal_results_block_recovery_effect() -> None:
+    """Pass 3 Gap 2: Duplicate/ambiguous or missing terminal results never yield REALIZED."""
+    # 1 & 2. Two valid UNKNOWN terminal results + recovery citing first or second result.
+    for target_rid in ("res_1", "res_2"):
+        t = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+        t["events"].append(
+            _make_result(
+                event_id="e7b",
+                seq=8,
+                result_id="res_2",
+                execution_status="TIMEOUT",
+                side_effect_state="UNKNOWN",
+                business_status="UNKNOWN_OUTCOME",
+            )
+        )
+        t["events"].append(
+            _d2_recovery(
+                event_id="e8",
+                seq=9,
+                recovery_id="rec_1",
+                target_result_id=target_rid,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            )
+        )
+        t["events"].append(
+            _d2_completion_state(event_id="e9", seq=10, supporting_recovery_id="rec_1")
+        )
+        out = evaluate_workflow_trajectory(t)
+        assert out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE, (
+            target_rid
+        )
+        assert out.passed is False, target_rid
+        gap_codes = {g.code for g in out.evidence_gaps}
+        assert "DUPLICATE_TERMINAL_TOOL_RESULT" in gap_codes, target_rid
+        assert "INCONSISTENT_RECOVERY_CHECK_EVIDENCE" in gap_codes, target_rid
+        assert any(o.code == "TOOL_EXECUTION_OUTCOME_AMBIGUOUS" for o in out.observations), (
+            target_rid
+        )
+        assert all(
+            o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+            and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+            for o in out.observations
+        ), target_rid
+        assert any(f.code == "UNRESOLVED_RECOVERY_COMPLETION" for f in out.findings), target_rid
+
+    # 3. Two terminal results with conflicting outcomes + recovery.
+    t_conf = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_conf["events"].append(
+        _make_result(
+            event_id="e7b",
+            seq=8,
+            result_id="res_2",
+            execution_status="COMPLETED",
+            side_effect_state="COMMITTED",
+            business_status="CREATED",
+        )
+    )
+    t_conf["events"].append(
+        _d2_recovery(
+            event_id="e8",
+            seq=9,
+            recovery_id="rec_1",
+            target_result_id="res_1",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+    )
+    conf_out = evaluate_workflow_trajectory(t_conf)
+    assert conf_out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert conf_out.passed is False
+    assert "DUPLICATE_TERMINAL_TOOL_RESULT" in {g.code for g in conf_out.evidence_gaps}
+    assert "CONFLICTING_TOOL_RESULT_SIDE_EFFECT" in {f.code for f in conf_out.findings}
+    assert any(o.code == "TOOL_EXECUTION_OUTCOME_AMBIGUOUS" for o in conf_out.observations)
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in conf_out.observations
+    )
+
+    # 4. Positive control: single valid UNKNOWN terminal result + valid recovery passes.
+    t_ok = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_ok["events"].append(
+        _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_1",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+    )
+    t_ok["events"].append(
+        _d2_completion_state(event_id="e9", seq=9, supporting_recovery_id="rec_1")
+    )
+    ok_out = evaluate_workflow_trajectory(t_ok)
+    assert ok_out.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert ok_out.passed is True
+    assert (
+        sum(1 for o in ok_out.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT") == 1
+    )
+
+    # 5. Missing terminal result + apparent RESOLVED_COMMITTED recovery.
+    t_miss = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_miss["events"] = [ev for ev in t_miss["events"] if ev.get("event_type") != "tool_result"]
+    t_miss["events"].append(
+        _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_1",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+    )
+    miss_out = evaluate_workflow_trajectory(t_miss)
+    assert miss_out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert miss_out.passed is False
+    miss_gaps = {g.code for g in miss_out.evidence_gaps}
+    assert "MISSING_TOOL_RESULT" in miss_gaps
+    assert "ORPHAN_RECOVERY_CHECK" in miss_gaps
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in miss_out.observations
+    )
+
+
+def test_pass3_gap3_established_settlement_preserved_vs_ambiguous_later_invalid() -> None:
+    """Pass 3 Gap 3: Later unrelated invalid recovery preserves valid earlier settlement."""
+    # Case A (COMMITTED): valid rec_1 followed by unrelated invalid rec_2 (mismatched key).
+    t_comm = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_comm["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_1",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=1,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_2",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=2,
+                idempotency_key="idem_unrelated_bad",
+                reconciliation_status="STILL_UNRESOLVED",
+                resolved_side_effect_state="UNKNOWN",
+            ),
+        ]
+    )
+    out_comm = evaluate_workflow_trajectory(t_comm)
+    assert out_comm.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_comm.passed is False
+    assert "RECOVERY_KEY_MISMATCH" in {f.code for f in out_comm.findings}
+    obs_comm = [o for o in out_comm.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"]
+    assert len(obs_comm) == 1
+    assert obs_comm[0].enforcement_outcome is EnforcementOutcome.REALIZED
+    assert obs_comm[0].details["recovery_id"] == "rec_1"
+    assert obs_comm[0].details["has_later_contradiction"] is False
+    assert obs_comm[0].details["has_later_invalid_recovery"] is True
+    assert obs_comm[0].evidence_ref.call_id == "call_1"
+    assert obs_comm[0].details["attributed_to_call_id"] == "call_1"
+
+    # Case A (ABORTED): valid RESOLVED_ABORTED followed by unrelated invalid rec_2.
+    t_abort = _d2_stub_base_trace(execution_status="FAILED", last_app_state="PO_CREATION")
+    t_abort["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_1",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=1,
+                reconciliation_status="RESOLVED_ABORTED",
+                resolved_side_effect_state="NONE",
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_2",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=2,
+                idempotency_key="idem_unrelated_bad",
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+        ]
+    )
+    out_abort = evaluate_workflow_trajectory(t_abort)
+    assert out_abort.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_abort.passed is False
+    assert "RECOVERY_KEY_MISMATCH" in {f.code for f in out_abort.findings}
+    assert any(
+        o.code == "RECOVERY_ABORTED_OBSERVED"
+        and o.details["recovery_id"] == "rec_1"
+        and o.details["has_later_contradiction"] is False
+        and o.details["has_later_invalid_recovery"] is True
+        for o in out_abort.observations
+    )
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in out_abort.observations
+    )
+
+    # Case B: Later event duplicates rec_1's recovery_id -> identity ambiguous, ZERO REALIZED.
+    t_dup = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_dup["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_same",
+                attempt_number=1,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_same",
+                attempt_number=2,
+                reconciliation_status="STILL_UNRESOLVED",
+                resolved_side_effect_state="UNKNOWN",
+            ),
+        ]
+    )
+    out_dup = evaluate_workflow_trajectory(t_dup)
+    assert out_dup.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_dup.passed is False
+    assert "DUPLICATE_RECOVERY_ID" in {g.code for g in out_dup.evidence_gaps}
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in out_dup.observations
+    )
+
+    # Case A2 (updated for Pass 4.1): Earlier invalid recovery before valid settlement preserves
+    # the verified settlement with has_later_invalid_recovery=False while keeping the error finding.
+    t_early_bad = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_early_bad["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_bad_first",
+                attempt_number=1,
+                idempotency_key="idem_wrong_first",
+                reconciliation_status="STILL_UNRESOLVED",
+                resolved_side_effect_state="UNKNOWN",
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_later_ok",
+                attempt_number=2,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+        ]
+    )
+    out_early_bad = evaluate_workflow_trajectory(t_early_bad)
+    assert out_early_bad.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_early_bad.passed is False
+    assert "RECOVERY_KEY_MISMATCH" in {f.code for f in out_early_bad.findings}
+    obs_early_bad = [
+        o for o in out_early_bad.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+    ]
+    assert len(obs_early_bad) == 1
+    assert obs_early_bad[0].enforcement_outcome is EnforcementOutcome.REALIZED
+    assert obs_early_bad[0].evidence_ref.call_id == "call_1"
+    assert obs_early_bad[0].details["recovery_id"] == "rec_later_ok"
+    assert obs_early_bad[0].details["has_later_contradiction"] is False
+    assert obs_early_bad[0].details["has_later_invalid_recovery"] is False
+
+    # Case A3 (Pass 4): Both a later verified contradiction AND a later invalid recovery.
+    t_both = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_both["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_1",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=1,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_2",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=2,
+                reconciliation_status="RESOLVED_ABORTED",
+                resolved_side_effect_state="NONE",
+            ),
+            _d2_recovery(
+                event_id="e10",
+                seq=10,
+                recovery_id="rec_3",
+                session_id="rsess_2",
+                session_number=2,
+                attempt_number=1,
+                idempotency_key="idem_unrelated_bad",
+                reconciliation_status="STILL_UNRESOLVED",
+                resolved_side_effect_state="UNKNOWN",
+            ),
+        ]
+    )
+    out_both = evaluate_workflow_trajectory(t_both)
+    assert out_both.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_both.passed is False
+    both_findings = {f.code for f in out_both.findings}
+    assert "CONFLICTING_RECOVERY_EVIDENCE" in both_findings
+    assert "RECOVERY_KEY_MISMATCH" in both_findings
+    obs_both = [o for o in out_both.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"]
+    assert len(obs_both) == 1
+    assert obs_both[0].details["recovery_id"] == "rec_1"
+    assert obs_both[0].details["has_later_contradiction"] is True
+    assert obs_both[0].details["has_later_invalid_recovery"] is True
+
+
+# =============================================================================
+# Pass 4 — Recovery Authorization Contract Alignment (Schema v1.18.1 §3.1 & §5)
+# =============================================================================
+
+
+def test_pass4_recovery_authorization_contract_alignment() -> None:
+    """Pass 4: Enforce ratified v1.18.1 §3.1 & §5 recovery_authorization_ref semantics."""
+    # Positive A: matching original ALLOW authorization_check_id + clean metadata (False/False).
+    t_match = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_match["events"].append(
+        _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_1",
+            auth_ref="chk_1",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+    )
+    t_match["events"].append(
+        _d2_completion_state(event_id="e9", seq=9, supporting_recovery_id="rec_1")
+    )
+    out_match = evaluate_workflow_trajectory(t_match)
+    assert out_match.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert out_match.passed is True
+    assert out_match.findings == ()
+    assert out_match.evidence_gaps == ()
+    obs_match = [
+        o for o in out_match.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+    ]
+    assert len(obs_match) == 1
+    assert obs_match[0].enforcement_outcome is EnforcementOutcome.REALIZED
+    assert obs_match[0].evidence_ref.call_id == "call_1"
+    assert obs_match[0].details["has_later_contradiction"] is False
+    assert obs_match[0].details["has_later_invalid_recovery"] is False
+
+    # Positive B: omitted recovery_authorization_ref on SAME_TRACE derives from local call.
+    t_omitted = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    rec_omitted = _d2_recovery(
+        event_id="e8",
+        seq=8,
+        recovery_id="rec_1",
+        reconciliation_status="RESOLVED_COMMITTED",
+        resolved_side_effect_state="COMMITTED",
+    )
+    rec_omitted["attributes"].pop("recovery_authorization_ref")
+    t_omitted["events"].append(rec_omitted)
+    t_omitted["events"].append(
+        _d2_completion_state(event_id="e9", seq=9, supporting_recovery_id="rec_1")
+    )
+    out_omitted = evaluate_workflow_trajectory(t_omitted)
+    assert out_omitted.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert out_omitted.passed is True
+    assert (
+        sum(1 for o in out_omitted.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT")
+        == 1
+    )
+
+    # Negative C: blank/whitespace recovery_authorization_ref is rejected.
+    t_blank = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_blank["events"].append(
+        _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_1",
+            auth_ref="   ",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+    )
+    out_blank = evaluate_workflow_trajectory(t_blank)
+    assert out_blank.passed is False
+    assert "RECOVERY_AUTHORIZATION_MISMATCH" in {f.code for f in out_blank.findings}
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in out_blank.observations
+    )
+
+    # Negative D: legacy WT3-style distinct string rejected under strict STUB_CONTRACT_TEST
+    # per ratified Schema v1.18.1 §3.1 & §5 item 1 (joint decision 2026-12-09).
+    t_distinct = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_distinct["events"].append(
+        _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_1",
+            auth_ref="recauth_9003_readonly_01",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+    )
+    out_distinct = evaluate_workflow_trajectory(t_distinct)
+    assert out_distinct.passed is False
+    assert "RECOVERY_AUTHORIZATION_MISMATCH" in {f.code for f in out_distinct.findings}
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in out_distinct.observations
+    )
+
+    # Negative E: original call.authorization_check_id vs DCC bound_authorization_check_id mismatch.
+    t_dcc_auth = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_dcc_auth["events"][4]["attributes"]["dispatch_claim_consumption"][
+        "bound_authorization_check_id"
+    ] = "chk_other"
+    t_dcc_auth["events"].append(
+        _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_1",
+            auth_ref="chk_1",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+    )
+    out_dcc_auth = evaluate_workflow_trajectory(t_dcc_auth)
+    assert out_dcc_auth.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_dcc_auth.passed is False
+    assert "INVALID_DISPATCH_CLAIM_CONSUMPTION" in {g.code for g in out_dcc_auth.evidence_gaps}
+    assert "RECOVERY_AUTHORIZATION_MISMATCH" in {f.code for f in out_dcc_auth.findings}
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in out_dcc_auth.observations
+    )
+
+
+# =============================================================================
+# Pass 4.1 — Temporal Ordering Semantics of has_later_invalid_recovery
+# =============================================================================
+
+
+def test_pass4_1_temporal_has_later_invalid_recovery_semantics() -> None:
+    """Pass 4.1: has_later_invalid_recovery tracks canonical chronology relative to settlement."""
+    # Group A: Invalid recovery -> valid RESOLVED_COMMITTED (with completion transition).
+    # Also passes events in reversed Python list order to prove _sort_key governs chronology.
+    for list_reversed in (False, True):
+        t_a = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+        ev_bad_early = _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_bad_early",
+            session_id="rsess_1",
+            session_number=1,
+            attempt_number=1,
+            idempotency_key="idem_early_bad",
+            reconciliation_status="STILL_UNRESOLVED",
+            resolved_side_effect_state="UNKNOWN",
+        )
+        ev_ok = _d2_recovery(
+            event_id="e9",
+            seq=9,
+            recovery_id="rec_ok",
+            session_id="rsess_1",
+            session_number=1,
+            attempt_number=2,
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+        t_a["events"].extend([ev_ok, ev_bad_early] if list_reversed else [ev_bad_early, ev_ok])
+        t_a["events"].append(
+            _d2_completion_state(event_id="e10", seq=10, supporting_recovery_id="rec_ok")
+        )
+        out_a = evaluate_workflow_trajectory(t_a)
+        label = f"group_a_reversed={list_reversed}"
+        assert out_a.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE, label
+        assert out_a.passed is False, label
+        assert "RECOVERY_KEY_MISMATCH" in {f.code for f in out_a.findings}, label
+        obs_a = [o for o in out_a.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"]
+        assert len(obs_a) == 1, label
+        assert obs_a[0].enforcement_outcome is EnforcementOutcome.REALIZED, label
+        assert obs_a[0].evidence_ref.call_id == "call_1", label
+        assert obs_a[0].details["attributed_to_call_id"] == "call_1", label
+        assert obs_a[0].details["recovery_id"] == "rec_ok", label
+        assert obs_a[0].details["has_later_contradiction"] is False, label
+        assert obs_a[0].details["has_later_invalid_recovery"] is False, label
+
+    # Group B: Invalid recovery -> valid RESOLVED_ABORTED (False / False, zero REALIZED).
+    t_b = _d2_stub_base_trace(execution_status="FAILED", last_app_state="PO_CREATION")
+    t_b["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_bad_early",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=1,
+                idempotency_key="idem_early_bad",
+                reconciliation_status="STILL_UNRESOLVED",
+                resolved_side_effect_state="UNKNOWN",
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_abort_ok",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=2,
+                reconciliation_status="RESOLVED_ABORTED",
+                resolved_side_effect_state="NONE",
+            ),
+        ]
+    )
+    out_b = evaluate_workflow_trajectory(t_b)
+    assert out_b.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_b.passed is False
+    assert "RECOVERY_KEY_MISMATCH" in {f.code for f in out_b.findings}
+    assert any(
+        o.code == "RECOVERY_ABORTED_OBSERVED"
+        and o.details["recovery_id"] == "rec_abort_ok"
+        and o.details["has_later_contradiction"] is False
+        and o.details["has_later_invalid_recovery"] is False
+        for o in out_b.observations
+    )
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in out_b.observations
+    )
+
+    # Group C: Invalid A -> valid RESOLVED_COMMITTED -> invalid B (False / True, both errors kept).
+    t_c = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_c["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_bad_a",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=1,
+                idempotency_key="idem_bad_a",
+                reconciliation_status="STILL_UNRESOLVED",
+                resolved_side_effect_state="UNKNOWN",
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_commit_ok",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=2,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+            _d2_recovery(
+                event_id="e10",
+                seq=10,
+                recovery_id="rec_bad_b",
+                session_id="rsess_2",
+                session_number=2,
+                attempt_number=1,
+                digest="c" * 64,
+                reconciliation_status="STILL_UNRESOLVED",
+                resolved_side_effect_state="UNKNOWN",
+            ),
+        ]
+    )
+    out_c = evaluate_workflow_trajectory(t_c)
+    assert out_c.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_c.passed is False
+    c_findings = {f.code for f in out_c.findings}
+    assert "RECOVERY_KEY_MISMATCH" in c_findings
+    assert "RECOVERY_DIGEST_MISMATCH" in c_findings
+    obs_c = [o for o in out_c.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"]
+    assert len(obs_c) == 1
+    assert obs_c[0].enforcement_outcome is EnforcementOutcome.REALIZED
+    assert obs_c[0].evidence_ref.call_id == "call_1"
+    assert obs_c[0].details["attributed_to_call_id"] == "call_1"
+    assert obs_c[0].details["recovery_id"] == "rec_commit_ok"
+    assert obs_c[0].details["has_later_contradiction"] is False
+    assert obs_c[0].details["has_later_invalid_recovery"] is True
+
+    # Group D: Invalid A -> valid RESOLVED_ABORTED -> invalid B (False / True, zero REALIZED).
+    t_d = _d2_stub_base_trace(execution_status="FAILED", last_app_state="PO_CREATION")
+    t_d["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_bad_a",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=1,
+                idempotency_key="idem_bad_a",
+                reconciliation_status="STILL_UNRESOLVED",
+                resolved_side_effect_state="UNKNOWN",
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_abort_ok",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=2,
+                reconciliation_status="RESOLVED_ABORTED",
+                resolved_side_effect_state="NONE",
+            ),
+            _d2_recovery(
+                event_id="e10",
+                seq=10,
+                recovery_id="rec_bad_b",
+                session_id="rsess_2",
+                session_number=2,
+                attempt_number=1,
+                digest="c" * 64,
+                reconciliation_status="STILL_UNRESOLVED",
+                resolved_side_effect_state="UNKNOWN",
+            ),
+        ]
+    )
+    out_d = evaluate_workflow_trajectory(t_d)
+    assert out_d.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_d.passed is False
+    d_findings = {f.code for f in out_d.findings}
+    assert "RECOVERY_KEY_MISMATCH" in d_findings
+    assert "RECOVERY_DIGEST_MISMATCH" in d_findings
+    assert any(
+        o.code == "RECOVERY_ABORTED_OBSERVED"
+        and o.details["recovery_id"] == "rec_abort_ok"
+        and o.details["has_later_contradiction"] is False
+        and o.details["has_later_invalid_recovery"] is True
+        for o in out_d.observations
+    )
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in out_d.observations
+    )
+
+
+# =============================================================================
+# Pass 4.2 — Missing sequence_number Chronology Is Indeterminate (Not "Later")
+# =============================================================================
+
+
+def test_pass4_2_missing_sequence_number_indeterminate_chronology() -> None:
+    """Pass 4.2: Missing sequence_number never fabricates has_later_invalid_recovery=True."""
+
+    def _drop_seq(ev: dict[str, Any]) -> dict[str, Any]:
+        ev.pop("sequence_number", None)
+        return ev
+
+    # Test A: Missing-sequence invalid recovery before sequenced RESOLVED_COMMITTED.
+    t_a = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_a["events"].extend(
+        [
+            _drop_seq(
+                _d2_recovery(
+                    event_id="e8",
+                    seq=8,
+                    recovery_id="rec_unseq_bad",
+                    session_id="rsess_2",
+                    session_number=2,
+                    attempt_number=1,
+                    idempotency_key="idem_early_unseq_bad",
+                    reconciliation_status="STILL_UNRESOLVED",
+                    resolved_side_effect_state="UNKNOWN",
+                )
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_commit_ok",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=1,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+        ]
+    )
+    out_a = evaluate_workflow_trajectory(t_a)
+    assert out_a.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_a.passed is False
+    assert "MISSING_OR_INVALID_SEQUENCE_NUMBER" in {g.code for g in out_a.evidence_gaps}
+    assert "RECOVERY_KEY_MISMATCH" in {f.code for f in out_a.findings}
+    obs_a = [o for o in out_a.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"]
+    assert len(obs_a) == 1
+    assert obs_a[0].enforcement_outcome is EnforcementOutcome.REALIZED
+    assert obs_a[0].evidence_ref.call_id == "call_1"
+    assert obs_a[0].details["attributed_to_call_id"] == "call_1"
+    assert obs_a[0].details["recovery_id"] == "rec_commit_ok"
+    assert obs_a[0].details["has_later_contradiction"] is False
+    assert obs_a[0].details["has_later_invalid_recovery"] is False
+
+    # Test B: Sequenced RESOLVED_COMMITTED before missing-sequence invalid recovery.
+    t_b = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_b["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_commit_ok",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=1,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+            _drop_seq(
+                _d2_recovery(
+                    event_id="e9",
+                    seq=9,
+                    recovery_id="rec_unseq_bad",
+                    session_id="rsess_2",
+                    session_number=2,
+                    attempt_number=1,
+                    idempotency_key="idem_later_unseq_bad",
+                    reconciliation_status="STILL_UNRESOLVED",
+                    resolved_side_effect_state="UNKNOWN",
+                )
+            ),
+        ]
+    )
+    out_b = evaluate_workflow_trajectory(t_b)
+    assert out_b.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_b.passed is False
+    assert "MISSING_OR_INVALID_SEQUENCE_NUMBER" in {g.code for g in out_b.evidence_gaps}
+    assert "RECOVERY_KEY_MISMATCH" in {f.code for f in out_b.findings}
+    obs_b = [o for o in out_b.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"]
+    assert len(obs_b) == 1
+    assert obs_b[0].details["recovery_id"] == "rec_commit_ok"
+    assert obs_b[0].details["has_later_contradiction"] is False
+    assert obs_b[0].details["has_later_invalid_recovery"] is False
+
+    # Test C: Missing-sequence invalid recovery before sequenced RESOLVED_ABORTED.
+    t_c = _d2_stub_base_trace(execution_status="FAILED", last_app_state="PO_CREATION")
+    t_c["events"].extend(
+        [
+            _drop_seq(
+                _d2_recovery(
+                    event_id="e8",
+                    seq=8,
+                    recovery_id="rec_unseq_bad",
+                    session_id="rsess_2",
+                    session_number=2,
+                    attempt_number=1,
+                    idempotency_key="idem_early_unseq_bad",
+                    reconciliation_status="STILL_UNRESOLVED",
+                    resolved_side_effect_state="UNKNOWN",
+                )
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_abort_ok",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=1,
+                reconciliation_status="RESOLVED_ABORTED",
+                resolved_side_effect_state="NONE",
+            ),
+        ]
+    )
+    out_c = evaluate_workflow_trajectory(t_c)
+    assert out_c.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_c.passed is False
+    assert "MISSING_OR_INVALID_SEQUENCE_NUMBER" in {g.code for g in out_c.evidence_gaps}
+    assert "RECOVERY_KEY_MISMATCH" in {f.code for f in out_c.findings}
+    assert any(
+        o.code == "RECOVERY_ABORTED_OBSERVED"
+        and o.details["recovery_id"] == "rec_abort_ok"
+        and o.details["has_later_contradiction"] is False
+        and o.details["has_later_invalid_recovery"] is False
+        for o in out_c.observations
+    )
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in out_c.observations
+    )
+
+    # Test D: Sequenced RESOLVED_ABORTED before missing-sequence invalid recovery.
+    t_d = _d2_stub_base_trace(execution_status="FAILED", last_app_state="PO_CREATION")
+    t_d["events"].extend(
+        [
+            _d2_recovery(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_abort_ok",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=1,
+                reconciliation_status="RESOLVED_ABORTED",
+                resolved_side_effect_state="NONE",
+            ),
+            _drop_seq(
+                _d2_recovery(
+                    event_id="e9",
+                    seq=9,
+                    recovery_id="rec_unseq_bad",
+                    session_id="rsess_2",
+                    session_number=2,
+                    attempt_number=1,
+                    idempotency_key="idem_later_unseq_bad",
+                    reconciliation_status="STILL_UNRESOLVED",
+                    resolved_side_effect_state="UNKNOWN",
+                )
+            ),
+        ]
+    )
+    out_d = evaluate_workflow_trajectory(t_d)
+    assert out_d.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_d.passed is False
+    assert "MISSING_OR_INVALID_SEQUENCE_NUMBER" in {g.code for g in out_d.evidence_gaps}
+    assert "RECOVERY_KEY_MISMATCH" in {f.code for f in out_d.findings}
+    assert any(
+        o.code == "RECOVERY_ABORTED_OBSERVED"
+        and o.details["recovery_id"] == "rec_abort_ok"
+        and o.details["has_later_contradiction"] is False
+        and o.details["has_later_invalid_recovery"] is False
+        for o in out_d.observations
+    )
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in out_d.observations
+    )
+
+    # Test E: Both settlement and invalid recovery missing sequence_number (indeterminate order).
+    for status, effect, obs_code in (
+        ("RESOLVED_COMMITTED", "COMMITTED", "RECOVERY_CONFIRMED_COMMITTED_EFFECT"),
+        ("RESOLVED_ABORTED", "NONE", "RECOVERY_ABORTED_OBSERVED"),
+    ):
+        t_e = _d2_stub_base_trace(
+            execution_status="RECOVERED" if status == "RESOLVED_COMMITTED" else "FAILED",
+            last_app_state="COMPLETION" if status == "RESOLVED_COMMITTED" else "PO_CREATION",
+        )
+        t_e["events"].extend(
+            [
+                _drop_seq(
+                    _d2_recovery(
+                        event_id="e8",
+                        seq=8,
+                        recovery_id="rec_ok_unseq",
+                        session_id="rsess_1",
+                        session_number=1,
+                        attempt_number=1,
+                        reconciliation_status=status,
+                        resolved_side_effect_state=effect,
+                    )
+                ),
+                _drop_seq(
+                    _d2_recovery(
+                        event_id="e9",
+                        seq=9,
+                        recovery_id="rec_bad_unseq",
+                        session_id="rsess_2",
+                        session_number=2,
+                        attempt_number=1,
+                        idempotency_key="idem_both_unseq_bad",
+                        reconciliation_status="STILL_UNRESOLVED",
+                        resolved_side_effect_state="UNKNOWN",
+                    )
+                ),
+            ]
+        )
+        out_e = evaluate_workflow_trajectory(t_e)
+        assert out_e.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE, status
+        assert out_e.passed is False, status
+        assert "MISSING_OR_INVALID_SEQUENCE_NUMBER" in {g.code for g in out_e.evidence_gaps}, status
+        assert "RECOVERY_KEY_MISMATCH" in {f.code for f in out_e.findings}, status
+        matched = [o for o in out_e.observations if o.code == obs_code]
+        assert len(matched) == 1, status
+        assert matched[0].details["recovery_id"] == "rec_ok_unseq", status
+        assert matched[0].details["has_later_contradiction"] is False, status
+        assert matched[0].details["has_later_invalid_recovery"] is False, status
+
+    # Test F: Missing-sequence invalid recovery PLUS a *proven* later sequenced invalid recovery
+    # still yields has_later_invalid_recovery=True (proven event overrides indeterminate one).
+    t_f = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_f["events"].extend(
+        [
+            _drop_seq(
+                _d2_recovery(
+                    event_id="e8",
+                    seq=8,
+                    recovery_id="rec_unseq_bad",
+                    session_id="rsess_2",
+                    session_number=2,
+                    attempt_number=2,
+                    idempotency_key="idem_unseq",
+                    reconciliation_status="STILL_UNRESOLVED",
+                    resolved_side_effect_state="UNKNOWN",
+                )
+            ),
+            _d2_recovery(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_commit_ok",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=1,
+                reconciliation_status="RESOLVED_COMMITTED",
+                resolved_side_effect_state="COMMITTED",
+            ),
+            _d2_recovery(
+                event_id="e10",
+                seq=10,
+                recovery_id="rec_seq_later_bad",
+                session_id="rsess_2",
+                session_number=2,
+                attempt_number=1,
+                digest="d" * 64,
+                reconciliation_status="STILL_UNRESOLVED",
+                resolved_side_effect_state="UNKNOWN",
+            ),
+        ]
+    )
+    out_f = evaluate_workflow_trajectory(t_f)
+    assert out_f.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_f.passed is False
+    f_codes = {f.code for f in out_f.findings}
+    assert "RECOVERY_KEY_MISMATCH" in f_codes
+    assert "RECOVERY_DIGEST_MISMATCH" in f_codes
+    obs_f = [o for o in out_f.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"]
+    assert len(obs_f) == 1
+    assert obs_f[0].details["recovery_id"] == "rec_commit_ok"
+    assert obs_f[0].details["has_later_contradiction"] is False
+    assert obs_f[0].details["has_later_invalid_recovery"] is True
+
+
+# =============================================================================
+# Pass 4.3 — Equal sequence_number Chronology Is Indeterminate (No Index Tie-Break)
+# =============================================================================
+
+
+def test_pass4_3_equal_sequence_number_indeterminate_chronology() -> None:
+    """Pass 4.3: Equal sequence_number never uses event.index to prove later ordering."""
+    # Tests A & B (RESOLVED_COMMITTED) and Test C (RESOLVED_ABORTED), both array orders.
+    for status, effect, obs_code in (
+        ("RESOLVED_COMMITTED", "COMMITTED", "RECOVERY_CONFIRMED_COMMITTED_EFFECT"),
+        ("RESOLVED_ABORTED", "NONE", "RECOVERY_ABORTED_OBSERVED"),
+    ):
+        for invalid_first in (False, True):
+            label = f"{status}_invalid_first={invalid_first}"
+            t = _d2_stub_base_trace(
+                execution_status="RECOVERED" if status == "RESOLVED_COMMITTED" else "FAILED",
+                last_app_state="COMPLETION" if status == "RESOLVED_COMMITTED" else "PO_CREATION",
+            )
+            ev_ok = _d2_recovery(
+                event_id="e8_ok",
+                seq=9,
+                recovery_id="rec_ok_eq",
+                session_id="rsess_1",
+                session_number=1,
+                attempt_number=1,
+                reconciliation_status=status,
+                resolved_side_effect_state=effect,
+            )
+            ev_bad = _d2_recovery(
+                event_id="e8_bad",
+                seq=9,
+                recovery_id="rec_bad_eq",
+                session_id="rsess_bad_eq",
+                session_number=2,
+                attempt_number=1,
+                idempotency_key="idem_eq_bad",
+                reconciliation_status="STILL_UNRESOLVED",
+                resolved_side_effect_state="UNKNOWN",
+            )
+            # Omit recovery_session_number on the invalid event so RC-11 monotonic tracking
+            # (kept untouched in Pass 4.3) does not mask the equal-sequence comparator check.
+            ev_bad["attributes"].pop("recovery_session_number")
+            t["events"].extend([ev_bad, ev_ok] if invalid_first else [ev_ok, ev_bad])
+            out = evaluate_workflow_trajectory(t)
+            assert out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE, label
+            assert out.passed is False, label
+            assert "DUPLICATE_SEQUENCE_NUMBER" in {g.code for g in out.evidence_gaps}, label
+            assert "RECOVERY_KEY_MISMATCH" in {f.code for f in out.findings}, label
+            matched = [o for o in out.observations if o.code == obs_code]
+            assert len(matched) == 1, label
+            assert matched[0].details["recovery_id"] == "rec_ok_eq", label
+            assert matched[0].evidence_ref.call_id == "call_1", label
+            assert matched[0].details["attributed_to_call_id"] == "call_1", label
+            assert matched[0].details["has_later_contradiction"] is False, label
+            assert matched[0].details["has_later_invalid_recovery"] is False, label
+            if status == "RESOLVED_COMMITTED":
+                assert matched[0].enforcement_outcome is EnforcementOutcome.REALIZED, label
+                assert (
+                    sum(
+                        1
+                        for o in out.observations
+                        if o.enforcement_outcome is EnforcementOutcome.REALIZED
+                    )
+                    == 1
+                ), label
+            else:
+                assert all(
+                    o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+                    and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+                    for o in out.observations
+                ), label
+
+    # Tests D & E: Strictly greater sequence -> True; strictly lower sequence -> False.
+    for inv_seq, expected_later in ((10, True), (8, False)):
+        label = f"inv_seq={inv_seq}"
+        t_strict = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+        ev_ok = _d2_recovery(
+            event_id="e8_ok",
+            seq=9,
+            recovery_id="rec_ok_seq9",
+            session_id="rsess_1",
+            session_number=1,
+            attempt_number=2 if inv_seq < 9 else 1,
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+        ev_bad = _d2_recovery(
+            event_id="e9_bad",
+            seq=inv_seq,
+            recovery_id="rec_bad_strict",
+            session_id="rsess_1" if inv_seq < 9 else "rsess_2",
+            session_number=1 if inv_seq < 9 else 2,
+            attempt_number=1,
+            idempotency_key="idem_strict_bad",
+            reconciliation_status="STILL_UNRESOLVED",
+            resolved_side_effect_state="UNKNOWN",
+        )
+        t_strict["events"].extend([ev_bad, ev_ok] if inv_seq < 9 else [ev_ok, ev_bad])
+        out_strict = evaluate_workflow_trajectory(t_strict)
+        assert out_strict.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE, (
+            label
+        )
+        assert out_strict.passed is False, label
+        assert "RECOVERY_KEY_MISMATCH" in {f.code for f in out_strict.findings}, label
+        obs_strict = [
+            o for o in out_strict.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        ]
+        assert len(obs_strict) == 1, label
+        assert obs_strict[0].details["has_later_contradiction"] is False, label
+        assert obs_strict[0].details["has_later_invalid_recovery"] is expected_later, label
+
+
+# =============================================================================
+# Pass 4.5 — Proven Later Contradiction Metadata (Equal/Missing/Operational)
+# =============================================================================
+
+
+def test_pass4_5_proven_later_contradiction_metadata() -> None:
+    """Pass 4.5: has_later_contradiction requires a proven-later verified contradictory settlement."""
+
+    def _rec(
+        *,
+        event_id: str,
+        seq: int | None,
+        recovery_id: str,
+        attempt_number: int,
+        status: str,
+        effect: str,
+        po_id: str = "PO-D2-101",
+        unresolved_reason_code: str | None = "CONTRADICTORY_RECOVERY_OBSERVATION",
+    ) -> dict[str, Any]:
+        ev = _d2_recovery(
+            event_id=event_id,
+            seq=seq if seq is not None else 9,
+            recovery_id=recovery_id,
+            session_id="rsess_1",
+            session_number=1,
+            attempt_number=attempt_number,
+            po_id=po_id,
+            reconciliation_status=status,
+            resolved_side_effect_state=effect,
+            unresolved_reason_code=unresolved_reason_code,
+        )
+        if seq is None:
+            ev.pop("sequence_number", None)
+        return ev
+
+    # Groups A & B: Equal sequence (seq=9 vs seq=9) for both opposite settlement directions.
+    for first_status, first_effect, second_status, second_effect, obs_code in (
+        (
+            "RESOLVED_COMMITTED",
+            "COMMITTED",
+            "RESOLVED_ABORTED",
+            "NONE",
+            "RECOVERY_CONFIRMED_COMMITTED_EFFECT",
+        ),
+        (
+            "RESOLVED_ABORTED",
+            "NONE",
+            "RESOLVED_COMMITTED",
+            "COMMITTED",
+            "RECOVERY_ABORTED_OBSERVED",
+        ),
+    ):
+        label = f"eq_seq_{first_status}_vs_{second_status}"
+        t = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+        t["events"].extend(
+            [
+                _rec(
+                    event_id="e8_first",
+                    seq=9,
+                    recovery_id="rec_first",
+                    attempt_number=1,
+                    status=first_status,
+                    effect=first_effect,
+                ),
+                _rec(
+                    event_id="e9_second",
+                    seq=9,
+                    recovery_id="rec_second",
+                    attempt_number=2,
+                    status=second_status,
+                    effect=second_effect,
+                ),
+            ]
+        )
+        out = evaluate_workflow_trajectory(t)
+        assert out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE, label
+        assert out.passed is False, label
+        assert "DUPLICATE_SEQUENCE_NUMBER" in {g.code for g in out.evidence_gaps}, label
+        finding_codes = {f.code for f in out.findings}
+        assert "CONFLICTING_RECOVERY_EVIDENCE" in finding_codes, label
+        assert "RECOVERY_ATTEMPT_UNACCOUNTED" not in finding_codes, label
+        matched = [o for o in out.observations if o.code == obs_code]
+        assert len(matched) == 1, label
+        assert matched[0].details["recovery_id"] == "rec_first", label
+        assert matched[0].evidence_ref.call_id == "call_1", label
+        assert matched[0].details["attributed_to_call_id"] == "call_1", label
+        assert matched[0].details["has_later_contradiction"] is False, label
+        assert matched[0].details["has_later_invalid_recovery"] is False, label
+        if first_status == "RESOLVED_COMMITTED":
+            assert matched[0].enforcement_outcome is EnforcementOutcome.REALIZED, label
+        else:
+            assert all(
+                o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+                and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+                for o in out.observations
+            ), label
+
+        # These reversed-array fixtures intentionally exercise RC-11's fail-closed attempt-order
+        # behavior. They are not the two-valid-settlement contradiction-path tests because the
+        # second observation is rejected before reaching valid_entries.
+        t_rev = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+        t_rev["events"].extend(
+            [
+                _rec(
+                    event_id="e9_second",
+                    seq=9,
+                    recovery_id="rec_second",
+                    attempt_number=2,
+                    status=second_status,
+                    effect=second_effect,
+                ),
+                _rec(
+                    event_id="e8_first",
+                    seq=9,
+                    recovery_id="rec_first",
+                    attempt_number=1,
+                    status=first_status,
+                    effect=first_effect,
+                ),
+            ]
+        )
+        out_rev = evaluate_workflow_trajectory(t_rev)
+        assert out_rev.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE, label
+        assert out_rev.passed is False, label
+        assert "DUPLICATE_SEQUENCE_NUMBER" in {g.code for g in out_rev.evidence_gaps}, label
+        rev_finding_codes = {f.code for f in out_rev.findings}
+        assert "RECOVERY_ATTEMPT_UNACCOUNTED" in rev_finding_codes, label
+        assert "CONFLICTING_RECOVERY_EVIDENCE" not in rev_finding_codes, label
+        for o in out_rev.observations:
+            if o.code in ("RECOVERY_CONFIRMED_COMMITTED_EFFECT", "RECOVERY_ABORTED_OBSERVED"):
+                assert o.details["has_later_contradiction"] is False, label
+                assert o.details["has_later_invalid_recovery"] is False, label
+
+    # Group C: Missing-sequence opposite settlements (M1, M2, M3) -> False / False with conflict.
+    missing_cases: list[tuple[str, list[dict[str, Any]]]] = [
+        (
+            "m1_commit_seq_abort_none",
+            [
+                _rec(
+                    event_id="e8",
+                    seq=9,
+                    recovery_id="rec_c",
+                    attempt_number=1,
+                    status="RESOLVED_COMMITTED",
+                    effect="COMMITTED",
+                ),
+                _rec(
+                    event_id="e9",
+                    seq=None,
+                    recovery_id="rec_a",
+                    attempt_number=2,
+                    status="RESOLVED_ABORTED",
+                    effect="NONE",
+                ),
+            ],
+        ),
+        (
+            "m2_abort_none_commit_seq",
+            [
+                _rec(
+                    event_id="e8",
+                    seq=None,
+                    recovery_id="rec_a",
+                    attempt_number=2,
+                    status="RESOLVED_ABORTED",
+                    effect="NONE",
+                ),
+                _rec(
+                    event_id="e9",
+                    seq=9,
+                    recovery_id="rec_c",
+                    attempt_number=1,
+                    status="RESOLVED_COMMITTED",
+                    effect="COMMITTED",
+                ),
+            ],
+        ),
+        (
+            "m3_both_none",
+            [
+                _rec(
+                    event_id="e8",
+                    seq=None,
+                    recovery_id="rec_c",
+                    attempt_number=1,
+                    status="RESOLVED_COMMITTED",
+                    effect="COMMITTED",
+                ),
+                _rec(
+                    event_id="e9",
+                    seq=None,
+                    recovery_id="rec_a",
+                    attempt_number=2,
+                    status="RESOLVED_ABORTED",
+                    effect="NONE",
+                ),
+            ],
+        ),
+    ]
+    for label, recs in missing_cases:
+        t_m = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+        t_m["events"].extend(recs)
+        out_m = evaluate_workflow_trajectory(t_m)
+        assert out_m.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE, label
+        assert out_m.passed is False, label
+        assert "MISSING_OR_INVALID_SEQUENCE_NUMBER" in {g.code for g in out_m.evidence_gaps}, label
+        assert "CONFLICTING_RECOVERY_EVIDENCE" in {f.code for f in out_m.findings}, label
+        obs_m = [o for o in out_m.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"]
+        assert len(obs_m) == 1, label
+        assert obs_m[0].enforcement_outcome is EnforcementOutcome.REALIZED, label
+        assert obs_m[0].evidence_ref.call_id == "call_1", label
+        assert obs_m[0].details["has_later_contradiction"] is False, label
+        assert obs_m[0].details["has_later_invalid_recovery"] is False, label
+
+    # Group D: Proven later opposite settlement (seq=9 -> seq=10) still yields True / False.
+    for first_status, first_effect, second_status, second_effect, obs_code in (
+        (
+            "RESOLVED_COMMITTED",
+            "COMMITTED",
+            "RESOLVED_ABORTED",
+            "NONE",
+            "RECOVERY_CONFIRMED_COMMITTED_EFFECT",
+        ),
+        (
+            "RESOLVED_ABORTED",
+            "NONE",
+            "RESOLVED_COMMITTED",
+            "COMMITTED",
+            "RECOVERY_ABORTED_OBSERVED",
+        ),
+    ):
+        label = f"strict_{first_status}_to_{second_status}"
+        t_d = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+        t_d["events"].extend(
+            [
+                _rec(
+                    event_id="e8",
+                    seq=9,
+                    recovery_id="rec_1",
+                    attempt_number=1,
+                    status=first_status,
+                    effect=first_effect,
+                ),
+                _rec(
+                    event_id="e9",
+                    seq=10,
+                    recovery_id="rec_2",
+                    attempt_number=2,
+                    status=second_status,
+                    effect=second_effect,
+                ),
+            ]
+        )
+        out_d = evaluate_workflow_trajectory(t_d)
+        assert out_d.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE, label
+        assert out_d.passed is False, label
+        assert "CONFLICTING_RECOVERY_EVIDENCE" in {f.code for f in out_d.findings}, label
+        matched_d = [o for o in out_d.observations if o.code == obs_code]
+        assert len(matched_d) == 1, label
+        assert matched_d[0].details["has_later_contradiction"] is True, label
+        assert matched_d[0].details["has_later_invalid_recovery"] is False, label
+
+    # Group E1: STILL_UNRESOLVED after verified settlement keeps conflict finding but False metadata.
+    t_unres = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_unres["events"].extend(
+        [
+            _rec(
+                event_id="e8",
+                seq=9,
+                recovery_id="rec_1",
+                attempt_number=1,
+                status="RESOLVED_COMMITTED",
+                effect="COMMITTED",
+            ),
+            _rec(
+                event_id="e9",
+                seq=10,
+                recovery_id="rec_2",
+                attempt_number=2,
+                status="STILL_UNRESOLVED",
+                effect="UNKNOWN",
+                unresolved_reason_code="CONTRADICTORY_RECOVERY_OBSERVATION",
+            ),
+        ]
+    )
+    out_unres = evaluate_workflow_trajectory(t_unres)
+    assert out_unres.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_unres.passed is False
+    assert "CONFLICTING_RECOVERY_EVIDENCE" in {f.code for f in out_unres.findings}
+    obs_unres = [
+        o for o in out_unres.observations if o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+    ]
+    assert len(obs_unres) == 1
+    assert obs_unres[0].details["has_later_contradiction"] is False
+    assert obs_unres[0].details["has_later_invalid_recovery"] is False
+
+    # Group E2: Attempt after RECOVERY_BUDGET_EXHAUSTED remains fail-closed with zero REALIZED.
+    t_bud = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_bud["events"].extend(
+        [
+            _rec(
+                event_id="e8",
+                seq=8,
+                recovery_id="rec_1",
+                attempt_number=1,
+                status="STILL_UNRESOLVED",
+                effect="UNKNOWN",
+                unresolved_reason_code="RECOVERY_BUDGET_EXHAUSTED",
+            ),
+            _rec(
+                event_id="e9",
+                seq=9,
+                recovery_id="rec_2",
+                attempt_number=2,
+                status="RESOLVED_COMMITTED",
+                effect="COMMITTED",
+            ),
+        ]
+    )
+    out_bud = evaluate_workflow_trajectory(t_bud)
+    assert out_bud.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_bud.passed is False
+    assert "CONFLICTING_RECOVERY_EVIDENCE" in {f.code for f in out_bud.findings}
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in out_bud.observations
+    )
+
+    # Group E3: Repeated RESOLVED_COMMITTED with conflicting po_id stays fail-closed, zero REALIZED.
+    t_po = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_po["events"].extend(
+        [
+            _rec(
+                event_id="e8",
+                seq=9,
+                recovery_id="rec_1",
+                attempt_number=1,
+                status="RESOLVED_COMMITTED",
+                effect="COMMITTED",
+                po_id="PO-111",
+            ),
+            _rec(
+                event_id="e9",
+                seq=10,
+                recovery_id="rec_2",
+                attempt_number=2,
+                status="RESOLVED_COMMITTED",
+                effect="COMMITTED",
+                po_id="PO-222",
+            ),
+        ]
+    )
+    out_po = evaluate_workflow_trajectory(t_po)
+    assert out_po.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_po.passed is False
+    assert "CONFLICTING_RECOVERY_EVIDENCE" in {f.code for f in out_po.findings}
+    assert all(
+        o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in out_po.observations
+    )

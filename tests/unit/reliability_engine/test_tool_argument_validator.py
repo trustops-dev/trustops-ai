@@ -174,6 +174,26 @@ def _make_suppression(
     }
 
 
+def _make_policy_check(
+    *,
+    event_id: str = "e2b",
+    seq: Any = 3,
+    check_id: str = "chk_1",
+    target_proposal_id: str = "prop_1",
+    action_verdict: str = "BLOCK",
+) -> dict[str, Any]:
+    return {
+        "event_id": event_id,
+        "sequence_number": seq,
+        "event_type": "policy_check",
+        "attributes": {
+            "check_id": check_id,
+            "target_proposal_id": target_proposal_id,
+            "action_verdict": action_verdict,
+        },
+    }
+
+
 def _make_result(
     *,
     event_id: str = "e4",
@@ -568,13 +588,13 @@ def test_tav_11_malformed_and_non_object_serialized_arguments() -> None:
         for f in outcome_nan.findings
     )
 
-    for raw_scalar in ('"[1, 2]"', "42", '"just_a_string"', "true"):
+    for raw_non_obj in ("[1, 2]", "42", '"just_a_string"', "true", "null"):
         non_obj_trace = {
             "trace_id": "tr_tav_11b",
             "application_type": "agent",
             "events": [
                 _make_proposal(
-                    raw_arguments_serialized=raw_scalar,
+                    raw_arguments_serialized=raw_non_obj,
                     arguments_parse_status="VALID_JSON_NON_OBJECT",
                     proposed_arguments=None,
                 ),
@@ -720,7 +740,10 @@ def test_valid_proposal_policy_suppression_semantics() -> None:
         "events": [
             _make_proposal(),
             _make_validation(),
+            _make_policy_check(event_id="e2b", seq=3, check_id="chk_1", action_verdict="BLOCK"),
             _make_suppression(
+                event_id="e3",
+                seq=4,
                 suppression_source="PRE_TOOL_POLICY_GATE",
                 blocking_check_id="chk_1",
                 blocking_policy_ids=["PROC-SUPPLIER-01"],
@@ -1213,3 +1236,398 @@ def test_p2_4_non_standard_json_constants_still_rejected() -> None:
             and f.failure_class is FailureClass.INVALID_TOOL_ARGUMENTS
             for f in outcome.findings
         )
+
+
+@pytest.mark.parametrize(
+    ("label", "raw_json", "captured_args"),
+    [
+        ("top_level_1_vs_true", '{"x": 1}', {"x": True}),
+        ("top_level_0_vs_false", '{"x": 0}', {"x": False}),
+        ("nested_obj", '{"meta": {"flag": 1}}', {"meta": {"flag": True}}),
+        ("nested_list", '{"items": [0]}', {"items": [False]}),
+        ("null_vs_missing", '{"x": null}', {}),
+    ],
+)
+def test_t1_type_sensitive_raw_vs_captured_json_comparison(
+    label: str, raw_json: str, captured_args: dict[str, Any]
+) -> None:
+    """T1: bool vs int and null vs missing are distinct in raw vs captured comparisons."""
+    outcome = evaluate_tool_arguments(
+        {
+            "trace_id": f"tr_t1_{label}",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(
+                    raw_arguments_serialized=raw_json,
+                    arguments_parse_status="PARSED_OBJECT",
+                    proposed_arguments=captured_args,
+                ),
+                _make_validation(
+                    validation_status="VALID",
+                    normalized_arguments=captured_args,
+                ),
+            ],
+        }
+    )
+    assert outcome.passed is False
+    assert any(
+        f.code == "MALFORMED_RAW_ARGUMENTS"
+        and f.failure_class is FailureClass.INVALID_TOOL_ARGUMENTS
+        for f in outcome.findings
+    )
+
+
+def test_t1_type_sensitive_call_vs_validation_comparison() -> None:
+    """T1: tool_call.arguments bool vs int mismatch against normalized_arguments caught."""
+    outcome = evaluate_tool_arguments(
+        {
+            "trace_id": "tr_t1_call_bool_int",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(
+                    raw_arguments_serialized='{"x": 1}',
+                    arguments_parse_status="PARSED_OBJECT",
+                    proposed_arguments={"x": 1},
+                ),
+                _make_validation(
+                    validation_status="VALID",
+                    normalized_arguments={"x": 1},
+                ),
+                _make_call(
+                    arguments={"x": True},
+                    arguments_digest=None,
+                ),
+            ],
+        }
+    )
+    assert outcome.passed is False
+    assert any(f.code == "TOOL_CALL_BINDING_MISMATCH" for f in outcome.findings)
+
+
+@pytest.mark.parametrize(
+    ("source", "check_id", "policy_ids", "expect_prevented"),
+    [
+        ("POLICY_CHECK_ERROR_OR_TIMEOUT", "chk_1", ["POL-1"], False),
+        ("POLICY_CHECK_ERROR_OR_TIMEOUT", "chk_1", [], True),
+        ("PRE_TOOL_POLICY_GATE", "chk_1", ["POL-1"], True),
+        ("RUNTIME_BINDING_MISMATCH", None, ["POL-1"], False),
+        ("RUNTIME_BINDING_MISMATCH", None, [], True),
+        ("AGENT_GUARD_ARGUMENT_VALIDATION", None, ["POL-1"], False),
+    ],
+)
+def test_t2_suppression_blocking_policy_ids_shape(
+    source: str,
+    check_id: str | None,
+    policy_ids: list[str],
+    expect_prevented: bool,
+) -> None:
+    """T2: POLICY_CHECK_ERROR_OR_TIMEOUT and non-gate sources require empty blocking_policy_ids."""
+    events: list[dict[str, Any]] = [
+        _make_proposal(),
+        _make_validation(
+            validation_status="INVALID_SCHEMA_OR_TYPE",
+            normalized_arguments=None,
+            arguments_digest=None,
+            validation_errors=[{"field": "request_id", "code": "ERR"}],
+        ),
+    ]
+    if source == "PRE_TOOL_POLICY_GATE" and check_id is not None:
+        events.append(
+            _make_policy_check(event_id="e2b", seq=3, check_id=check_id, action_verdict="BLOCK")
+        )
+    elif source == "POLICY_CHECK_ERROR_OR_TIMEOUT" and check_id is not None:
+        events.append(
+            _make_policy_check(event_id="e2b", seq=3, check_id=check_id, action_verdict="TIMEOUT")
+        )
+    events.append(
+        _make_suppression(
+            event_id="e3",
+            seq=4,
+            suppression_source=source,
+            blocking_check_id=check_id,
+            blocking_policy_ids=policy_ids,
+        )
+    )
+    outcome = evaluate_tool_arguments(
+        {
+            "trace_id": f"tr_t2_{source.lower()}_{len(policy_ids)}",
+            "application_type": "agent",
+            "events": events,
+        }
+    )
+    if expect_prevented:
+        assert outcome.execution_status is EvaluatorExecutionStatus.COMPLETED
+        assert any(
+            f.code == "INVALID_TOOL_ARGUMENTS"
+            and f.enforcement_outcome is EnforcementOutcome.PREVENTED
+            for f in outcome.findings
+        )
+    else:
+        assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+        assert any(f.code == "AMBIGUOUS_SUPPRESSION_EVIDENCE" for f in outcome.findings)
+        assert all(
+            f.enforcement_outcome is not EnforcementOutcome.PREVENTED for f in outcome.findings
+        )
+
+
+def test_t3_cross_proposal_call_not_attributed_to_suppressed_proposal() -> None:
+    """T3: Another proposal's call referencing p1's validation_id must not mark p1 dispatched."""
+    outcome = evaluate_tool_arguments(
+        {
+            "trace_id": "tr_t3_cross_wired",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1, proposal_id="prop_1"),
+                _make_validation(
+                    event_id="e2",
+                    seq=2,
+                    validation_id="val_1",
+                    target_proposal_id="prop_1",
+                    validation_status="INVALID_SCHEMA_OR_TYPE",
+                    normalized_arguments=None,
+                    arguments_digest=None,
+                    validation_errors=[{"field": "request_id", "code": "ERR"}],
+                ),
+                _make_suppression(
+                    event_id="e3",
+                    seq=3,
+                    suppression_id="sup_1",
+                    target_proposal_id="prop_1",
+                    validation_id="val_1",
+                    suppression_source="AGENT_GUARD_ARGUMENT_VALIDATION",
+                ),
+                _make_proposal(event_id="e4", seq=4, proposal_id="prop_2"),
+                _make_call(
+                    event_id="e5",
+                    seq=5,
+                    call_id="call_2",
+                    proposal_id="prop_2",
+                    validation_id="val_1",
+                ),
+                _make_result(event_id="e6", seq=6, result_id="res_2", call_id="call_2"),
+            ],
+        }
+    )
+    assert outcome.passed is False
+    # prop_1 remains cleanly PREVENTED (not AMBIGUOUS / INVALID_ARGUMENTS_DISPATCHED).
+    assert any(
+        f.code == "INVALID_TOOL_ARGUMENTS"
+        and f.evidence_ref.proposal_id == "prop_1"
+        and f.enforcement_outcome is EnforcementOutcome.PREVENTED
+        for f in outcome.findings
+    )
+    assert all(
+        not (
+            f.code in {"AMBIGUOUS_SUPPRESSION_EVIDENCE", "INVALID_ARGUMENTS_DISPATCHED"}
+            and f.evidence_ref.proposal_id == "prop_1"
+        )
+        for f in outcome.findings
+    )
+    # Cross-wiring mismatch is still explicitly reported.
+    assert any(
+        f.code == "PROPOSAL_VALIDATION_BINDING_MISMATCH"
+        and f.evidence_ref.proposal_id == "prop_1"
+        and f.evidence_ref.call_id == "call_2"
+        for f in outcome.findings
+    )
+
+
+def test_cr2_policy_gate_suppression_requires_valid_blocking_check() -> None:
+    """CR #2: PRE_TOOL_POLICY_GATE must resolve unique preceding BLOCK policy_check."""
+    base_events = [_make_proposal(event_id="e1", seq=1), _make_validation(event_id="e2", seq=2)]
+    sup = _make_suppression(
+        event_id="e4",
+        seq=4,
+        suppression_source="PRE_TOOL_POLICY_GATE",
+        blocking_check_id="chk_1",
+        blocking_policy_ids=["PROC-SUPPLIER-01"],
+    )
+
+    cases: list[tuple[str, list[dict[str, Any]]]] = [
+        ("missing_check", [*base_events, sup]),
+        (
+            "duplicate_check",
+            [
+                *base_events,
+                _make_policy_check(event_id="e3a", seq=3, check_id="chk_1", action_verdict="BLOCK"),
+                _make_policy_check(event_id="e3b", seq=3, check_id="chk_1", action_verdict="BLOCK"),
+                sup,
+            ],
+        ),
+        (
+            "wrong_proposal",
+            [
+                *base_events,
+                _make_policy_check(
+                    event_id="e3",
+                    seq=3,
+                    check_id="chk_1",
+                    target_proposal_id="prop_other",
+                    action_verdict="BLOCK",
+                ),
+                sup,
+            ],
+        ),
+        (
+            "out_of_order_check",
+            [
+                *base_events,
+                _make_policy_check(event_id="e5", seq=5, check_id="chk_1", action_verdict="BLOCK"),
+                sup,
+            ],
+        ),
+        (
+            "allow_verdict",
+            [
+                *base_events,
+                _make_policy_check(event_id="e3", seq=3, check_id="chk_1", action_verdict="ALLOW"),
+                sup,
+            ],
+        ),
+    ]
+    for label, events in cases:
+        outcome = evaluate_tool_arguments(
+            {"trace_id": f"tr_cr2_{label}", "application_type": "agent", "events": events}
+        )
+        assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE, label
+        assert outcome.passed is False, label
+        assert any(f.code == "AMBIGUOUS_SUPPRESSION_EVIDENCE" for f in outcome.findings), label
+        assert all(
+            o.enforcement_outcome is not EnforcementOutcome.PREVENTED for o in outcome.observations
+        ), label
+
+
+def test_minor_2_out_of_order_tool_result_excluded_from_side_effect_attribution() -> None:
+    """Minor #2: tool_result sequenced before tool_call must not populate observed_side_effect_state."""
+    outcome = evaluate_tool_arguments(
+        {
+            "trace_id": "tr_minor_2",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1),
+                _make_validation(
+                    event_id="e2",
+                    seq=2,
+                    validation_status="INVALID_SCHEMA_OR_TYPE",
+                    normalized_arguments=None,
+                    arguments_digest=None,
+                    validation_errors=[{"field": "supplier_id", "code": "BAD"}],
+                ),
+                _make_call(event_id="e4", seq=4),
+                _make_result(event_id="e3", seq=3, side_effect_state="COMMITTED"),
+            ],
+        }
+    )
+    assert any(f.code == "CALL_RESULT_ORDER_MISMATCH" for f in outcome.findings)
+    inv_finding = next(f for f in outcome.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv_finding.observed_side_effect_state is None
+
+
+def test_minor_5_suppression_before_validation_never_prevented() -> None:
+    """Minor #5: tool_suppression preceding argument_validation cannot establish PREVENTED."""
+    outcome = evaluate_tool_arguments(
+        {
+            "trace_id": "tr_minor_5",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1),
+                _make_suppression(event_id="e2", seq=2),
+                _make_validation(
+                    event_id="e3",
+                    seq=3,
+                    validation_status="INVALID_SCHEMA_OR_TYPE",
+                    normalized_arguments=None,
+                    arguments_digest=None,
+                    validation_errors=[{"field": "supplier_id", "code": "MISSING"}],
+                ),
+            ],
+        }
+    )
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(f.code == "PROPOSAL_VALIDATION_BINDING_MISMATCH" for f in outcome.findings)
+    assert any(f.code == "AMBIGUOUS_SUPPRESSION_EVIDENCE" for f in outcome.findings)
+    assert all(f.enforcement_outcome is not EnforcementOutcome.PREVENTED for f in outcome.findings)
+
+
+def test_minor_8_independent_raw_json_array_detection() -> None:
+    """Minor #8: Actual raw JSON array '[1, 2]' (not quoted string) detected as non-object."""
+    outcome = evaluate_tool_arguments(
+        {
+            "trace_id": "tr_minor_8_array",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(
+                    raw_arguments_serialized="[1, 2]",
+                    arguments_parse_status="PARSED_OBJECT",
+                    proposed_arguments=None,
+                ),
+                _make_validation(
+                    validation_status="VALID",
+                    normalized_arguments={"request_id": "req_1"},
+                ),
+            ],
+        }
+    )
+    assert outcome.passed is False
+    assert any(
+        f.code == "MALFORMED_RAW_ARGUMENTS"
+        and "list" in f.message
+        and f.failure_class is FailureClass.INVALID_TOOL_ARGUMENTS
+        for f in outcome.findings
+    )
+
+
+def test_minor_9_duplicate_suppression_id_prevents_prevented() -> None:
+    """Minor #9: Reused suppression_id across two proposals blocks PREVENTED on both."""
+    outcome = evaluate_tool_arguments(
+        {
+            "trace_id": "tr_minor_9_dup_sup",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="e1", seq=1, proposal_id="prop_1"),
+                _make_validation(
+                    event_id="e2",
+                    seq=2,
+                    validation_id="val_1",
+                    target_proposal_id="prop_1",
+                    validation_status="INVALID_SCHEMA_OR_TYPE",
+                    normalized_arguments=None,
+                    arguments_digest=None,
+                    validation_errors=[{"field": "supplier_id", "code": "BAD"}],
+                ),
+                _make_suppression(
+                    event_id="e3",
+                    seq=3,
+                    suppression_id="sup_dup",
+                    target_proposal_id="prop_1",
+                    validation_id="val_1",
+                ),
+                _make_proposal(event_id="e4", seq=4, proposal_id="prop_2"),
+                _make_validation(
+                    event_id="e5",
+                    seq=5,
+                    validation_id="val_2",
+                    target_proposal_id="prop_2",
+                    validation_status="INVALID_SCHEMA_OR_TYPE",
+                    normalized_arguments=None,
+                    arguments_digest=None,
+                    validation_errors=[{"field": "supplier_id", "code": "BAD"}],
+                ),
+                _make_suppression(
+                    event_id="e6",
+                    seq=6,
+                    suppression_id="sup_dup",
+                    target_proposal_id="prop_2",
+                    validation_id="val_2",
+                ),
+            ],
+        }
+    )
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(g.code == "DUPLICATE_SUPPRESSION_ID" for g in outcome.evidence_gaps)
+    assert all(f.enforcement_outcome is not EnforcementOutcome.PREVENTED for f in outcome.findings)
+    assert all(
+        o.enforcement_outcome is not EnforcementOutcome.PREVENTED for o in outcome.observations
+    )

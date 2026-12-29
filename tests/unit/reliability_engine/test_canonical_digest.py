@@ -12,6 +12,7 @@ from trustops_reliability.evaluation.canonical import (
     CanonicalJsonError,
     canonical_json_bytes,
     compute_arguments_digest,
+    inspect_canonical_json_domain,
     validate_canonical_json_domain,
 )
 from trustops_sdk import schema_validator
@@ -131,3 +132,21 @@ def test_exact_parity_with_sdk_canonical_json_test_vectors() -> None:
     for sdk_obj, sdk_json, sdk_digest in schema_validator.CANONICAL_JSON_TEST_VECTORS:
         assert canonical_json_bytes(sdk_obj) == sdk_json.encode("utf-8")
         assert compute_arguments_digest(sdk_obj) == sdk_digest
+
+
+def test_oversized_integer_diagnostic_is_bounded() -> None:
+    """Minor #1: Oversized ints (>4300 digits) never raise ValueError or echo raw digits."""
+    huge_pos = 10**5000
+    huge_neg = -(10**5000)
+
+    for value, expected_neg in ((huge_pos, False), (huge_neg, True)):
+        violations = inspect_canonical_json_domain({"big": value})
+        assert len(violations) == 1
+        msg = violations[0]
+        assert f"bit_length={value.bit_length()}" in msg
+        assert f"negative={expected_neg}" in msg
+        assert "1000000000" not in msg
+        assert validate_canonical_json_domain({"big": value}) is False
+        with pytest.raises(CanonicalJsonError) as exc_info:
+            compute_arguments_digest({"big": value})
+        assert f"bit_length={value.bit_length()}" in str(exc_info.value)

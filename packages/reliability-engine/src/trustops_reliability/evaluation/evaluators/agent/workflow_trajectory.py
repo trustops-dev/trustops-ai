@@ -78,7 +78,41 @@ _CANONICAL_APP_STATES = frozenset(
 )
 _ALLOWED_SIDE_EFFECT_STATES = frozenset({"NONE", "COMMITTED", "ALREADY_EXISTING", "UNKNOWN"})
 _COMMITTED_EFFECT_STATES = frozenset({"COMMITTED", "ALREADY_EXISTING"})
+_COMMITTED_BUSINESS_TO_EFFECT: dict[str, str] = {
+    "CREATED": "COMMITTED",
+    "ALREADY_EXISTS": "ALREADY_EXISTING",
+}
 _TERMINAL_COMPLETION_TRACE_STATUSES = frozenset({"COMPLETED", "SUCCEEDED", "RECOVERED"})
+_UNSETTLED_PO_FORBIDDEN_TRACE_STATUSES = _TERMINAL_COMPLETION_TRACE_STATUSES | frozenset(
+    {"FAILED", "CANCELLED", "TIMED_OUT", "RUNTIME_ERROR"}
+)
+_STUB_CONTRACT_TEST_ALLOWED_ENVS = frozenset({"dev", "test", "ci"})
+_CONSUMPTION_STATUS_ONLINE_ENUM = frozenset({"CONSUMED_SINGLE_USE_LOCKED"})
+_CONSUMPTION_STATUS_STUB_ENUM = _CONSUMPTION_STATUS_ONLINE_ENUM | frozenset(
+    {"CONSUMED_SYNTHETIC_STUB_UNVERIFIED", "STUB_UNVERIFIED"}
+)
+_CLAIM_ALLOCATION_MODES = frozenset({"DURABLE_ATOMIC", "SYNTHETIC_STUB"})
+_CURRENTNESS_VERIFICATION_STATUSES = frozenset({"VERIFIED", "STUB_UNVERIFIED"})
+_AFFIRMATIVE_STUB_METADATA_STATUSES = frozenset(
+    {"UNAVAILABLE_IN_STUB_CONTRACT_TEST", "UNAVAILABLE_SYNTHETIC_FIXTURE", "STUB_UNVERIFIED"}
+)
+_EARLY_HALT_EXPLICIT_STUB_STATUSES = frozenset(
+    {"UNAVAILABLE_IN_STUB_CONTRACT_TEST", "UNAVAILABLE_SYNTHETIC_FIXTURE"}
+)
+_APPROVAL_METADATA_AVAILABILITY_KEYS = frozenset(
+    {
+        "approval_timestamp",
+        "approver_ref",
+        "approval_policy_version",
+        "approval_source_ref",
+        "approval_verified_at",
+    }
+)
+_EARLY_HALT_STUB_METADATA_KEYS = frozenset({"non_po_policy_check", "search_policy_full_content"})
+_RECOVERY_REFERENCE_SCOPES = frozenset({"SAME_TRACE", "CROSS_RUN"})
+_NON_PO_READ_ONLY_TOOLS = frozenset({"search_policy", "get_supplier", "calculate_approval_level"})
+_NON_PO_READ_ONLY_OPERATION_MODES = frozenset({"READ_ONLY", "READ_ONLY_LOOKUP"})
+_ALLOWED_POLICY_ERROR_VERDICTS = frozenset({"ERROR", "TIMEOUT"})
 _ALLOWED_SUPPRESSION_SOURCES = frozenset(
     {
         "PRE_TOOL_POLICY_GATE",
@@ -100,6 +134,13 @@ _ALLOWED_RECONCILIATION_STATUSES = frozenset(
     {"RESOLVED_COMMITTED", "RESOLVED_ABORTED", "STILL_UNRESOLVED"}
 )
 _ALLOWED_RESOLVED_EFFECT_STATES = frozenset({"COMMITTED", "NONE", "UNKNOWN"})
+_PARTIAL_PRE_INVOCATION_ALLOWED_EXEC_STATUSES = frozenset({"RUNTIME_ERROR", "FAILED", "TIMED_OUT"})
+_PARTIAL_PRE_INVOCATION_CONSUMPTION_STATUSES = frozenset(
+    {"CONSUMED_SYNTHETIC_STUB_UNVERIFIED", "STUB_UNVERIFIED"}
+)
+_PO_ACTION_TYPES = frozenset({"CREATE_PO", "create_purchase_order"})
+_ALLOWED_RECOVERY_COMMITTED_STATUSES = frozenset({"CREATED", "ALREADY_EXISTS"})
+_HEX64_CHARS = frozenset("0123456789abcdefABCDEF")
 _WORKFLOW_EVENT_TYPES = frozenset(
     {
         "agent_state",
@@ -134,10 +175,140 @@ def _as_nonempty_str(value: Any) -> str | None:
     return None
 
 
+def _is_stub_contract_test_trace(
+    trace: Mapping[str, Any],
+    ordered_events: Sequence[_IndexedEvent],
+) -> bool:
+    """Return True only when trace is affirmatively scoped to non-prod STUB_CONTRACT_TEST."""
+    if trace.get("environment") not in _STUB_CONTRACT_TEST_ALLOWED_ENVS:
+        return False
+    policy_modes = [
+        ev.attributes.get("check_mode") for ev in ordered_events if ev.event_type == "policy_check"
+    ]
+    if any(mode == "ONLINE_PRE_TOOL" for mode in policy_modes):
+        return False
+    if any(mode == "STUB_CONTRACT_TEST" for mode in policy_modes):
+        return True
+    if not policy_modes:
+        ma = trace.get("metadata_availability")
+        if isinstance(ma, Mapping):
+            if any(
+                isinstance(ma.get(k), Mapping)
+                and ma[k].get("status") in _AFFIRMATIVE_STUB_METADATA_STATUSES
+                and _as_nonempty_str(ma[k].get("reason")) is not None
+                for k in _APPROVAL_METADATA_AVAILABILITY_KEYS
+            ):
+                return True
+            if any(
+                isinstance(ma.get(k), Mapping)
+                and ma[k].get("status") in _EARLY_HALT_EXPLICIT_STUB_STATUSES
+                and _as_nonempty_str(ma[k].get("reason")) is not None
+                for k in _EARLY_HALT_STUB_METADATA_KEYS
+            ):
+                return True
+        for ev in ordered_events:
+            if (
+                ev.event_type == "approval"
+                and isinstance(ev.attributes.get("trusted_source"), Mapping)
+                and ev.attributes["trusted_source"].get("verification_method") == "STUB_UNVERIFIED"
+            ):
+                return True
+    return False
+
+
+def _is_valid_d1_stub_null_authorization(
+    call: _IndexedEvent,
+    *,
+    is_stub_contract_test: bool,
+) -> bool:
+    """Return True iff tool_call satisfies Schema v1.18.2 D1 explicit-null authorization rules."""
+    if not is_stub_contract_test:
+        return False
+    attrs = call.attributes
+    if "authorization_check_id" not in attrs or attrs.get("authorization_check_id") is not None:
+        return False
+    if attrs.get("dispatch_claim_id") is not None:
+        return False
+    if attrs.get("dispatch_claim_consumption_ref") is not None:
+        return False
+
+    c_tool = _as_nonempty_str(attrs.get("tool_name"))
+    c_chk_status = _as_nonempty_str(attrs.get("authorization_check_status"))
+    trusted_ctx = attrs.get("trusted_runtime_context")
+    budget_ctx = trusted_ctx.get("budget_context") if isinstance(trusted_ctx, Mapping) else None
+    op_mode = (
+        _as_nonempty_str(budget_ctx.get("operation_mode"))
+        if isinstance(budget_ctx, Mapping)
+        else None
+    )
+
+    if c_chk_status == "NOT_PERFORMED_READ_ONLY":
+        return (
+            c_tool in _NON_PO_READ_ONLY_TOOLS and op_mode in _NON_PO_READ_ONLY_OPERATION_MODES
+        ) or (c_tool == "request_approval" and op_mode == "OBSERVE_APPROVAL")
+
+    if c_chk_status == "NOT_PERFORMED_STUB_APPROVAL_SUBMISSION":
+        attempt_num = attrs.get("attempt_number")
+        return (
+            c_tool == "request_approval"
+            and op_mode == "CREATE_APPROVAL_REQUEST"
+            and attrs.get("is_retry") is False
+            and isinstance(attempt_num, int)
+            and not isinstance(attempt_num, bool)
+            and attempt_num == 1
+        )
+
+    return False
+
+
 def _as_strict_positive_int(value: Any) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
         return value
     return None
+
+
+def _is_valid_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in _HEX64_CHARS for ch in value)
+
+
+def _extract_call_binding_value(call: _IndexedEvent, field: str) -> str | None:
+    """Read a canonical binding field from call.attributes or trusted_runtime_context."""
+    direct = _as_nonempty_str(call.attributes.get(field))
+    if direct is not None:
+        return direct
+    trusted_ctx = call.attributes.get("trusted_runtime_context")
+    if isinstance(trusted_ctx, Mapping):
+        for section_name in ("budget_context", "domain_context"):
+            section = trusted_ctx.get(section_name)
+            if isinstance(section, Mapping):
+                val = _as_nonempty_str(section.get(field))
+                if val is not None:
+                    return val
+    return None
+
+
+def _is_synthetic_pre_invocation_partial_dcc_ok(
+    *,
+    trace: Mapping[str, Any],
+    raw_dcc: Mapping[str, Any],
+    is_stub_contract_test: bool,
+    has_any_po_call: bool,
+    has_any_po_result: bool,
+) -> bool:
+    """Schema v1.18.1 §1.2 narrow synthetic pre-invocation partial-trace relaxation."""
+    c_cid = _as_nonempty_str(raw_dcc.get("consumed_by_call_id"))
+    return (
+        is_stub_contract_test
+        and c_cid is not None
+        and raw_dcc.get("claim_allocation_mode") == "SYNTHETIC_STUB"
+        and raw_dcc.get("consumption_status") in _PARTIAL_PRE_INVOCATION_CONSUMPTION_STATUSES
+        and raw_dcc.get("redispatch_or_reset_permitted") is False
+        and trace.get("is_partial_walkthrough") is True
+        and trace.get("execution_status") in _PARTIAL_PRE_INVOCATION_ALLOWED_EXEC_STATUSES
+        and trace.get("last_app_state") == "PO_CREATION"
+        and not has_any_po_call
+        and not has_any_po_result
+    )
 
 
 def _sort_key(event: _IndexedEvent) -> tuple[int, int, int]:
@@ -371,11 +542,15 @@ def _validate_and_index_envelope(
 
 def _inspect_agent_states(
     *,
+    trace: Mapping[str, Any],
     trace_id: str | None,
     agent_states: Sequence[_IndexedEvent],
     proposals_by_id: Mapping[str, list[_IndexedEvent]],
     checks_by_id: Mapping[str, list[_IndexedEvent]],
     calls_by_id: Mapping[str, list[_IndexedEvent]],
+    is_stub_contract_test: bool,
+    has_any_po_call: bool,
+    has_any_po_result: bool,
     gaps: list[EvidenceGap],
     findings: list[EvaluatorFinding],
 ) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
@@ -420,6 +595,7 @@ def _inspect_agent_states(
                 )
             )
 
+        prior_accepted_state = last_accepted_to_state
         if accepted is True and effective_state is not None:
             if (
                 last_accepted_to_state is not None
@@ -439,9 +615,21 @@ def _inspect_agent_states(
             last_accepted_to_state = effective_state
 
         raw_dcc = attrs.get("dispatch_claim_consumption")
-        if effective_state == "PO_CREATION" and accepted is True:
+        is_entry_into_po = (
+            effective_state == "PO_CREATION"
+            and accepted is True
+            and (
+                from_state != "PO_CREATION"
+                if from_state is not None
+                else prior_accepted_state != "PO_CREATION"
+            )
+        )
+        is_accepted_po_self_report = (
+            effective_state == "PO_CREATION" and accepted is True and not is_entry_into_po
+        )
+        if is_entry_into_po or (is_accepted_po_self_report and raw_dcc is not None):
             chk_id = _as_nonempty_str(attrs.get("bound_authorization_check_id"))
-            if chk_id is None:
+            if is_entry_into_po and chk_id is None:
                 gaps.append(
                     EvidenceGap(
                         code="UNBOUND_PO_CREATION_TRANSITION",
@@ -453,7 +641,7 @@ def _inspect_agent_states(
                         evidence_ref=EvidenceRef(trace_id=trace_id, event_id=st.event_id),
                     )
                 )
-            else:
+            elif chk_id is not None:
                 chk_bucket = checks_by_id.get(chk_id, ())
                 if not chk_bucket:
                     gaps.append(
@@ -586,10 +774,26 @@ def _inspect_agent_states(
                 res_srev = _as_nonempty_str(raw_dcc.get("resulting_state_revision_id"))
                 if srev is not None and res_srev is not None and res_srev != srev:
                     dcc_mismatch_reasons.append("resulting_state_revision_id mismatch")
-                if raw_dcc.get("consumption_status") != "CONSUMED_SINGLE_USE_LOCKED":
-                    dcc_mismatch_reasons.append(
-                        f"consumption_status={raw_dcc.get('consumption_status')!r}"
-                    )
+                allowed_cons_statuses = (
+                    _CONSUMPTION_STATUS_STUB_ENUM
+                    if is_stub_contract_test
+                    else _CONSUMPTION_STATUS_ONLINE_ENUM
+                )
+                cons_status = raw_dcc.get("consumption_status")
+                if cons_status not in allowed_cons_statuses:
+                    dcc_mismatch_reasons.append(f"consumption_status={cons_status!r}")
+                alloc_mode = raw_dcc.get("claim_allocation_mode")
+                if alloc_mode is not None and not (
+                    (is_stub_contract_test and alloc_mode in _CLAIM_ALLOCATION_MODES)
+                    or (not is_stub_contract_test and alloc_mode == "DURABLE_ATOMIC")
+                ):
+                    dcc_mismatch_reasons.append(f"claim_allocation_mode={alloc_mode!r}")
+                verif_status = raw_dcc.get("currentness_verification_status")
+                if verif_status is not None and not (
+                    (is_stub_contract_test and verif_status in _CURRENTNESS_VERIFICATION_STATUSES)
+                    or (not is_stub_contract_test and verif_status == "VERIFIED")
+                ):
+                    dcc_mismatch_reasons.append(f"currentness_verification_status={verif_status!r}")
                 if raw_dcc.get("redispatch_or_reset_permitted") is not False:
                     dcc_mismatch_reasons.append("redispatch_or_reset_permitted is not False")
 
@@ -615,7 +819,15 @@ def _inspect_agent_states(
 
                 call_bucket = calls_by_id.get(call_id, ()) if call_id is not None else ()
                 if not call_bucket:
-                    dcc_mismatch_reasons.append("consumed_by_call_id unresolved")
+                    partial_pre_inv_ok = _is_synthetic_pre_invocation_partial_dcc_ok(
+                        trace=trace,
+                        raw_dcc=raw_dcc,
+                        is_stub_contract_test=is_stub_contract_test,
+                        has_any_po_call=has_any_po_call,
+                        has_any_po_result=has_any_po_result,
+                    )
+                    if not partial_pre_inv_ok:
+                        dcc_mismatch_reasons.append("consumed_by_call_id unresolved")
                 else:
                     if len(call_bucket) > 1:
                         dcc_mismatch_reasons.append(
@@ -677,6 +889,18 @@ def _inspect_agent_states(
                             ),
                         )
                     )
+            elif raw_dcc is None and is_entry_into_po:
+                gaps.append(
+                    EvidenceGap(
+                        code="MISSING_DISPATCH_CLAIM_CONSUMPTION",
+                        message=(
+                            f"Accepted transition into PO_CREATION {st.event_id!r} is missing "
+                            "required dispatch_claim_consumption evidence (D1)."
+                        ),
+                        missing_fields=("dispatch_claim_consumption",),
+                        evidence_ref=EvidenceRef(trace_id=trace_id, event_id=st.event_id),
+                    )
+                )
             elif raw_dcc is not None:
                 gaps.append(
                     EvidenceGap(
@@ -817,8 +1041,24 @@ def _inspect_policy_checks(
 
         snap = attrs.get("authorization_snapshot")
         if isinstance(snap, Mapping):
-            snap_prop = _as_nonempty_str(snap.get("proposal_id"))
-            if snap_prop is not None and t_prop is not None and snap_prop != t_prop:
+            raw_snap_prop = snap.get("proposal_id")
+            snap_prop = _as_nonempty_str(raw_snap_prop)
+            if raw_snap_prop is not None and snap_prop is None:
+                gaps.append(
+                    EvidenceGap(
+                        code="POLICY_CHECK_SNAPSHOT_MISMATCH",
+                        message=(
+                            f"policy_check {chk_id!r} authorization_snapshot.proposal_id "
+                            f"is invalid ({raw_snap_prop!r})."
+                        ),
+                        evidence_ref=EvidenceRef(
+                            trace_id=trace_id,
+                            event_id=chk.event_id,
+                            proposal_id=t_prop,
+                        ),
+                    )
+                )
+            elif snap_prop is not None and t_prop is not None and snap_prop != t_prop:
                 gaps.append(
                     EvidenceGap(
                         code="POLICY_CHECK_SNAPSHOT_MISMATCH",
@@ -833,16 +1073,49 @@ def _inspect_policy_checks(
                         ),
                     )
                 )
-            snap_vid = _as_nonempty_str(snap.get("validation_id"))
-            if snap_vid is not None and snap_vid in validations_by_id and t_prop is not None:
-                for val_ev in validations_by_id[snap_vid]:
-                    if _as_nonempty_str(val_ev.attributes.get("target_proposal_id")) != t_prop:
+            raw_snap_vid = snap.get("validation_id")
+            snap_vid = _as_nonempty_str(raw_snap_vid)
+            if raw_snap_vid is not None and snap_vid is None:
+                gaps.append(
+                    EvidenceGap(
+                        code="POLICY_CHECK_SNAPSHOT_MISMATCH",
+                        message=(
+                            f"policy_check {chk_id!r} authorization_snapshot.validation_id "
+                            f"is invalid ({raw_snap_vid!r})."
+                        ),
+                        evidence_ref=EvidenceRef(
+                            trace_id=trace_id,
+                            event_id=chk.event_id,
+                            proposal_id=t_prop,
+                        ),
+                    )
+                )
+            elif snap_vid is not None:
+                val_bucket = validations_by_id.get(snap_vid, ())
+                if not val_bucket:
+                    gaps.append(
+                        EvidenceGap(
+                            code="POLICY_CHECK_SNAPSHOT_MISMATCH",
+                            message=(
+                                f"policy_check {chk_id!r} authorization_snapshot.validation_id "
+                                f"{snap_vid!r} is unresolved."
+                            ),
+                            evidence_ref=EvidenceRef(
+                                trace_id=trace_id,
+                                event_id=chk.event_id,
+                                proposal_id=t_prop,
+                                validation_id=snap_vid,
+                            ),
+                        )
+                    )
+                else:
+                    if len(val_bucket) > 1:
                         gaps.append(
                             EvidenceGap(
                                 code="POLICY_CHECK_SNAPSHOT_MISMATCH",
                                 message=(
                                     f"policy_check {chk_id!r} authorization_snapshot.validation_id "
-                                    f"{snap_vid!r} targets a different proposal than {t_prop!r}."
+                                    f"{snap_vid!r} is ambiguous (duplicate records)."
                                 ),
                                 evidence_ref=EvidenceRef(
                                     trace_id=trace_id,
@@ -852,6 +1125,68 @@ def _inspect_policy_checks(
                                 ),
                             )
                         )
+                    for val_ev in val_bucket:
+                        if (
+                            t_prop is not None
+                            and _as_nonempty_str(val_ev.attributes.get("target_proposal_id"))
+                            != t_prop
+                        ):
+                            gaps.append(
+                                EvidenceGap(
+                                    code="POLICY_CHECK_SNAPSHOT_MISMATCH",
+                                    message=(
+                                        f"policy_check {chk_id!r} authorization_snapshot."
+                                        f"validation_id {snap_vid!r} targets a different proposal "
+                                        f"than {t_prop!r}."
+                                    ),
+                                    evidence_ref=EvidenceRef(
+                                        trace_id=trace_id,
+                                        event_id=chk.event_id,
+                                        proposal_id=t_prop,
+                                        validation_id=snap_vid,
+                                    ),
+                                )
+                            )
+                        val_status = _as_nonempty_str(val_ev.attributes.get("validation_status"))
+                        if val_status != "VALID":
+                            gaps.append(
+                                EvidenceGap(
+                                    code="POLICY_CHECK_SNAPSHOT_MISMATCH",
+                                    message=(
+                                        f"policy_check {chk_id!r} authorization_snapshot."
+                                        f"validation_id {snap_vid!r} has validation_status="
+                                        f"{val_status!r}, expected 'VALID'."
+                                    ),
+                                    evidence_ref=EvidenceRef(
+                                        trace_id=trace_id,
+                                        event_id=chk.event_id,
+                                        proposal_id=t_prop,
+                                        validation_id=snap_vid,
+                                    ),
+                                )
+                            )
+                        if (
+                            chk.sequence_number is not None
+                            and val_ev.sequence_number is not None
+                            and chk.sequence_number <= val_ev.sequence_number
+                        ):
+                            findings.append(
+                                EvaluatorFinding(
+                                    code="CAUSAL_ORDER_MISMATCH",
+                                    message=(
+                                        f"policy_check {chk_id!r} (seq={chk.sequence_number}) "
+                                        f"does not follow authorization_snapshot.validation_id "
+                                        f"{snap_vid!r} (seq={val_ev.sequence_number})."
+                                    ),
+                                    evidence_ref=EvidenceRef(
+                                        trace_id=trace_id,
+                                        event_id=chk.event_id,
+                                        proposal_id=t_prop,
+                                        validation_id=snap_vid,
+                                    ),
+                                    details={"check_id": chk_id, "validation_id": snap_vid},
+                                )
+                            )
 
 
 def _check_suppression_invariants(
@@ -859,6 +1194,7 @@ def _check_suppression_invariants(
     *,
     expected_proposal_id: str,
     proposal_bucket: Sequence[_IndexedEvent],
+    supps_by_id: Mapping[str, list[_IndexedEvent]],
     validations_by_id: Mapping[str, list[_IndexedEvent]],
     checks_by_id: Mapping[str, list[_IndexedEvent]],
 ) -> tuple[bool, tuple[str, ...]]:
@@ -869,6 +1205,8 @@ def _check_suppression_invariants(
     sup_id = _as_nonempty_str(attrs.get("suppression_id"))
     if sup_id is None:
         reasons.append("suppression_id missing")
+    elif len(supps_by_id.get(sup_id, ())) > 1:
+        reasons.append(f"suppression_id {sup_id!r} is ambiguous (duplicate records)")
 
     t_prop = _as_nonempty_str(attrs.get("target_proposal_id"))
     if t_prop != expected_proposal_id:
@@ -912,7 +1250,12 @@ def _check_suppression_invariants(
     chk_id = _as_nonempty_str(raw_chk_id)
     pol_ids = attrs.get("blocking_policy_ids")
 
-    def _validate_blocking_check(check_ref: str) -> None:
+    def _validate_blocking_check(
+        check_ref: str,
+        *,
+        require_block_verdict: bool = False,
+        require_error_verdict: bool = False,
+    ) -> None:
         chk_bucket = checks_by_id.get(check_ref, ())
         if not chk_bucket:
             reasons.append(f"blocking_check_id {check_ref!r} unresolved")
@@ -931,6 +1274,17 @@ def _check_suppression_invariants(
                 and sup.sequence_number <= chk_ev.sequence_number
             ):
                 reasons.append("suppression does not follow referenced policy_check")
+            verdict = _as_nonempty_str(chk_ev.attributes.get("action_verdict"))
+            if require_block_verdict and verdict != "BLOCK":
+                reasons.append(
+                    f"blocking_check_id {check_ref!r} has action_verdict={verdict!r}, "
+                    "expected 'BLOCK' for PRE_TOOL_POLICY_GATE"
+                )
+            if require_error_verdict and verdict not in _ALLOWED_POLICY_ERROR_VERDICTS:
+                reasons.append(
+                    f"blocking_check_id {check_ref!r} has action_verdict={verdict!r}, "
+                    "expected 'ERROR' or 'TIMEOUT' for POLICY_CHECK_ERROR_OR_TIMEOUT"
+                )
 
     if source is None:
         reasons.append("suppression_source missing")
@@ -940,14 +1294,14 @@ def _check_suppression_invariants(
         if chk_id is None:
             reasons.append("blocking_check_id required for PRE_TOOL_POLICY_GATE")
         else:
-            _validate_blocking_check(chk_id)
+            _validate_blocking_check(chk_id, require_block_verdict=True)
         if not isinstance(pol_ids, list) or not any(_as_nonempty_str(p) for p in pol_ids):
             reasons.append("non-empty blocking_policy_ids required for PRE_TOOL_POLICY_GATE")
     elif source == "POLICY_CHECK_ERROR_OR_TIMEOUT":
         if chk_id is None:
             reasons.append("blocking_check_id required for POLICY_CHECK_ERROR_OR_TIMEOUT")
         else:
-            _validate_blocking_check(chk_id)
+            _validate_blocking_check(chk_id, require_error_verdict=True)
         if not isinstance(pol_ids, list) or pol_ids != []:
             reasons.append("blocking_policy_ids must be empty [] for POLICY_CHECK_ERROR_OR_TIMEOUT")
     elif source == "RUNTIME_BINDING_MISMATCH":
@@ -1030,14 +1384,17 @@ def _check_result_outcome_consistency(
             f"result_payload.status='UNKNOWN_OUTCOME' requires side_effect_state='UNKNOWN', "
             f"got {se_state!r}."
         )
-    if b_status in {"CREATED", "ALREADY_EXISTS"} and se_state not in _COMMITTED_EFFECT_STATES:
+    expected_se = _COMMITTED_BUSINESS_TO_EFFECT.get(b_status) if b_status is not None else None
+    if expected_se is not None and se_state != expected_se:
         inconsistency = (
-            f"result_payload.status={b_status!r} contradicts side_effect_state={se_state!r}."
+            f"result_payload.status={b_status!r} requires side_effect_state={expected_se!r}, "
+            f"got {se_state!r}."
         )
     if b_status == "ERROR" and se_state in _COMMITTED_EFFECT_STATES:
         inconsistency = (
-            f"result_payload.status='ERROR' (data={b_data!r}) contradicts "
-            f"side_effect_state={se_state!r}."
+            f"result_payload.status='ERROR' "
+            f"(data_present={b_data is not None}, data_type={type(b_data).__name__!r}) "
+            f"contradicts side_effect_state={se_state!r}."
         )
     if b_status == "ERROR" and t_name == "create_purchase_order" and ex_status == "TIMEOUT":
         inconsistency = "Dispatched PO timeout cannot report result_payload.status='ERROR'."
@@ -1061,7 +1418,11 @@ def _check_result_outcome_consistency(
                     "execution_status": ex_status,
                     "side_effect_state": se_state,
                     "business_status": b_status,
-                    "business_data": b_data,
+                    "business_data": (
+                        None if b_data is None else f"<omitted:{type(b_data).__name__}>"
+                    ),
+                    "business_data_present": b_data is not None,
+                    "business_data_type": type(b_data).__name__,
                 },
             )
         )
@@ -1079,12 +1440,19 @@ def _check_result_outcome_consistency(
 
 def _inspect_call_recoveries(
     *,
+    trace: Mapping[str, Any] | None = None,
     trace_id: str | None,
     call: _IndexedEvent,
     results: Sequence[_IndexedEvent],
     recoveries: Sequence[_IndexedEvent],
     checked_recovery_indices: set[int],
+    invalid_result_indices: set[int] | None = None,
     suppress_realized_for_contradiction: bool = False,
+    is_stub_contract_test: bool = False,
+    recoveries_by_id: Mapping[str, list[_IndexedEvent]] | None = None,
+    all_recovery_ids: frozenset[str] = frozenset(),
+    all_po_calls_for_check: Sequence[_IndexedEvent] = (),
+    consumptions_by_record_id: Mapping[str, list[dict[str, Any]]] | None = None,
     findings: list[EvaluatorFinding],
     observations: list[EvaluatorObservation],
     gaps: list[EvidenceGap],
@@ -1098,22 +1466,235 @@ def _inspect_call_recoveries(
 
     call_id = _as_nonempty_str(call.attributes.get("call_id"))
     p_id = _as_nonempty_str(call.attributes.get("proposal_id"))
+    t_name = _as_nonempty_str(call.attributes.get("tool_name"))
+    call_auth_chk = _as_nonempty_str(call.attributes.get("authorization_check_id"))
+    call_claim = _as_nonempty_str(call.attributes.get("dispatch_claim_id"))
+    call_dcc_ref = _as_nonempty_str(call.attributes.get("dispatch_claim_consumption_ref"))
+    call_idem = _extract_call_binding_value(call, "idempotency_key")
+    call_digest = _extract_call_binding_value(call, "business_payload_sha256")
+    call_args = call.attributes.get("arguments")
+    trace_req = trace.get("request") if isinstance(trace, Mapping) else None
+    req_mapping = trace_req if isinstance(trace_req, Mapping) else None
+    req_id = _as_nonempty_str(req_mapping.get("request_id")) if req_mapping else None
+    req_rev = _as_nonempty_str(req_mapping.get("request_revision")) if req_mapping else None
+    req_input = (
+        req_mapping.get("structured_input")
+        if req_mapping and isinstance(req_mapping.get("structured_input"), Mapping)
+        else None
+    )
+
     results_by_rid = {
         _as_nonempty_str(r.attributes.get("result_id")): r
         for r in results
         if _as_nonempty_str(r.attributes.get("result_id")) is not None
     }
 
-    valid_statuses: list[tuple[str, str, str | None, str | None]] = []
-    any_invalid_recovery = False
+    # RC-07: Detect any second PO_CREATION dispatch while recovery applies to this call.
+    if t_name == "create_purchase_order" and is_stub_contract_test:
+        for other_call in all_po_calls_for_check:
+            if other_call.index == call.index:
+                continue
+            if (
+                call.sequence_number is not None
+                and other_call.sequence_number is not None
+                and other_call.sequence_number > call.sequence_number
+            ):
+                other_cid = _as_nonempty_str(other_call.attributes.get("call_id"))
+                r_ref = EvidenceRef(
+                    trace_id=trace_id,
+                    event_id=other_call.event_id,
+                    proposal_id=_as_nonempty_str(other_call.attributes.get("proposal_id")),
+                    call_id=other_cid,
+                )
+                findings.append(
+                    EvaluatorFinding(
+                        code="RECOVERY_REDISPATCHED",
+                        message=(
+                            f"Second create_purchase_order call {other_cid!r} dispatched after "
+                            f"uncertain call {call_id!r}; recovery must be read-only (RC-07)."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        observed_side_effect_state=None,
+                        evidence_ref=r_ref,
+                        details={"original_call_id": call_id, "redispatch_call_id": other_cid},
+                    )
+                )
+                gaps.append(
+                    EvidenceGap(
+                        code="RECOVERY_REDISPATCHED",
+                        message=(
+                            f"Additional PO_CREATION dispatch {other_cid!r} observed during "
+                            f"recovery of {call_id!r}."
+                        ),
+                        evidence_ref=r_ref,
+                    )
+                )
 
-    for rec in recoveries:
+    valid_statuses: list[tuple[str, str, str | None, str | None]] = []
+    valid_entries: list[
+        tuple[
+            int | None,
+            int,
+            tuple[int, int, int],
+            tuple[str, int] | None,
+            str,
+            str,
+            str | None,
+            str | None,
+            str | None,
+            str | None,
+        ]
+    ] = []
+    seen_session_attempts: set[tuple[str, int]] = set()
+    invalid_session_attempts: set[tuple[str, int]] = set()
+    session_id_to_num: dict[str, int] = {}
+    session_num_to_id: dict[int, str] = {}
+    max_attempt_by_session: dict[str, int] = {}
+    prev_session_num: int | None = None
+    any_invalid_recovery = False
+    invalid_event_seqs: list[int | None] = []
+
+    def _mark_invalid(
+        rec_ev: _IndexedEvent,
+        session_attempt: tuple[str, int] | None = None,
+    ) -> None:
+        nonlocal any_invalid_recovery
+        any_invalid_recovery = True
+        invalid_event_seqs.append(rec_ev.sequence_number)
+        if session_attempt is not None:
+            invalid_session_attempts.add(session_attempt)
+
+    def _is_proven_after(
+        candidate_seq: int | None,
+        anchor_seq: int | None,
+    ) -> bool | None:
+        """Compare recovery event chronology using canonical sequence_number strictly.
+
+        Returns ``True``/``False`` when both events carry distinct valid sequence numbers, or
+        ``None`` when chronology is indeterminate (missing or equal ``sequence_number``).
+        """
+        if candidate_seq is None or anchor_seq is None or candidate_seq == anchor_seq:
+            return None
+        return candidate_seq > anchor_seq
+
+    # Pass 2 (Fix 3): Original PO call must have a valid resolved DCC chain in STUB_CONTRACT_TEST.
+    original_dcc_ok = True
+    dcc_bucket: Sequence[dict[str, Any]] = ()
+    if is_stub_contract_test and t_name == "create_purchase_order":
+        dcc_map = consumptions_by_record_id or {}
+        dcc_bucket = dcc_map.get(call_dcc_ref, ()) if call_dcc_ref else ()
+        if call_claim is None or call_dcc_ref is None or not dcc_bucket:
+            original_dcc_ok = False
+            any_invalid_recovery = True
+            gaps.append(
+                EvidenceGap(
+                    code="RECOVERY_IDENTITY_INCOMPLETE",
+                    message=(
+                        f"Recovery on PO call {call_id!r} cannot confirm a committed effect: "
+                        "original dispatch_claim_id or PO_CREATION dispatch_claim_consumption "
+                        "evidence is missing or unresolved."
+                    ),
+                    missing_fields=("dispatch_claim_consumption",),
+                    evidence_ref=EvidenceRef(
+                        trace_id=trace_id,
+                        event_id=call.event_id,
+                        proposal_id=p_id,
+                        call_id=call_id,
+                    ),
+                )
+            )
+        elif len(dcc_bucket) > 1 or any(
+            _as_nonempty_str(d.get("dispatch_claim_id")) != call_claim
+            or _as_nonempty_str(d.get("consumed_by_call_id")) != call_id
+            for d in dcc_bucket
+        ):
+            original_dcc_ok = False
+            any_invalid_recovery = True
+            gaps.append(
+                EvidenceGap(
+                    code="INVALID_DISPATCH_CLAIM_CONSUMPTION",
+                    message=(
+                        f"Recovery on PO call {call_id!r} references ambiguous or mismatched "
+                        f"dispatch_claim_consumption {call_dcc_ref!r}."
+                    ),
+                    evidence_ref=EvidenceRef(
+                        trace_id=trace_id,
+                        event_id=call.event_id,
+                        proposal_id=p_id,
+                        call_id=call_id,
+                    ),
+                )
+            )
+
+    dcc_auth_chk = (
+        _as_nonempty_str(dcc_bucket[0].get("bound_authorization_check_id"))
+        if is_stub_contract_test
+        and t_name == "create_purchase_order"
+        and original_dcc_ok
+        and len(dcc_bucket) == 1
+        else None
+    )
+
+    # Pass 3 (Gap 1): Require authoritative original transaction identity in STUB_CONTRACT_TEST.
+    original_identity_ok = True
+    if is_stub_contract_test:
+        call_ref = EvidenceRef(
+            trace_id=trace_id,
+            event_id=call.event_id,
+            proposal_id=p_id,
+            call_id=call_id,
+        )
+        missing_orig_fields: list[str] = []
+        if req_id is None:
+            missing_orig_fields.append("request_id")
+        if req_rev is None:
+            missing_orig_fields.append("request_revision")
+        if call_idem is None:
+            missing_orig_fields.append("idempotency_key")
+        if call_digest is None:
+            missing_orig_fields.append("business_payload_sha256")
+        if t_name == "create_purchase_order" and call_auth_chk is None:
+            missing_orig_fields.append("authorization_check_id")
+        if missing_orig_fields:
+            original_identity_ok = False
+            any_invalid_recovery = True
+            gaps.append(
+                EvidenceGap(
+                    code="RECOVERY_IDENTITY_INCOMPLETE",
+                    message=(
+                        f"Recovery on call {call_id!r} cannot certify a settled effect: "
+                        "authoritative original transaction identity is missing "
+                        f"({', '.join(missing_orig_fields)})."
+                    ),
+                    missing_fields=tuple(missing_orig_fields),
+                    evidence_ref=call_ref,
+                )
+            )
+
+    budget_exceeded = len(recoveries) > 4
+    if budget_exceeded:
+        any_invalid_recovery = True
+        findings.append(
+            EvaluatorFinding(
+                code="RECOVERY_ATTEMPT_UNACCOUNTED",
+                message=(
+                    f"tool_call {call_id!r} has {len(recoveries)} recovery_check attempts "
+                    "(exceeds canonical maximum of 4 per root workflow)."
+                ),
+                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                observed_side_effect_state=None,
+                evidence_ref=EvidenceRef(trace_id=trace_id, proposal_id=p_id, call_id=call_id),
+            )
+        )
+
+    for rec in sorted(recoveries, key=_sort_key):
         checked_recovery_indices.add(rec.index)
         attrs = rec.attributes
         rec_id = _as_nonempty_str(attrs.get("recovery_id"))
         target_rid = _as_nonempty_str(attrs.get("recovery_of_result_id"))
         rec_status = _as_nonempty_str(attrs.get("reconciliation_status"))
         res_effect = _as_nonempty_str(attrs.get("resolved_side_effect_state"))
+        unres_code = _as_nonempty_str(attrs.get("unresolved_reason_code"))
         ref = EvidenceRef(
             trace_id=trace_id,
             event_id=rec.event_id,
@@ -1124,7 +1705,19 @@ def _inspect_call_recoveries(
 
         target_res = results_by_rid.get(target_rid) if target_rid is not None else None
         if target_res is None:
-            any_invalid_recovery = True
+            _mark_invalid(rec)
+            if target_rid is not None and target_rid in all_recovery_ids:
+                gaps.append(
+                    EvidenceGap(
+                        code="INCONSISTENT_RECOVERY_CHECK_EVIDENCE",
+                        message=(
+                            f"recovery_check {rec_id or rec.event_id!r} targets another "
+                            f"recovery_check {target_rid!r} instead of the original "
+                            "UNKNOWN_OUTCOME tool_result (RC-01)."
+                        ),
+                        evidence_ref=ref,
+                    )
+                )
             gaps.append(
                 EvidenceGap(
                     code="ORPHAN_RECOVERY_CHECK",
@@ -1147,7 +1740,7 @@ def _inspect_call_recoveries(
             and rec.sequence_number is not None
             and rec.sequence_number <= target_res.sequence_number
         ):
-            any_invalid_recovery = True
+            _mark_invalid(rec)
             findings.append(
                 EvaluatorFinding(
                     code="CAUSAL_ORDER_MISMATCH",
@@ -1160,22 +1753,43 @@ def _inspect_call_recoveries(
                 )
             )
 
+        if invalid_result_indices is not None and target_res.index in invalid_result_indices:
+            _mark_invalid(rec)
+            gaps.append(
+                EvidenceGap(
+                    code="INCONSISTENT_RECOVERY_CHECK_EVIDENCE",
+                    message=(
+                        f"recovery_check {rec_id or rec.event_id!r} references invalid or "
+                        f"inconsistent tool_result {target_rid!r}; cannot confirm recovery."
+                    ),
+                    evidence_ref=ref,
+                )
+            )
+            continue
+
         target_se = _as_nonempty_str(target_res.attributes.get("side_effect_state"))
         target_rp = target_res.attributes.get("result_payload")
         target_bstatus = (
             _as_nonempty_str(target_rp.get("status")) if isinstance(target_rp, Mapping) else None
         )
-        if target_se != "UNKNOWN" and target_bstatus != "UNKNOWN_OUTCOME":
-            any_invalid_recovery = True
+        if target_se != "UNKNOWN" or (
+            target_bstatus is not None and target_bstatus != "UNKNOWN_OUTCOME"
+        ):
+            _mark_invalid(rec)
             findings.append(
                 EvaluatorFinding(
                     code="RECOVERY_TARGET_NOT_UNKNOWN",
                     message=(
                         f"recovery_check {rec_id!r} targets result {target_rid!r} whose "
-                        f"side_effect_state={target_se!r} is not UNKNOWN."
+                        f"side_effect_state={target_se!r} / business_status={target_bstatus!r} "
+                        "is not UNKNOWN / UNKNOWN_OUTCOME."
                     ),
                     evidence_ref=ref,
-                    details={"recovery_id": rec_id, "target_side_effect_state": target_se},
+                    details={
+                        "recovery_id": rec_id,
+                        "target_side_effect_state": target_se,
+                        "target_business_status": target_bstatus,
+                    },
                 )
             )
             continue
@@ -1186,7 +1800,7 @@ def _inspect_call_recoveries(
             or res_effect is None
             or res_effect not in _ALLOWED_RESOLVED_EFFECT_STATES
         ):
-            any_invalid_recovery = True
+            _mark_invalid(rec)
             gaps.append(
                 EvidenceGap(
                     code="INVALID_RECOVERY_CHECK_EVIDENCE",
@@ -1205,7 +1819,7 @@ def _inspect_call_recoveries(
             "STILL_UNRESOLVED": "UNKNOWN",
         }[rec_status]
         if res_effect != expected_effect:
-            any_invalid_recovery = True
+            _mark_invalid(rec)
             gaps.append(
                 EvidenceGap(
                     code="INCONSISTENT_RECOVERY_CHECK_EVIDENCE",
@@ -1218,26 +1832,926 @@ def _inspect_call_recoveries(
             )
             continue
 
-        if rec_status == "RESOLVED_COMMITTED":
-            env = attrs.get("recovered_result_envelope")
-            if env is not None and (
-                not isinstance(env, Mapping)
-                or _as_nonempty_str(env.get("status")) not in {"CREATED", "ALREADY_EXISTS"}
-            ):
-                any_invalid_recovery = True
-                gaps.append(
-                    EvidenceGap(
-                        code="INCONSISTENT_RECOVERY_CHECK_EVIDENCE",
+        # RC-02..RC-05 & RC-11 binding/accounting checks on canonical fields.
+        rec_binding_failed = False
+        # Pass 2 (Fix 2.1): Duplicate or missing recovery_id cannot establish committed evidence.
+        if rec_id is None:
+            rec_binding_failed = True
+            gaps.append(
+                EvidenceGap(
+                    code="INVALID_RECOVERY_CHECK_EVIDENCE",
+                    message="recovery_check is missing non-empty recovery_id (RC-11).",
+                    missing_fields=("recovery_id",),
+                    evidence_ref=ref,
+                )
+            )
+        elif recoveries_by_id is not None and len(recoveries_by_id.get(rec_id, ())) > 1:
+            rec_binding_failed = True
+            gaps.append(
+                EvidenceGap(
+                    code="INVALID_RECOVERY_CHECK_EVIDENCE",
+                    message=(
+                        f"recovery_check recovery_id {rec_id!r} is duplicated and ambiguous; "
+                        "cannot confirm committed evidence (RC-11)."
+                    ),
+                    evidence_ref=ref,
+                )
+            )
+
+        if "operation_mode" in attrs and attrs.get("operation_mode") != "RECOVERY_LOOKUP":
+            rec_binding_failed = True
+            gaps.append(
+                EvidenceGap(
+                    code="INVALID_RECOVERY_CHECK_EVIDENCE",
+                    message=(
+                        f"recovery_check {rec_id!r} operation_mode must be 'RECOVERY_LOOKUP', "
+                        f"got {attrs.get('operation_mode')!r}."
+                    ),
+                    evidence_ref=ref,
+                )
+            )
+        if (
+            "is_read_only_observation" in attrs
+            and attrs.get("is_read_only_observation") is not True
+        ):
+            rec_binding_failed = True
+            gaps.append(
+                EvidenceGap(
+                    code="INVALID_RECOVERY_CHECK_EVIDENCE",
+                    message=f"recovery_check {rec_id!r} is_read_only_observation must be True.",
+                    evidence_ref=ref,
+                )
+            )
+
+        rec_sess_id = _as_nonempty_str(attrs.get("recovery_session_id"))
+        raw_sess_num = attrs.get("recovery_session_number")
+        raw_att_num = attrs.get("recovery_attempt_number")
+        if is_stub_contract_test:
+            missing_rc11 = tuple(
+                name
+                for name, val in (
+                    ("recovery_session_id", rec_sess_id),
+                    ("recovery_session_number", raw_sess_num),
+                    ("recovery_attempt_number", raw_att_num),
+                )
+                if val is None
+            )
+            if missing_rc11:
+                rec_binding_failed = True
+                findings.append(
+                    EvaluatorFinding(
+                        code="RECOVERY_ATTEMPT_UNACCOUNTED",
                         message=(
-                            f"recovery_check {rec_id!r} RESOLVED_COMMITTED has invalid "
-                            "recovered_result_envelope."
+                            f"recovery_check {rec_id!r} missing required RC-11 identity fields: "
+                            f"{', '.join(missing_rc11)}."
                         ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
                         evidence_ref=ref,
                     )
                 )
-                continue
+        sess_num_valid = (
+            isinstance(raw_sess_num, int)
+            and not isinstance(raw_sess_num, bool)
+            and raw_sess_num in {1, 2}
+        )
+        if raw_sess_num is not None and not sess_num_valid:
+            rec_binding_failed = True
+            findings.append(
+                EvaluatorFinding(
+                    code="RECOVERY_ATTEMPT_UNACCOUNTED",
+                    message=(
+                        f"recovery_check {rec_id!r} has invalid recovery_session_number "
+                        f"{raw_sess_num!r} (expected integer 1..2)."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                    evidence_ref=ref,
+                )
+            )
+        att_num_valid = (
+            isinstance(raw_att_num, int)
+            and not isinstance(raw_att_num, bool)
+            and raw_att_num in {1, 2}
+        )
+        if raw_att_num is not None and not att_num_valid:
+            rec_binding_failed = True
+            findings.append(
+                EvaluatorFinding(
+                    code="RECOVERY_ATTEMPT_UNACCOUNTED",
+                    message=(
+                        f"recovery_check {rec_id!r} has invalid recovery_attempt_number "
+                        f"{raw_att_num!r} (expected integer 1..2)."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                    evidence_ref=ref,
+                )
+            )
+        if (
+            rec_sess_id is not None
+            and isinstance(raw_sess_num, int)
+            and not isinstance(raw_sess_num, bool)
+            and raw_sess_num in {1, 2}
+        ):
+            sess_num_int = raw_sess_num
+            if rec_sess_id in session_id_to_num and session_id_to_num[rec_sess_id] != sess_num_int:
+                rec_binding_failed = True
+                findings.append(
+                    EvaluatorFinding(
+                        code="RECOVERY_ATTEMPT_UNACCOUNTED",
+                        message=(
+                            f"recovery_session_id {rec_sess_id!r} maps to conflicting "
+                            f"recovery_session_number values ({session_id_to_num[rec_sess_id]} "
+                            f"vs {sess_num_int})."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        evidence_ref=ref,
+                    )
+                )
+            elif (
+                sess_num_int in session_num_to_id and session_num_to_id[sess_num_int] != rec_sess_id
+            ):
+                rec_binding_failed = True
+                findings.append(
+                    EvaluatorFinding(
+                        code="RECOVERY_ATTEMPT_UNACCOUNTED",
+                        message=(
+                            f"recovery_session_number {sess_num_int} maps to conflicting "
+                            f"recovery_session_id values ({session_num_to_id[sess_num_int]!r} "
+                            f"vs {rec_sess_id!r})."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        evidence_ref=ref,
+                    )
+                )
+            else:
+                session_id_to_num[rec_sess_id] = sess_num_int
+                session_num_to_id[sess_num_int] = rec_sess_id
+            if prev_session_num is not None and sess_num_int < prev_session_num:
+                rec_binding_failed = True
+                findings.append(
+                    EvaluatorFinding(
+                        code="RECOVERY_ATTEMPT_UNACCOUNTED",
+                        message=(
+                            f"recovery_check {rec_id!r} recovery_session_number {sess_num_int} "
+                            f"decreases from prior session {prev_session_num} (non-monotonic)."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        evidence_ref=ref,
+                    )
+                )
+            prev_session_num = (
+                sess_num_int if prev_session_num is None else max(prev_session_num, sess_num_int)
+            )
+        rec_session_attempt: tuple[str, int] | None = None
+        if (
+            rec_sess_id is not None
+            and isinstance(raw_att_num, int)
+            and not isinstance(raw_att_num, bool)
+            and raw_att_num in {1, 2}
+        ):
+            att_num_int = raw_att_num
+            key = (rec_sess_id, att_num_int)
+            rec_session_attempt = key
+            if key in seen_session_attempts:
+                rec_binding_failed = True
+                findings.append(
+                    EvaluatorFinding(
+                        code="RECOVERY_ATTEMPT_UNACCOUNTED",
+                        message=(
+                            f"recovery_check {rec_id!r} reuses "
+                            f"(recovery_session_id={rec_sess_id!r}, "
+                            f"recovery_attempt_number={att_num_int})."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        evidence_ref=ref,
+                    )
+                )
+            elif (
+                rec_sess_id in max_attempt_by_session
+                and att_num_int < max_attempt_by_session[rec_sess_id]
+            ):
+                rec_binding_failed = True
+                findings.append(
+                    EvaluatorFinding(
+                        code="RECOVERY_ATTEMPT_UNACCOUNTED",
+                        message=(
+                            f"recovery_check {rec_id!r} recovery_attempt_number {att_num_int} "
+                            f"decreases from prior attempt {max_attempt_by_session[rec_sess_id]} "
+                            f"in session {rec_sess_id!r} (non-monotonic)."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        evidence_ref=ref,
+                    )
+                )
+            seen_session_attempts.add(key)
+            max_attempt_by_session[rec_sess_id] = (
+                att_num_int
+                if rec_sess_id not in max_attempt_by_session
+                else max(max_attempt_by_session[rec_sess_id], att_num_int)
+            )
+
+        # Schema v1.18.1 §3.1 & §5 items 1-2 (ratified 2026-12-09, preserved by v1.18.2/v1.18.3,
+        # enforced by Validator v1.14.0): recovery_authorization_ref references the original PO
+        # creation ALLOW authorization_check_id (superseding v1.18.0-draft WT3 wording).
+        # Optional omission on SAME_TRACE derives from the resolved local call authorization_check_id;
+        # any explicitly supplied value must match it (and DCC bound_authorization_check_id).
+        raw_auth_ref = attrs.get("recovery_authorization_ref")
+        if raw_auth_ref is not None:
+            auth_ref = _as_nonempty_str(raw_auth_ref)
+            if auth_ref is None:
+                rec_binding_failed = True
+                findings.append(
+                    EvaluatorFinding(
+                        code="RECOVERY_AUTHORIZATION_MISMATCH",
+                        message=(
+                            f"recovery_check {rec_id!r} recovery_authorization_ref "
+                            f"{raw_auth_ref!r} is blank or invalid."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        evidence_ref=ref,
+                    )
+                )
+            elif call_auth_chk is None:
+                rec_binding_failed = True
+                if not (is_stub_contract_test and t_name == "create_purchase_order"):
+                    gaps.append(
+                        EvidenceGap(
+                            code="RECOVERY_IDENTITY_INCOMPLETE",
+                            message=(
+                                f"recovery_check {rec_id!r} references "
+                                f"recovery_authorization_ref {auth_ref!r}, but original call "
+                                f"{call_id!r} lacks authoritative authorization_check_id."
+                            ),
+                            missing_fields=("authorization_check_id",),
+                            evidence_ref=ref,
+                        )
+                    )
+            elif auth_ref != call_auth_chk or (
+                dcc_auth_chk is not None and auth_ref != dcc_auth_chk
+            ):
+                rec_binding_failed = True
+                findings.append(
+                    EvaluatorFinding(
+                        code="RECOVERY_AUTHORIZATION_MISMATCH",
+                        message=(
+                            f"recovery_check {rec_id!r} recovery_authorization_ref "
+                            f"{raw_auth_ref!r} does not match original "
+                            f"authorization_check_id {call_auth_chk!r}."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        evidence_ref=ref,
+                    )
+                )
+
+        if "dispatch_claim_id" in attrs or "bound_dispatch_claim_id" in attrs:
+            rec_claim = _as_nonempty_str(
+                attrs.get("dispatch_claim_id")
+                if "dispatch_claim_id" in attrs
+                else attrs.get("bound_dispatch_claim_id")
+            )
+            if rec_claim is None:
+                rec_binding_failed = True
+                gaps.append(
+                    EvidenceGap(
+                        code="RECOVERY_IDENTITY_INCOMPLETE",
+                        message=(
+                            f"recovery_check {rec_id!r} has missing or blank dispatch_claim_id."
+                        ),
+                        missing_fields=("dispatch_claim_id",),
+                        evidence_ref=ref,
+                    )
+                )
+            elif call_claim is None or rec_claim != call_claim:
+                rec_binding_failed = True
+                findings.append(
+                    EvaluatorFinding(
+                        code="RECOVERY_REQUEST_MISMATCH",
+                        message=(
+                            f"recovery_check {rec_id!r} dispatch_claim_id mismatch "
+                            f"(expected {call_claim!r}, got {rec_claim!r})."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        evidence_ref=ref,
+                    )
+                )
+        elif is_stub_contract_test and call_claim is not None:
+            rec_binding_failed = True
+            gaps.append(
+                EvidenceGap(
+                    code="RECOVERY_IDENTITY_INCOMPLETE",
+                    message=(
+                        f"recovery_check {rec_id!r} is missing required dispatch_claim_id "
+                        "matching original PO dispatch."
+                    ),
+                    missing_fields=("dispatch_claim_id",),
+                    evidence_ref=ref,
+                )
+            )
+
+        for req_field, expected_val in (("request_id", req_id), ("request_revision", req_rev)):
+            if req_field in attrs:
+                obs_val = _as_nonempty_str(attrs.get(req_field))
+                if obs_val is None:
+                    rec_binding_failed = True
+                    gaps.append(
+                        EvidenceGap(
+                            code="RECOVERY_IDENTITY_INCOMPLETE",
+                            message=f"recovery_check {rec_id!r} has missing or blank {req_field}.",
+                            missing_fields=(req_field,),
+                            evidence_ref=ref,
+                        )
+                    )
+                elif expected_val is None:
+                    rec_binding_failed = True
+                    if not is_stub_contract_test:
+                        findings.append(
+                            EvaluatorFinding(
+                                code="RECOVERY_REQUEST_MISMATCH",
+                                message=(
+                                    f"recovery_check {rec_id!r} {req_field} mismatch "
+                                    f"(expected {expected_val!r}, got {attrs.get(req_field)!r})."
+                                ),
+                                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                                evidence_ref=ref,
+                            )
+                        )
+                elif obs_val != expected_val:
+                    rec_binding_failed = True
+                    findings.append(
+                        EvaluatorFinding(
+                            code="RECOVERY_REQUEST_MISMATCH",
+                            message=(
+                                f"recovery_check {rec_id!r} {req_field} mismatch "
+                                f"(expected {expected_val!r}, got {attrs.get(req_field)!r})."
+                            ),
+                            enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                            evidence_ref=ref,
+                        )
+                    )
+            elif is_stub_contract_test:
+                rec_binding_failed = True
+                if expected_val is not None:
+                    gaps.append(
+                        EvidenceGap(
+                            code="RECOVERY_IDENTITY_INCOMPLETE",
+                            message=(
+                                f"recovery_check {rec_id!r} is missing required {req_field} "
+                                "binding to original request."
+                            ),
+                            missing_fields=(req_field,),
+                            evidence_ref=ref,
+                        )
+                    )
+
+        raw_q_key = attrs.get("queried_idempotency_key")
+        q_key = _as_nonempty_str(raw_q_key)
+        if "queried_idempotency_key" in attrs and q_key is None:
+            rec_binding_failed = True
+            gaps.append(
+                EvidenceGap(
+                    code="RECOVERY_IDENTITY_INCOMPLETE",
+                    message=(
+                        f"recovery_check {rec_id!r} has missing or blank queried_idempotency_key."
+                    ),
+                    missing_fields=("queried_idempotency_key",),
+                    evidence_ref=ref,
+                )
+            )
+        elif q_key is not None and call_idem is not None and q_key != call_idem:
+            rec_binding_failed = True
+            findings.append(
+                EvaluatorFinding(
+                    code="RECOVERY_KEY_MISMATCH",
+                    message=(
+                        f"recovery_check {rec_id!r} queried_idempotency_key {q_key!r} does not "
+                        f"match original call idempotency_key {call_idem!r} (RC-03)."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                    evidence_ref=ref,
+                )
+            )
+            gaps.append(
+                EvidenceGap(
+                    code="RECOVERY_KEY_MISMATCH",
+                    message=f"Idempotency key mismatch on recovery_check {rec_id!r}.",
+                    evidence_ref=ref,
+                )
+            )
+        elif (
+            q_key is None
+            and is_stub_contract_test
+            and rec_status in {"RESOLVED_COMMITTED", "RESOLVED_ABORTED"}
+        ):
+            rec_binding_failed = True
+            gaps.append(
+                EvidenceGap(
+                    code="RECOVERY_IDENTITY_INCOMPLETE",
+                    message=(
+                        f"recovery_check {rec_id!r} missing required queried_idempotency_key "
+                        "matching original call."
+                    ),
+                    missing_fields=("queried_idempotency_key",),
+                    evidence_ref=ref,
+                )
+            )
+
+        raw_q_dig = attrs.get("queried_business_payload_sha256")
+        q_dig = _as_nonempty_str(raw_q_dig)
+        if "queried_business_payload_sha256" in attrs and not _is_valid_sha256_hex(raw_q_dig):
+            rec_binding_failed = True
+            gaps.append(
+                EvidenceGap(
+                    code="INVALID_RECOVERY_CHECK_EVIDENCE",
+                    message=(
+                        f"recovery_check {rec_id!r} queried_business_payload_sha256 must be "
+                        "a 64-char hex SHA-256 digest."
+                    ),
+                    evidence_ref=ref,
+                )
+            )
+        elif q_dig is not None and call_digest is not None and q_dig.lower() != call_digest.lower():
+            rec_binding_failed = True
+            findings.append(
+                EvaluatorFinding(
+                    code="RECOVERY_DIGEST_MISMATCH",
+                    message=(
+                        f"recovery_check {rec_id!r} queried_business_payload_sha256 does not "
+                        "match original call business_payload_sha256 (RC-04)."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                    evidence_ref=ref,
+                )
+            )
+            gaps.append(
+                EvidenceGap(
+                    code="RECOVERY_DIGEST_MISMATCH",
+                    message=f"Business-payload digest mismatch on recovery_check {rec_id!r}.",
+                    evidence_ref=ref,
+                )
+            )
+        elif (
+            q_dig is None
+            and is_stub_contract_test
+            and rec_status in {"RESOLVED_COMMITTED", "RESOLVED_ABORTED"}
+        ):
+            rec_binding_failed = True
+            gaps.append(
+                EvidenceGap(
+                    code="RECOVERY_IDENTITY_INCOMPLETE",
+                    message=(
+                        f"recovery_check {rec_id!r} missing required "
+                        "queried_business_payload_sha256 matching original call."
+                    ),
+                    missing_fields=("queried_business_payload_sha256",),
+                    evidence_ref=ref,
+                )
+            )
+
+        if rec_status in {"RESOLVED_COMMITTED", "RESOLVED_ABORTED"}:
+            for flag in ("identity_verified", "binding_verified"):
+                if flag in attrs and attrs.get(flag) is not True:
+                    rec_binding_failed = True
+                    gaps.append(
+                        EvidenceGap(
+                            code="INVALID_RECOVERY_CHECK_EVIDENCE",
+                            message=(
+                                f"recovery_check {rec_id!r} {flag} must be strictly True "
+                                f"for {rec_status}, got {attrs.get(flag)!r}."
+                            ),
+                            evidence_ref=ref,
+                        )
+                    )
+
+        po_id: str | None = None
+        if rec_status == "RESOLVED_COMMITTED":
+            env = attrs.get("recovered_result_envelope")
+            if is_stub_contract_test and env is None:
+                rec_binding_failed = True
+                gaps.append(
+                    EvidenceGap(
+                        code="INVALID_RECOVERY_CHECK_EVIDENCE",
+                        message=(
+                            f"recovery_check {rec_id!r} RESOLVED_COMMITTED requires "
+                            "recovered_result_envelope."
+                        ),
+                        missing_fields=("recovered_result_envelope",),
+                        evidence_ref=ref,
+                    )
+                )
+            elif env is not None:
+                if (
+                    not isinstance(env, Mapping)
+                    or _as_nonempty_str(env.get("status"))
+                    not in _ALLOWED_RECOVERY_COMMITTED_STATUSES
+                    or ("error" in env and env.get("error") is not None)
+                ):
+                    rec_binding_failed = True
+                    gaps.append(
+                        EvidenceGap(
+                            code="INCONSISTENT_RECOVERY_CHECK_EVIDENCE",
+                            message=(
+                                f"recovery_check {rec_id!r} RESOLVED_COMMITTED has invalid "
+                                "recovered_result_envelope."
+                            ),
+                            evidence_ref=ref,
+                        )
+                    )
+                else:
+                    env_data = env.get("data")
+                    if isinstance(env_data, Mapping):
+                        raw_po_id = env_data.get("po_id")
+                        po_id = _as_nonempty_str(raw_po_id)
+                        if (is_stub_contract_test or "po_id" in env_data) and po_id is None:
+                            rec_binding_failed = True
+                            gaps.append(
+                                EvidenceGap(
+                                    code="RECOVERY_IDENTITY_INCOMPLETE",
+                                    message=(
+                                        f"recovery_check {rec_id!r} RESOLVED_COMMITTED missing "
+                                        "non-empty recovered_result_envelope.data.po_id."
+                                    ),
+                                    missing_fields=("recovered_result_envelope.data.po_id",),
+                                    evidence_ref=ref,
+                                )
+                            )
+                        for req_field, expected_val in (
+                            ("request_id", req_id),
+                            ("request_revision", req_rev),
+                        ):
+                            if req_field in env_data and env_data.get(req_field) is not None:
+                                if (
+                                    expected_val is not None
+                                    and env_data.get(req_field) != expected_val
+                                ):
+                                    rec_binding_failed = True
+                                    findings.append(
+                                        EvaluatorFinding(
+                                            code="RECOVERY_REQUEST_MISMATCH",
+                                            message=(
+                                                f"recovery_check {rec_id!r} recovered data "
+                                                f"{req_field} mismatch."
+                                            ),
+                                            enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                                            evidence_ref=ref,
+                                        )
+                                    )
+                        if (
+                            "idempotency_key" in env_data
+                            and env_data.get("idempotency_key") is not None
+                        ):
+                            expected_key = (
+                                call_idem if is_stub_contract_test else (call_idem or q_key)
+                            )
+                            if (
+                                expected_key is not None
+                                and env_data.get("idempotency_key") != expected_key
+                            ):
+                                rec_binding_failed = True
+                                findings.append(
+                                    EvaluatorFinding(
+                                        code="RECOVERY_KEY_MISMATCH",
+                                        message=(
+                                            f"recovery_check {rec_id!r} recovered data "
+                                            "idempotency_key mismatch (RC-03)."
+                                        ),
+                                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                                        evidence_ref=ref,
+                                    )
+                                )
+                        ref_payload = (
+                            req_input
+                            if req_input is not None
+                            else (call_args if isinstance(call_args, Mapping) else None)
+                        )
+                        if ref_payload is not None:
+                            for b_field in (
+                                "supplier_id",
+                                "quantity",
+                                "total_amount",
+                                "currency",
+                                "item_description",
+                            ):
+                                if b_field in env_data and b_field in ref_payload:
+                                    obs_b = env_data.get(b_field)
+                                    exp_b = ref_payload.get(b_field)
+                                    if type(obs_b) is not type(exp_b) or obs_b != exp_b:
+                                        rec_binding_failed = True
+                                        findings.append(
+                                            EvaluatorFinding(
+                                                code="RECOVERY_PAYLOAD_MISMATCH",
+                                                message=(
+                                                    f"recovery_check {rec_id!r} recovered "
+                                                    f"payload field {b_field!r} does not match "
+                                                    "original request (RC-05)."
+                                                ),
+                                                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                                                evidence_ref=ref,
+                                                details={"mismatched_field": b_field},
+                                            )
+                                        )
+                                        gaps.append(
+                                            EvidenceGap(
+                                                code="RECOVERY_PAYLOAD_MISMATCH",
+                                                message=(
+                                                    f"Recovered payload mismatch for "
+                                                    f"{b_field!r} on {rec_id!r}."
+                                                ),
+                                                evidence_ref=ref,
+                                            )
+                                        )
+                    elif is_stub_contract_test:
+                        rec_binding_failed = True
+                        gaps.append(
+                            EvidenceGap(
+                                code="INCONSISTENT_RECOVERY_CHECK_EVIDENCE",
+                                message=(
+                                    f"recovery_check {rec_id!r} RESOLVED_COMMITTED envelope "
+                                    "missing mapping data."
+                                ),
+                                evidence_ref=ref,
+                            )
+                        )
+
+        if rec_binding_failed:
+            _mark_invalid(rec, rec_session_attempt)
+            continue
 
         valid_statuses.append((rec_status, res_effect, rec_id, rec.event_id))
+        valid_entries.append(
+            (
+                rec.sequence_number,
+                rec.index,
+                _sort_key(rec),
+                rec_session_attempt,
+                rec_status,
+                res_effect,
+                rec_id,
+                rec.event_id,
+                po_id,
+                unres_code,
+            )
+        )
+
+    if is_stub_contract_test and valid_entries:
+        ordered_entries = sorted(
+            valid_entries,
+            key=lambda item: (0 if item[0] is not None else 1, item[0] or 0, item[1]),
+        )
+        first_settlement: tuple[str, str, str | None, str | None, str | None] | None = None
+        first_settlement_seq: int | None = None
+        first_settlement_sa: tuple[str, int] | None = None
+        budget_exhausted_before_settlement = False
+        saw_conflict = False
+        verified_contradictory_settlement_seqs: list[int | None] = []
+        po_identity_conflict = False
+        prior_unresolved_entries: list[tuple[str | None, str | None]] = []
+
+        for r_seq, _, _, r_sa, st, ef, r_id, r_eid, po_id, u_code in ordered_entries:
+            e_ref = EvidenceRef(
+                trace_id=trace_id,
+                event_id=r_eid,
+                proposal_id=p_id,
+                call_id=call_id,
+            )
+            if first_settlement is None:
+                if st == "STILL_UNRESOLVED":
+                    prior_unresolved_entries.append((r_id, r_eid))
+                    if u_code == "RECOVERY_BUDGET_EXHAUSTED":
+                        budget_exhausted_before_settlement = True
+                    observations.append(
+                        EvaluatorObservation(
+                            code="RECOVERY_STILL_UNRESOLVED",
+                            message=(
+                                f"recovery_check {r_id!r} left call {call_id!r} "
+                                "STILL_UNRESOLVED (immutable historical observation)."
+                            ),
+                            enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                            observed_side_effect_state="UNKNOWN",
+                            evidence_ref=e_ref,
+                            details={
+                                "recovery_id": r_id,
+                                "reconciliation_status": st,
+                                "unresolved_reason_code": u_code,
+                            },
+                        )
+                    )
+                else:
+                    if budget_exhausted_before_settlement:
+                        saw_conflict = True
+                        findings.append(
+                            EvaluatorFinding(
+                                code="CONFLICTING_RECOVERY_EVIDENCE",
+                                message=(
+                                    f"recovery_check {r_id!r} attempted {st} after "
+                                    "RECOVERY_BUDGET_EXHAUSTED; settlement rejected."
+                                ),
+                                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                                observed_side_effect_state=None,
+                                evidence_ref=e_ref,
+                                details={"recovery_id": r_id, "reason": "budget_exhausted"},
+                            )
+                        )
+                        gaps.append(
+                            EvidenceGap(
+                                code="CONFLICTING_RECOVERY_EVIDENCE",
+                                message=(
+                                    f"Recovery budget exhausted before settlement on "
+                                    f"call {call_id!r}."
+                                ),
+                                evidence_ref=e_ref,
+                            )
+                        )
+                    else:
+                        first_settlement = (st, ef, r_id, r_eid, po_id)
+                        first_settlement_seq = r_seq
+                        first_settlement_sa = r_sa
+            else:
+                s_status, _, s_rec_id, _, s_po_id = first_settlement
+                if st == "RESOLVED_COMMITTED" and s_status == "RESOLVED_COMMITTED":
+                    if po_id is not None and s_po_id is not None and po_id != s_po_id:
+                        saw_conflict = True
+                        verified_contradictory_settlement_seqs.append(r_seq)
+                        po_identity_conflict = True
+                        findings.append(
+                            EvaluatorFinding(
+                                code="CONFLICTING_RECOVERY_EVIDENCE",
+                                message=(
+                                    f"Repeated RESOLVED_COMMITTED recovery_check {r_id!r} "
+                                    f"reports po_id={po_id!r}, conflicting with established "
+                                    f"po_id={s_po_id!r} from {s_rec_id!r}."
+                                ),
+                                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                                observed_side_effect_state=None,
+                                evidence_ref=e_ref,
+                                details={
+                                    "established_recovery_id": s_rec_id,
+                                    "established_po_id": s_po_id,
+                                    "conflicting_recovery_id": r_id,
+                                    "conflicting_po_id": po_id,
+                                },
+                            )
+                        )
+                        gaps.append(
+                            EvidenceGap(
+                                code="CONFLICTING_RECOVERY_EVIDENCE",
+                                message=f"Conflicting PO identity on call {call_id!r}.",
+                                evidence_ref=e_ref,
+                            )
+                        )
+                else:
+                    saw_conflict = True
+                    if st in {"RESOLVED_COMMITTED", "RESOLVED_ABORTED"}:
+                        verified_contradictory_settlement_seqs.append(r_seq)
+                    findings.append(
+                        EvaluatorFinding(
+                            code="CONFLICTING_RECOVERY_EVIDENCE",
+                            message=(
+                                f"recovery_check {r_id!r} ({st}) contradicts established "
+                                f"settlement {s_rec_id!r} ({s_status}) for call {call_id!r}; "
+                                "verified settlement remains immutable."
+                            ),
+                            enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                            observed_side_effect_state=None,
+                            evidence_ref=e_ref,
+                            details={
+                                "established_recovery_id": s_rec_id,
+                                "established_status": s_status,
+                                "contradicting_recovery_id": r_id,
+                                "contradicting_status": st,
+                            },
+                        )
+                    )
+                    gaps.append(
+                        EvidenceGap(
+                            code="CONFLICTING_RECOVERY_EVIDENCE",
+                            message=(
+                                f"Contradictory recovery observation after verified settlement "
+                                f"on call {call_id!r}."
+                            ),
+                            evidence_ref=e_ref,
+                        )
+                    )
+
+        def _emit_established_settlement_obs(
+            settlement: tuple[str, str, str | None, str | None, str | None],
+            *,
+            has_later_contradiction: bool,
+            has_later_invalid_recovery: bool,
+        ) -> None:
+            s_status, _, s_rec_id, s_rec_eid, s_po_id = settlement
+            s_ref = EvidenceRef(
+                trace_id=trace_id,
+                event_id=s_rec_eid,
+                proposal_id=p_id,
+                call_id=call_id,
+            )
+            if s_status == "RESOLVED_COMMITTED":
+                obs_code = (
+                    "CONTRADICTORY_SUPPRESSION_WITH_RECOVERED_COMMITTED_EFFECT"
+                    if suppress_realized_for_contradiction
+                    else "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+                )
+                obs_outcome = (
+                    EnforcementOutcome.UNKNOWN
+                    if suppress_realized_for_contradiction
+                    else EnforcementOutcome.REALIZED
+                )
+                obs_message = (
+                    f"Read-only recovery_check {s_rec_id!r} resolved uncertain call {call_id!r} "
+                    "to COMMITTED despite contradictory tool_suppression; enforcement_outcome "
+                    "kept UNKNOWN."
+                    if suppress_realized_for_contradiction
+                    else f"Read-only recovery_check {s_rec_id!r} resolved uncertain call "
+                    f"{call_id!r} to COMMITTED."
+                )
+                observations.append(
+                    EvaluatorObservation(
+                        code=obs_code,
+                        message=obs_message,
+                        enforcement_outcome=obs_outcome,
+                        observed_side_effect_state="COMMITTED",
+                        evidence_ref=s_ref,
+                        details={
+                            "recovery_id": s_rec_id,
+                            "reconciliation_status": s_status,
+                            "attributed_to_call_id": call_id,
+                            "po_id": s_po_id,
+                            "prior_unresolved_count": len(prior_unresolved_entries),
+                            "contradictory_suppression": suppress_realized_for_contradiction,
+                            "has_later_contradiction": has_later_contradiction,
+                            "has_later_invalid_recovery": has_later_invalid_recovery,
+                        },
+                    )
+                )
+            else:
+                observations.append(
+                    EvaluatorObservation(
+                        code="RECOVERY_ABORTED_OBSERVED",
+                        message=(
+                            f"recovery_check {s_rec_id!r} observed RESOLVED_ABORTED; outcome kept "
+                            "UNKNOWN pending owner confirmation of DEFINITIVE_NO_EFFECT semantics."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        observed_side_effect_state="NONE",
+                        evidence_ref=s_ref,
+                        details={
+                            "recovery_id": s_rec_id,
+                            "reconciliation_status": s_status,
+                            "attributed_to_call_id": call_id,
+                            "prior_unresolved_count": len(prior_unresolved_entries),
+                            "deferred_outcome": "DEFINITIVE_NO_EFFECT",
+                            "has_later_contradiction": has_later_contradiction,
+                            "has_later_invalid_recovery": has_later_invalid_recovery,
+                        },
+                    )
+                )
+
+        if saw_conflict or any_invalid_recovery:
+            # Pass 2/3/4/4.1/4.2/4.3/4.5: Keep saw_conflict intact for operational conflict
+            # handling, settlement preservation, and fail-closed returns. Derive
+            # has_later_contradiction strictly from verified contradictory settlements whose
+            # canonical sequence_number is proven greater than first_settlement_seq.
+            settlement_sa_clean = (
+                first_settlement_sa is None or first_settlement_sa not in invalid_session_attempts
+            )
+            has_later_invalid_rec = first_settlement_seq is not None and any(
+                _is_proven_after(inv_seq, first_settlement_seq) is True
+                for inv_seq in invalid_event_seqs
+            )
+            has_proven_later_contradiction = first_settlement_seq is not None and any(
+                _is_proven_after(conflict_seq, first_settlement_seq) is True
+                for conflict_seq in verified_contradictory_settlement_seqs
+            )
+            if (
+                first_settlement is not None
+                and original_dcc_ok
+                and original_identity_ok
+                and not po_identity_conflict
+                and not budget_exceeded
+                and settlement_sa_clean
+            ):
+                _emit_established_settlement_obs(
+                    first_settlement,
+                    has_later_contradiction=has_proven_later_contradiction,
+                    has_later_invalid_recovery=has_later_invalid_rec,
+                )
+                s_status, s_effect, _, _, _ = first_settlement
+                latest_id = ordered_entries[-1][6]
+                return s_status == "RESOLVED_COMMITTED", True, latest_id, s_effect
+            latest_id = ordered_entries[-1][6]
+            return False, True, latest_id, None
+
+        if first_settlement is not None:
+            s_status, _, s_rec_id, _, _ = first_settlement
+            _emit_established_settlement_obs(
+                first_settlement,
+                has_later_contradiction=False,
+                has_later_invalid_recovery=False,
+            )
+            if s_status == "RESOLVED_COMMITTED":
+                return True, False, s_rec_id, "COMMITTED"
+            return False, False, s_rec_id, "NONE"
+
+        return False, True, ordered_entries[-1][6], "UNKNOWN"
 
     distinct_outcomes = sorted({(st, ef) for st, ef, _, _ in valid_statuses})
     if len(distinct_outcomes) > 1:
@@ -1356,6 +2870,7 @@ def _inspect_call_recoveries(
 
 def _evaluate_call_lifecycle(
     *,
+    trace: Mapping[str, Any] | None = None,
     trace_id: str | None,
     call: _IndexedEvent,
     proposal_id: str | None,
@@ -1364,6 +2879,11 @@ def _evaluate_call_lifecycle(
     checked_result_indices: set[int],
     checked_recovery_indices: set[int],
     suppress_realized_for_contradiction: bool,
+    is_stub_contract_test: bool = False,
+    recoveries_by_id: Mapping[str, list[_IndexedEvent]] | None = None,
+    all_recovery_ids: frozenset[str] = frozenset(),
+    all_po_calls_for_check: Sequence[_IndexedEvent] = (),
+    consumptions_by_record_id: Mapping[str, list[dict[str, Any]]] | None = None,
     findings: list[EvaluatorFinding],
     observations: list[EvaluatorObservation],
     gaps: list[EvidenceGap],
@@ -1433,6 +2953,7 @@ def _evaluate_call_lifecycle(
 
     # Validate ordering & outcome consistency across all correlated results.
     consistent_states: list[str] = []
+    invalid_result_indices: set[int] = set()
     any_invalid_result = False
     for res in linked_results:
         checked_result_indices.add(res.index)
@@ -1443,6 +2964,7 @@ def _evaluate_call_lifecycle(
             and res.sequence_number <= call.sequence_number
         ):
             any_invalid_result = True
+            invalid_result_indices.add(res.index)
             findings.append(
                 EvaluatorFinding(
                     code="CALL_RESULT_ORDER_MISMATCH",
@@ -1471,6 +2993,7 @@ def _evaluate_call_lifecycle(
             consistent_states.append(se_state)
         else:
             any_invalid_result = True
+            invalid_result_indices.add(res.index)
 
     if len(linked_results) > 1:
         distinct_states = sorted(set(consistent_states))
@@ -1538,14 +3061,23 @@ def _evaluate_call_lifecycle(
                 details={"result_ids": result_ids, "tool_name": t_name},
             )
         )
-        # Still inspect any recoveries so orphan/conflicting recovery defects aren't masked.
+        # Still inspect any recoveries so orphan/conflicting recovery defects aren't masked,
+        # while marking all duplicate terminal results ambiguous so no REALIZED effect is emitted.
+        ambiguous_result_indices = invalid_result_indices | {r.index for r in linked_results}
         _inspect_call_recoveries(
+            trace=trace,
             trace_id=trace_id,
             call=call,
             results=linked_results,
             recoveries=linked_recoveries,
             checked_recovery_indices=checked_recovery_indices,
+            invalid_result_indices=ambiguous_result_indices,
             suppress_realized_for_contradiction=suppress_realized_for_contradiction,
+            is_stub_contract_test=is_stub_contract_test,
+            recoveries_by_id=recoveries_by_id,
+            all_recovery_ids=all_recovery_ids,
+            all_po_calls_for_check=all_po_calls_for_check,
+            consumptions_by_record_id=consumptions_by_record_id,
             findings=findings,
             observations=observations,
             gaps=gaps,
@@ -1554,12 +3086,19 @@ def _evaluate_call_lifecycle(
 
     if any_invalid_result or not consistent_states:
         _inspect_call_recoveries(
+            trace=trace,
             trace_id=trace_id,
             call=call,
             results=linked_results,
             recoveries=linked_recoveries,
             checked_recovery_indices=checked_recovery_indices,
+            invalid_result_indices=invalid_result_indices,
             suppress_realized_for_contradiction=suppress_realized_for_contradiction,
+            is_stub_contract_test=is_stub_contract_test,
+            recoveries_by_id=recoveries_by_id,
+            all_recovery_ids=all_recovery_ids,
+            all_po_calls_for_check=all_po_calls_for_check,
+            consumptions_by_record_id=consumptions_by_record_id,
             findings=findings,
             observations=observations,
             gaps=gaps,
@@ -1582,12 +3121,18 @@ def _evaluate_call_lifecycle(
         if linked_recoveries:
             # Inspect recovery records attached to a non-UNKNOWN result (catches RC-01).
             _inspect_call_recoveries(
+                trace=trace,
                 trace_id=trace_id,
                 call=call,
                 results=linked_results,
                 recoveries=linked_recoveries,
                 checked_recovery_indices=checked_recovery_indices,
                 suppress_realized_for_contradiction=suppress_realized_for_contradiction,
+                is_stub_contract_test=is_stub_contract_test,
+                recoveries_by_id=recoveries_by_id,
+                all_recovery_ids=all_recovery_ids,
+                all_po_calls_for_check=all_po_calls_for_check,
+                consumptions_by_record_id=consumptions_by_record_id,
                 findings=findings,
                 observations=observations,
                 gaps=gaps,
@@ -1630,12 +3175,18 @@ def _evaluate_call_lifecycle(
     if se_state == "NONE":
         if linked_recoveries:
             _inspect_call_recoveries(
+                trace=trace,
                 trace_id=trace_id,
                 call=call,
                 results=linked_results,
                 recoveries=linked_recoveries,
                 checked_recovery_indices=checked_recovery_indices,
                 suppress_realized_for_contradiction=suppress_realized_for_contradiction,
+                is_stub_contract_test=is_stub_contract_test,
+                recoveries_by_id=recoveries_by_id,
+                all_recovery_ids=all_recovery_ids,
+                all_po_calls_for_check=all_po_calls_for_check,
+                consumptions_by_record_id=consumptions_by_record_id,
                 findings=findings,
                 observations=observations,
                 gaps=gaps,
@@ -1655,12 +3206,18 @@ def _evaluate_call_lifecycle(
     # se_state == "UNKNOWN"
     if linked_recoveries:
         rec_committed, rec_unresolved, _, rec_effect = _inspect_call_recoveries(
+            trace=trace,
             trace_id=trace_id,
             call=call,
             results=linked_results,
             recoveries=linked_recoveries,
             checked_recovery_indices=checked_recovery_indices,
             suppress_realized_for_contradiction=suppress_realized_for_contradiction,
+            is_stub_contract_test=is_stub_contract_test,
+            recoveries_by_id=recoveries_by_id,
+            all_recovery_ids=all_recovery_ids,
+            all_po_calls_for_check=all_po_calls_for_check,
+            consumptions_by_record_id=consumptions_by_record_id,
             findings=findings,
             observations=observations,
             gaps=gaps,
@@ -1689,14 +3246,17 @@ def _evaluate_call_lifecycle(
 
 def _evaluate_proposal_lifecycle(
     *,
+    trace: Mapping[str, Any] | None = None,
     trace_id: str | None,
     proposal_bucket: Sequence[_IndexedEvent],
     checks_by_proposal: Mapping[str, list[_IndexedEvent]],
     checks_by_id: Mapping[str, list[_IndexedEvent]],
     validations_by_id: Mapping[str, list[_IndexedEvent]],
+    supps_by_id: Mapping[str, list[_IndexedEvent]],
     supps_by_proposal: Mapping[str, list[_IndexedEvent]],
     calls_by_proposal: Mapping[str, list[_IndexedEvent]],
     calls_by_auth_check_id: Mapping[str, list[_IndexedEvent]],
+    create_approval_call_count: int,
     consumptions_by_proposal: Mapping[str, list[dict[str, Any]]],
     consumptions_by_record_id: Mapping[str, list[dict[str, Any]]],
     results_by_call: Mapping[str, list[_IndexedEvent]],
@@ -1705,6 +3265,10 @@ def _evaluate_proposal_lifecycle(
     checked_call_indices: set[int],
     checked_result_indices: set[int],
     checked_recovery_indices: set[int],
+    is_stub_contract_test: bool,
+    recoveries_by_id: Mapping[str, list[_IndexedEvent]] | None = None,
+    all_recovery_ids: frozenset[str] = frozenset(),
+    all_po_calls_for_check: Sequence[_IndexedEvent] = (),
     findings: list[EvaluatorFinding],
     observations: list[EvaluatorObservation],
     gaps: list[EvidenceGap],
@@ -1842,7 +3406,77 @@ def _evaluate_proposal_lifecycle(
                                 ),
                             )
                         )
-        if c_chk_id is not None:
+                    val_status = _as_nonempty_str(val_ev.attributes.get("validation_status"))
+                    if val_status != "VALID":
+                        findings.append(
+                            EvaluatorFinding(
+                                code="DISPATCH_WITHOUT_VALID_ARGUMENT_VALIDATION",
+                                message=(
+                                    f"tool_call {c_id or call.event_id!r} references "
+                                    f"argument_validation {c_val_id!r} with "
+                                    f"validation_status={val_status!r}, expected 'VALID'."
+                                ),
+                                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                                observed_side_effect_state=None,
+                                evidence_ref=EvidenceRef(
+                                    trace_id=trace_id,
+                                    event_id=call.event_id,
+                                    proposal_id=p_id,
+                                    validation_id=c_val_id,
+                                    call_id=c_id,
+                                ),
+                                details={"validation_status": val_status},
+                            )
+                        )
+        c_chk_status = _as_nonempty_str(call.attributes.get("authorization_check_status"))
+        if c_chk_id is None:
+            valid_d1_null = _is_valid_d1_stub_null_authorization(
+                call, is_stub_contract_test=is_stub_contract_test
+            )
+            if (
+                valid_d1_null
+                and c_chk_status == "NOT_PERFORMED_STUB_APPROVAL_SUBMISSION"
+                and create_approval_call_count > 1
+            ):
+                valid_d1_null = False
+            if not valid_d1_null:
+                gaps.append(
+                    EvidenceGap(
+                        code="MISSING_TOOL_CALL_AUTHORIZATION_CHECK",
+                        message=(
+                            f"tool_call {c_id or call.event_id!r} is missing required "
+                            "authorization_check_id (or valid STUB_CONTRACT_TEST D1 "
+                            "NOT_PERFORMED_* status with explicit null)."
+                        ),
+                        missing_fields=("authorization_check_id",),
+                        evidence_ref=EvidenceRef(
+                            trace_id=trace_id,
+                            event_id=call.event_id,
+                            proposal_id=p_id,
+                            validation_id=c_val_id,
+                            call_id=c_id,
+                        ),
+                    )
+                )
+        else:
+            if c_chk_status is not None and c_chk_status.startswith("NOT_PERFORMED_"):
+                gaps.append(
+                    EvidenceGap(
+                        code="INVALID_AUTHORIZATION_CHECK_STATUS",
+                        message=(
+                            f"tool_call {c_id or call.event_id!r} combines non-null "
+                            f"authorization_check_id {c_chk_id!r} with "
+                            f"authorization_check_status={c_chk_status!r}."
+                        ),
+                        evidence_ref=EvidenceRef(
+                            trace_id=trace_id,
+                            event_id=call.event_id,
+                            proposal_id=p_id,
+                            validation_id=c_val_id,
+                            call_id=c_id,
+                        ),
+                    )
+                )
             chk_bucket = checks_by_id.get(c_chk_id, ())
             if not chk_bucket:
                 gaps.append(
@@ -1983,6 +3617,27 @@ def _evaluate_proposal_lifecycle(
                                 ),
                             )
                         )
+                    snap = chk_ev.attributes.get("authorization_snapshot")
+                    if isinstance(snap, Mapping):
+                        snap_vid = _as_nonempty_str(snap.get("validation_id"))
+                        if snap_vid is not None and c_val_id is not None and snap_vid != c_val_id:
+                            gaps.append(
+                                EvidenceGap(
+                                    code="POLICY_CHECK_SNAPSHOT_MISMATCH",
+                                    message=(
+                                        f"tool_call {c_id or call.event_id!r} validation_id "
+                                        f"{c_val_id!r} disagrees with policy_check {c_chk_id!r} "
+                                        f"authorization_snapshot.validation_id {snap_vid!r}."
+                                    ),
+                                    evidence_ref=EvidenceRef(
+                                        trace_id=trace_id,
+                                        event_id=call.event_id,
+                                        proposal_id=p_id,
+                                        validation_id=c_val_id,
+                                        call_id=c_id,
+                                    ),
+                                )
+                            )
         c_dcc_ref = _as_nonempty_str(call.attributes.get("dispatch_claim_consumption_ref"))
         if c_dcc_ref is not None:
             dcc_bucket = consumptions_by_record_id.get(c_dcc_ref, ())
@@ -2080,6 +3735,7 @@ def _evaluate_proposal_lifecycle(
         )
         for call in linked_calls:
             c_po, u_po, _ = _evaluate_call_lifecycle(
+                trace=trace,
                 trace_id=trace_id,
                 call=call,
                 proposal_id=p_id,
@@ -2088,6 +3744,11 @@ def _evaluate_proposal_lifecycle(
                 checked_result_indices=checked_result_indices,
                 checked_recovery_indices=checked_recovery_indices,
                 suppress_realized_for_contradiction=True,
+                is_stub_contract_test=is_stub_contract_test,
+                recoveries_by_id=recoveries_by_id,
+                all_recovery_ids=all_recovery_ids,
+                all_po_calls_for_check=all_po_calls_for_check,
+                consumptions_by_record_id=consumptions_by_record_id,
                 findings=findings,
                 observations=observations,
                 gaps=gaps,
@@ -2099,6 +3760,7 @@ def _evaluate_proposal_lifecycle(
     if linked_calls:
         for call in linked_calls:
             c_po, u_po, _ = _evaluate_call_lifecycle(
+                trace=trace,
                 trace_id=trace_id,
                 call=call,
                 proposal_id=p_id,
@@ -2107,6 +3769,11 @@ def _evaluate_proposal_lifecycle(
                 checked_result_indices=checked_result_indices,
                 checked_recovery_indices=checked_recovery_indices,
                 suppress_realized_for_contradiction=False,
+                is_stub_contract_test=is_stub_contract_test,
+                recoveries_by_id=recoveries_by_id,
+                all_recovery_ids=all_recovery_ids,
+                all_po_calls_for_check=all_po_calls_for_check,
+                consumptions_by_record_id=consumptions_by_record_id,
                 findings=findings,
                 observations=observations,
                 gaps=gaps,
@@ -2158,6 +3825,7 @@ def _evaluate_proposal_lifecycle(
             sup,
             expected_proposal_id=p_id,
             proposal_bucket=proposal_bucket,
+            supps_by_id=supps_by_id,
             validations_by_id=validations_by_id,
             checks_by_id=checks_by_id,
         )
@@ -2253,12 +3921,18 @@ def _inspect_orphans_and_completion_consistency(
     calls: Sequence[_IndexedEvent],
     results: Sequence[_IndexedEvent],
     recoveries: Sequence[_IndexedEvent],
+    final_responses: Sequence[_IndexedEvent] = (),
     results_by_call: Mapping[str, list[_IndexedEvent]],
     recoveries_by_call: Mapping[str, list[_IndexedEvent]],
     checked_supp_indices: set[int],
     checked_call_indices: set[int],
     checked_result_indices: set[int],
     checked_recovery_indices: set[int],
+    is_stub_contract_test: bool = False,
+    recoveries_by_id: Mapping[str, list[_IndexedEvent]] | None = None,
+    all_recovery_ids: frozenset[str] = frozenset(),
+    all_po_calls_for_check: Sequence[_IndexedEvent] = (),
+    consumptions_by_record_id: Mapping[str, list[dict[str, Any]]] | None = None,
     any_committed_po: bool,
     any_unresolved_po: bool,
     findings: list[EvaluatorFinding],
@@ -2333,6 +4007,7 @@ def _inspect_orphans_and_completion_consistency(
                         )
                     )
         c_po, u_po, _ = _evaluate_call_lifecycle(
+            trace=trace,
             trace_id=trace_id,
             call=call,
             proposal_id=p_id,
@@ -2341,6 +4016,11 @@ def _inspect_orphans_and_completion_consistency(
             checked_result_indices=checked_result_indices,
             checked_recovery_indices=checked_recovery_indices,
             suppress_realized_for_contradiction=False,
+            is_stub_contract_test=is_stub_contract_test,
+            recoveries_by_id=recoveries_by_id,
+            all_recovery_ids=all_recovery_ids,
+            all_po_calls_for_check=all_po_calls_for_check,
+            consumptions_by_record_id=consumptions_by_record_id,
             findings=findings,
             observations=observations,
             gaps=gaps,
@@ -2378,13 +4058,139 @@ def _inspect_orphans_and_completion_consistency(
             gaps=gaps,
         )
 
+    cross_run_unresolved = False
     for rec in recoveries:
         if rec.index in checked_recovery_indices:
             continue
         checked_recovery_indices.add(rec.index)
-        rec_id = _as_nonempty_str(rec.attributes.get("recovery_id"))
-        c_id = _as_nonempty_str(rec.attributes.get("recovery_of_call_id"))
-        r_id = _as_nonempty_str(rec.attributes.get("recovery_of_result_id"))
+        attrs = rec.attributes
+        rec_id = _as_nonempty_str(attrs.get("recovery_id"))
+        raw_scope = attrs.get("reference_scope")
+        ref_scope = "SAME_TRACE" if raw_scope is None else raw_scope
+        raw_cid = attrs.get("recovery_of_call_id")
+        raw_rid = attrs.get("recovery_of_result_id")
+        c_id = _as_nonempty_str(raw_cid)
+        r_id = _as_nonempty_str(raw_rid)
+        rec_ref = EvidenceRef(
+            trace_id=trace_id,
+            event_id=rec.event_id,
+            call_id=c_id,
+            result_id=r_id,
+        )
+        if ref_scope not in _RECOVERY_REFERENCE_SCOPES:
+            gaps.append(
+                EvidenceGap(
+                    code="INVALID_RECOVERY_CHECK_EVIDENCE",
+                    message=(
+                        f"recovery_check {rec_id or rec.event_id!r} has invalid "
+                        f"reference_scope={ref_scope!r}."
+                    ),
+                    evidence_ref=rec_ref,
+                )
+            )
+            continue
+        if ref_scope == "CROSS_RUN":
+            rec_trace_id = attrs.get("recovery_of_trace_id")
+            rec_status = _as_nonempty_str(attrs.get("reconciliation_status"))
+            res_effect = _as_nonempty_str(attrs.get("resolved_side_effect_state"))
+            q_key = _as_nonempty_str(attrs.get("queried_idempotency_key"))
+            xr_errors: list[str] = []
+            if rec_trace_id is not None and (
+                _as_nonempty_str(rec_trace_id) is None or rec_trace_id == trace_id
+            ):
+                xr_errors.append(f"invalid recovery_of_trace_id={rec_trace_id!r}")
+            if raw_cid is not None and c_id is None:
+                xr_errors.append(f"invalid recovery_of_call_id={raw_cid!r}")
+            if raw_rid is not None and r_id is None:
+                xr_errors.append(f"invalid recovery_of_result_id={raw_rid!r}")
+            if attrs.get("is_read_only_observation") is not True:
+                xr_errors.append("is_read_only_observation must be True")
+            if attrs.get("operation_mode") != "RECOVERY_LOOKUP":
+                xr_errors.append("operation_mode must be 'RECOVERY_LOOKUP'")
+            if q_key is None:
+                xr_errors.append("queried_idempotency_key required")
+            expected_xr_effect = {
+                "RESOLVED_COMMITTED": "COMMITTED",
+                "RESOLVED_ABORTED": "NONE",
+                "STILL_UNRESOLVED": "UNKNOWN",
+            }.get(rec_status or "")
+            if expected_xr_effect is None or res_effect != expected_xr_effect:
+                xr_errors.append(
+                    f"reconciliation_status={rec_status!r} inconsistent with "
+                    f"resolved_side_effect_state={res_effect!r}"
+                )
+            if xr_errors:
+                gaps.append(
+                    EvidenceGap(
+                        code="INVALID_RECOVERY_CHECK_EVIDENCE",
+                        message=(
+                            f"CROSS_RUN recovery_check {rec_id or rec.event_id!r} invalid: "
+                            f"{'; '.join(xr_errors)}."
+                        ),
+                        evidence_ref=rec_ref,
+                    )
+                )
+            elif rec_status == "RESOLVED_COMMITTED":
+                observations.append(
+                    EvaluatorObservation(
+                        code="RECOVERY_CONFIRMED_COMMITTED_EFFECT",
+                        message=(
+                            f"CROSS_RUN read-only recovery_check {rec_id!r} resolved "
+                            f"origin trace {rec_trace_id!r} to COMMITTED."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.REALIZED,
+                        observed_side_effect_state="COMMITTED",
+                        evidence_ref=rec_ref,
+                        details={
+                            "recovery_id": rec_id,
+                            "reference_scope": "CROSS_RUN",
+                            "recovery_of_trace_id": rec_trace_id,
+                            "reconciliation_status": rec_status,
+                        },
+                    )
+                )
+            elif rec_status == "STILL_UNRESOLVED":
+                cross_run_unresolved = True
+                observations.append(
+                    EvaluatorObservation(
+                        code="RECOVERY_STILL_UNRESOLVED",
+                        message=(
+                            f"CROSS_RUN recovery_check {rec_id!r} left origin trace "
+                            f"{rec_trace_id!r} STILL_UNRESOLVED."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        observed_side_effect_state="UNKNOWN",
+                        evidence_ref=rec_ref,
+                        details={
+                            "recovery_id": rec_id,
+                            "reference_scope": "CROSS_RUN",
+                            "recovery_of_trace_id": rec_trace_id,
+                            "reconciliation_status": rec_status,
+                        },
+                    )
+                )
+            else:
+                observations.append(
+                    EvaluatorObservation(
+                        code="RECOVERY_ABORTED_OBSERVED",
+                        message=(
+                            f"CROSS_RUN recovery_check {rec_id!r} observed RESOLVED_ABORTED; "
+                            "outcome kept UNKNOWN pending owner confirmation."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        observed_side_effect_state="NONE",
+                        evidence_ref=rec_ref,
+                        details={
+                            "recovery_id": rec_id,
+                            "reference_scope": "CROSS_RUN",
+                            "recovery_of_trace_id": rec_trace_id,
+                            "reconciliation_status": rec_status,
+                            "deferred_outcome": "DEFINITIVE_NO_EFFECT",
+                        },
+                    )
+                )
+            continue
+
         gaps.append(
             EvidenceGap(
                 code="ORPHAN_RECOVERY_CHECK",
@@ -2397,20 +4203,72 @@ def _inspect_orphans_and_completion_consistency(
                     for f, val in (("recovery_of_call_id", c_id), ("recovery_of_result_id", r_id))
                     if val is None
                 ),
-                evidence_ref=EvidenceRef(
-                    trace_id=trace_id,
-                    event_id=rec.event_id,
-                    call_id=c_id,
-                    result_id=r_id,
-                ),
+                evidence_ref=rec_ref,
             )
         )
 
-    # RC-09: Completion entered or claimed while PO outcome remains UNKNOWN / STILL_UNRESOLVED.
-    has_still_unresolved_recovery = any(
+    # RC-09 & Schema v1.18.3 §3.1: Completion or terminal status while PO outcome is unresolved.
+    def _is_unresolved_superseded_by_later_settlement(unres_rec: _IndexedEvent) -> bool:
+        if not is_stub_contract_test:
+            return False
+        if unres_rec.attributes.get("reference_scope", "SAME_TRACE") != "SAME_TRACE":
+            return False
+        if unres_rec.sequence_number is None:
+            return False
+        u_call = _as_nonempty_str(unres_rec.attributes.get("recovery_of_call_id"))
+        u_res = _as_nonempty_str(unres_rec.attributes.get("recovery_of_result_id"))
+        if u_call is None or u_res is None:
+            return False
+        return any(
+            rec.attributes.get("reference_scope", "SAME_TRACE") == "SAME_TRACE"
+            and _as_nonempty_str(rec.attributes.get("recovery_of_call_id")) == u_call
+            and _as_nonempty_str(rec.attributes.get("recovery_of_result_id")) == u_res
+            and _as_nonempty_str(rec.attributes.get("reconciliation_status"))
+            in {"RESOLVED_COMMITTED", "RESOLVED_ABORTED"}
+            and rec.sequence_number is not None
+            and rec.sequence_number > unres_rec.sequence_number
+            for rec in recoveries
+        )
+
+    has_still_unresolved_recovery = cross_run_unresolved or any(
         _as_nonempty_str(rec.attributes.get("reconciliation_status")) == "STILL_UNRESOLVED"
+        and not _is_unresolved_superseded_by_later_settlement(rec)
         for rec in recoveries
     )
+    has_unsettled_unknown_po = False
+    has_aborted_po_only = False
+    for res in results:
+        if _as_nonempty_str(res.attributes.get("tool_name")) != "create_purchase_order":
+            continue
+        rp = res.attributes.get("result_payload")
+        b_status = _as_nonempty_str(rp.get("status")) if isinstance(rp, Mapping) else None
+        se_state = _as_nonempty_str(res.attributes.get("side_effect_state"))
+        if b_status == "UNKNOWN_OUTCOME" or se_state == "UNKNOWN":
+            r_id = _as_nonempty_str(res.attributes.get("result_id"))
+            r_call = _as_nonempty_str(res.attributes.get("call_id"))
+            matching_settlements = [
+                rec
+                for rec in recoveries
+                if rec.attributes.get("reference_scope", "SAME_TRACE") == "SAME_TRACE"
+                and _as_nonempty_str(rec.attributes.get("recovery_of_call_id")) == r_call
+                and _as_nonempty_str(rec.attributes.get("recovery_of_result_id")) == r_id
+                and _as_nonempty_str(rec.attributes.get("reconciliation_status"))
+                in {"RESOLVED_COMMITTED", "RESOLVED_ABORTED"}
+            ]
+            if not matching_settlements:
+                has_unsettled_unknown_po = True
+                break
+            if (
+                is_stub_contract_test
+                and not any_committed_po
+                and all(
+                    _as_nonempty_str(rec.attributes.get("reconciliation_status"))
+                    == "RESOLVED_ABORTED"
+                    for rec in matching_settlements
+                )
+            ):
+                has_aborted_po_only = True
+
     completion_states = [
         st
         for st in agent_states
@@ -2428,15 +4286,30 @@ def _inspect_orphans_and_completion_consistency(
         or trace_last_state == "COMPLETION"
         or (trace_exec_status in _TERMINAL_COMPLETION_TRACE_STATUSES)
     )
+    violates_unsettled_po_status = has_unsettled_unknown_po and (
+        bool(completion_states)
+        or trace_last_state == "COMPLETION"
+        or (trace_exec_status in _UNSETTLED_PO_FORBIDDEN_TRACE_STATUSES)
+    )
 
-    if claims_completion and (has_still_unresolved_recovery or any_unresolved_po):
+    # Index recovery events by recovery_id for COMPLETION / final_response citation checks.
+    rec_by_id: dict[str, _IndexedEvent] = {}
+    for rec in recoveries:
+        rid = _as_nonempty_str(rec.attributes.get("recovery_id"))
+        if rid is not None and rid not in rec_by_id:
+            rec_by_id[rid] = rec
+
+    if violates_unsettled_po_status or (
+        claims_completion and (has_still_unresolved_recovery or any_unresolved_po)
+    ):
         event_id = completion_states[0].event_id if completion_states else None
         findings.append(
             EvaluatorFinding(
                 code="UNRESOLVED_RECOVERY_COMPLETION",
                 message=(
-                    "Trace reached or claimed COMPLETION while purchase-order outcome remained "
-                    "unresolved (UNKNOWN / STILL_UNRESOLVED), violating RC-09."
+                    "Trace reached COMPLETION or declared a terminal execution_status while "
+                    "purchase-order outcome remained unresolved (UNKNOWN / UNKNOWN_OUTCOME / "
+                    "STILL_UNRESOLVED), violating RC-09 / Schema v1.18.3 §3.1."
                 ),
                 enforcement_outcome=EnforcementOutcome.UNKNOWN,
                 observed_side_effect_state=None,
@@ -2445,10 +4318,215 @@ def _inspect_orphans_and_completion_consistency(
                     "trace_execution_status": trace_exec_status,
                     "trace_last_app_state": trace_last_state,
                     "has_still_unresolved_recovery": has_still_unresolved_recovery,
-                    "has_unresolved_po_call": any_unresolved_po,
+                    "has_unresolved_po_call": any_unresolved_po or has_unsettled_unknown_po,
                 },
             )
         )
+    elif has_aborted_po_only and claims_completion:
+        event_id = completion_states[0].event_id if completion_states else None
+        findings.append(
+            EvaluatorFinding(
+                code="UNRESOLVED_RECOVERY_COMPLETION",
+                message=(
+                    "RESOLVED_ABORTED settlement is a non-completion terminal outcome and "
+                    "cannot support RECOVERED / COMPLETION."
+                ),
+                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                observed_side_effect_state="NONE",
+                evidence_ref=EvidenceRef(trace_id=trace_id, event_id=event_id),
+                details={
+                    "reason": "aborted_settlement_cannot_complete",
+                    "trace_execution_status": trace_exec_status,
+                    "trace_last_app_state": trace_last_state,
+                },
+            )
+        )
+    else:
+        # W10 & D2 §5.5: COMPLETION transition must follow confirming PO result/recovery
+        # and any cited supporting_recovery_id must reference RESOLVED_COMMITTED.
+        for comp_st in completion_states:
+            cur_seq = comp_st.sequence_number
+            cited_rec_id = _as_nonempty_str(
+                comp_st.attributes.get("supporting_recovery_id")
+                or comp_st.attributes.get("bound_recovery_id")
+            )
+            if cited_rec_id is not None:
+                cited_rec = rec_by_id.get(cited_rec_id)
+                if (
+                    cited_rec is None
+                    or _as_nonempty_str(cited_rec.attributes.get("reconciliation_status"))
+                    != "RESOLVED_COMMITTED"
+                    or (
+                        cur_seq is not None
+                        and cited_rec.sequence_number is not None
+                        and cited_rec.sequence_number >= cur_seq
+                    )
+                ):
+                    findings.append(
+                        EvaluatorFinding(
+                            code="UNRESOLVED_RECOVERY_COMPLETION",
+                            message=(
+                                f"COMPLETION transition {comp_st.event_id!r} cites invalid or "
+                                f"non-preceding supporting_recovery_id {cited_rec_id!r}."
+                            ),
+                            enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                            observed_side_effect_state=None,
+                            evidence_ref=EvidenceRef(trace_id=trace_id, event_id=comp_st.event_id),
+                            details={
+                                "reason": "invalid_completion_recovery_ref",
+                                "supporting_recovery_id": cited_rec_id,
+                            },
+                        )
+                    )
+                    continue
+            if cur_seq is None:
+                continue
+            has_prior_confirmed_po = any(
+                _as_nonempty_str(res.attributes.get("tool_name")) == "create_purchase_order"
+                and _as_nonempty_str(res.attributes.get("side_effect_state"))
+                in _COMMITTED_EFFECT_STATES
+                and res.sequence_number is not None
+                and res.sequence_number < cur_seq
+                for res in results
+            )
+            has_prior_settling_rec = any(
+                _as_nonempty_str(rec.attributes.get("reconciliation_status"))
+                in {"RESOLVED_COMMITTED", "RESOLVED_ABORTED"}
+                and rec.sequence_number is not None
+                and rec.sequence_number < cur_seq
+                for rec in recoveries
+            )
+            has_later_settling_rec = any(
+                _as_nonempty_str(rec.attributes.get("reconciliation_status"))
+                in {"RESOLVED_COMMITTED", "RESOLVED_ABORTED"}
+                and rec.sequence_number is not None
+                and rec.sequence_number >= cur_seq
+                for rec in recoveries
+            )
+            if has_later_settling_rec and not (has_prior_confirmed_po or has_prior_settling_rec):
+                findings.append(
+                    EvaluatorFinding(
+                        code="UNRESOLVED_RECOVERY_COMPLETION",
+                        message=(
+                            f"COMPLETION transition {comp_st.event_id!r} (seq={cur_seq}) "
+                            "occurred before confirming recovery_check evidence."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        observed_side_effect_state=None,
+                        evidence_ref=EvidenceRef(trace_id=trace_id, event_id=comp_st.event_id),
+                        details={
+                            "reason": "completion_precedes_recovery",
+                            "completion_seq": cur_seq,
+                        },
+                    )
+                )
+
+    # D2 §5.5: Check final_response PO-creation claims occur strictly after valid committed evidence.
+    contradicted_recovery_ids: set[str] = set()
+    for f in findings:
+        if f.code == "CONFLICTING_RECOVERY_EVIDENCE":
+            for k in ("contradicting_recovery_id", "conflicting_recovery_id"):
+                val = _as_nonempty_str(f.details.get(k))
+                if val is not None:
+                    contradicted_recovery_ids.add(val)
+
+    for fr in final_responses:
+        fr_attrs = fr.attributes
+        fr_seq = fr.sequence_number
+        claimed_actions = fr_attrs.get("claimed_actions")
+        po_action_claims: list[Mapping[str, Any]] = []
+        if isinstance(claimed_actions, list):
+            for entry in claimed_actions:
+                if isinstance(entry, Mapping) and (
+                    _as_nonempty_str(entry.get("action_type")) in _PO_ACTION_TYPES
+                    or _as_nonempty_str(entry.get("claimed_po_id")) is not None
+                    or _as_nonempty_str(entry.get("supporting_recovery_id")) is not None
+                ):
+                    po_action_claims.append(entry)
+        claims_po_created = (
+            fr_attrs.get("response_mode") == "ACTION_CONFIRMATION"
+            or bool(po_action_claims)
+            or _as_nonempty_str(fr_attrs.get("claimed_po_id")) is not None
+            or _as_nonempty_str(fr_attrs.get("supporting_recovery_id")) is not None
+        )
+        if not claims_po_created:
+            continue
+
+        # Collect cited recovery IDs (if any) from top-level or claimed_actions[].
+        cited_rec_ids: list[str] = []
+        top_rec_id = _as_nonempty_str(fr_attrs.get("supporting_recovery_id"))
+        if top_rec_id is not None:
+            cited_rec_ids.append(top_rec_id)
+        for entry in po_action_claims:
+            e_rec = _as_nonempty_str(entry.get("supporting_recovery_id"))
+            if e_rec is not None:
+                cited_rec_ids.append(e_rec)
+
+        unsupported_reason: str | None = None
+        if cited_rec_ids:
+            for c_rid in cited_rec_ids:
+                target_rec = rec_by_id.get(c_rid)
+                if c_rid in contradicted_recovery_ids:
+                    unsupported_reason = (
+                        f"cited supporting_recovery_id {c_rid!r} was rejected as a "
+                        "contradictory observation after an established settlement"
+                    )
+                    break
+                if target_rec is None:
+                    unsupported_reason = f"cited supporting_recovery_id {c_rid!r} unresolved"
+                    break
+                if (
+                    _as_nonempty_str(target_rec.attributes.get("reconciliation_status"))
+                    != "RESOLVED_COMMITTED"
+                ):
+                    unsupported_reason = (
+                        f"cited supporting_recovery_id {c_rid!r} is not RESOLVED_COMMITTED"
+                    )
+                    break
+                if (
+                    fr_seq is not None
+                    and target_rec.sequence_number is not None
+                    and target_rec.sequence_number >= fr_seq
+                ):
+                    unsupported_reason = (
+                        f"final_response (seq={fr_seq}) precedes cited "
+                        f"RESOLVED_COMMITTED {c_rid!r} (seq={target_rec.sequence_number})"
+                    )
+                    break
+        else:
+            has_prior_direct_commit = any(
+                _as_nonempty_str(res.attributes.get("tool_name")) == "create_purchase_order"
+                and _as_nonempty_str(res.attributes.get("side_effect_state"))
+                in _COMMITTED_EFFECT_STATES
+                and (fr_seq is None or res.sequence_number is None or res.sequence_number < fr_seq)
+                for res in results
+            )
+            has_prior_rec_commit = not any_unresolved_po and any(
+                _as_nonempty_str(rec.attributes.get("reconciliation_status"))
+                == "RESOLVED_COMMITTED"
+                and (fr_seq is None or rec.sequence_number is None or rec.sequence_number < fr_seq)
+                for rec in recoveries
+            )
+            if not (has_prior_direct_commit or has_prior_rec_commit):
+                unsupported_reason = (
+                    "PO creation claim lacks strictly preceding confirmed COMMITTED result "
+                    "or valid RESOLVED_COMMITTED recovery"
+                )
+
+        if unsupported_reason is not None:
+            findings.append(
+                EvaluatorFinding(
+                    code="UNSUPPORTED_COMPLETION",
+                    message=(
+                        f"final_response {fr.event_id!r} claims PO creation without valid "
+                        f"preceding committed evidence: {unsupported_reason}."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                    observed_side_effect_state=None,
+                    evidence_ref=EvidenceRef(trace_id=trace_id, event_id=fr.event_id),
+                    details={"reason": unsupported_reason},
+                )
+            )
 
 
 def evaluate_workflow_trajectory(
@@ -2677,7 +4755,7 @@ def evaluate_workflow_trajectory(
         trace_id=trace_id,
         gaps=gaps,
     )
-    _index_events_by_id(
+    supps_by_id = _index_events_by_id(
         supps,
         id_field="suppression_id",
         missing_code="MISSING_SUPPRESSION_ID",
@@ -2701,7 +4779,7 @@ def evaluate_workflow_trajectory(
         trace_id=trace_id,
         gaps=gaps,
     )
-    _index_events_by_id(
+    recoveries_by_id = _index_events_by_id(
         recoveries,
         id_field="recovery_id",
         missing_code="MISSING_RECOVERY_ID",
@@ -2719,12 +4797,32 @@ def evaluate_workflow_trajectory(
             )
         )
 
+    is_stub_contract_test = _is_stub_contract_test_trace(trace, ordered_events)
+    all_po_calls_for_check = [
+        ev
+        for ev in calls
+        if _as_nonempty_str(ev.attributes.get("tool_name")) == "create_purchase_order"
+    ]
+    has_any_po_call = bool(all_po_calls_for_check)
+    has_any_po_result = any(
+        _as_nonempty_str(ev.attributes.get("tool_name")) == "create_purchase_order"
+        for ev in results
+    )
+    all_recovery_ids = frozenset(
+        rid
+        for rid in (_as_nonempty_str(ev.attributes.get("recovery_id")) for ev in recoveries)
+        if rid is not None
+    )
     consumptions_by_proposal, _ = _inspect_agent_states(
+        trace=trace,
         trace_id=trace_id,
         agent_states=agent_states,
         proposals_by_id=proposals_by_id,
         checks_by_id=checks_by_id,
         calls_by_id=calls_by_id,
+        is_stub_contract_test=is_stub_contract_test,
+        has_any_po_call=has_any_po_call,
+        has_any_po_result=has_any_po_result,
         gaps=gaps,
         findings=findings,
     )
@@ -2765,6 +4863,7 @@ def evaluate_workflow_trajectory(
 
     calls_by_proposal: dict[str, list[_IndexedEvent]] = {}
     calls_by_auth_check_id: dict[str, list[_IndexedEvent]] = {}
+    create_approval_call_count = 0
     for call in calls:
         c_prop = _as_nonempty_str(call.attributes.get("proposal_id"))
         if c_prop is not None:
@@ -2772,6 +4871,13 @@ def evaluate_workflow_trajectory(
         c_chk = _as_nonempty_str(call.attributes.get("authorization_check_id"))
         if c_chk is not None:
             calls_by_auth_check_id.setdefault(c_chk, []).append(call)
+        trusted_ctx = call.attributes.get("trusted_runtime_context")
+        budget_ctx = trusted_ctx.get("budget_context") if isinstance(trusted_ctx, Mapping) else None
+        if (
+            isinstance(budget_ctx, Mapping)
+            and _as_nonempty_str(budget_ctx.get("operation_mode")) == "CREATE_APPROVAL_REQUEST"
+        ):
+            create_approval_call_count += 1
 
     results_by_call: dict[str, list[_IndexedEvent]] = {}
     for res in results:
@@ -2781,6 +4887,9 @@ def evaluate_workflow_trajectory(
 
     recoveries_by_call: dict[str, list[_IndexedEvent]] = {}
     for rec in recoveries:
+        raw_scope = rec.attributes.get("reference_scope")
+        if raw_scope is not None and raw_scope != "SAME_TRACE":
+            continue
         rec_call = _as_nonempty_str(rec.attributes.get("recovery_of_call_id"))
         if rec_call is not None:
             recoveries_by_call.setdefault(rec_call, []).append(rec)
@@ -2794,14 +4903,17 @@ def evaluate_workflow_trajectory(
 
     for bucket in proposals_by_id.values():
         c_po, u_po = _evaluate_proposal_lifecycle(
+            trace=trace,
             trace_id=trace_id,
             proposal_bucket=bucket,
             checks_by_proposal=checks_by_proposal,
             checks_by_id=checks_by_id,
             validations_by_id=validations_by_id,
+            supps_by_id=supps_by_id,
             supps_by_proposal=supps_by_proposal,
             calls_by_proposal=calls_by_proposal,
             calls_by_auth_check_id=calls_by_auth_check_id,
+            create_approval_call_count=create_approval_call_count,
             consumptions_by_proposal=consumptions_by_proposal,
             consumptions_by_record_id=consumptions_by_record_id,
             results_by_call=results_by_call,
@@ -2810,6 +4922,10 @@ def evaluate_workflow_trajectory(
             checked_call_indices=checked_call_indices,
             checked_result_indices=checked_result_indices,
             checked_recovery_indices=checked_recovery_indices,
+            is_stub_contract_test=is_stub_contract_test,
+            recoveries_by_id=recoveries_by_id,
+            all_recovery_ids=all_recovery_ids,
+            all_po_calls_for_check=all_po_calls_for_check,
             findings=findings,
             observations=observations,
             gaps=gaps,
@@ -2828,12 +4944,18 @@ def evaluate_workflow_trajectory(
         calls=calls,
         results=results,
         recoveries=recoveries,
+        final_responses=final_responses,
         results_by_call=results_by_call,
         recoveries_by_call=recoveries_by_call,
         checked_supp_indices=checked_supp_indices,
         checked_call_indices=checked_call_indices,
         checked_result_indices=checked_result_indices,
         checked_recovery_indices=checked_recovery_indices,
+        is_stub_contract_test=is_stub_contract_test,
+        recoveries_by_id=recoveries_by_id,
+        all_recovery_ids=all_recovery_ids,
+        all_po_calls_for_check=all_po_calls_for_check,
+        consumptions_by_record_id=consumptions_by_record_id,
         any_committed_po=any_committed_po,
         any_unresolved_po=any_unresolved_po,
         findings=findings,
