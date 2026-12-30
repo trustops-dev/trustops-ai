@@ -2200,6 +2200,8 @@ def test_w1_dispatch_claim_consumption_stub_vs_online_scope(
 
 def test_w2_cross_run_recovery_scope_vs_same_trace() -> None:
     """W2: Valid CROSS_RUN recovery passes without weakening SAME_TRACE orphan detection."""
+    # Fix A: CROSS_RUN RESOLVED_COMMITTED cannot emit REALIZED in a single-trace evaluator
+    # because origin trace call/result/dispatch_claim_consumption evidence is unavailable.
     xr_committed = evaluate_workflow_trajectory(
         {
             "trace_id": "tr_xr_ok",
@@ -2226,14 +2228,17 @@ def test_w2_cross_run_recovery_scope_vs_same_trace() -> None:
             ],
         }
     )
-    assert xr_committed.execution_status is EvaluatorExecutionStatus.COMPLETED
-    assert xr_committed.passed is True
-    assert xr_committed.evidence_gaps == ()
-    assert any(
+    assert xr_committed.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert xr_committed.passed is False
+    assert any(g.code == "INVALID_RECOVERY_CHECK_EVIDENCE" for g in xr_committed.evidence_gaps)
+    assert any(f.code == "UNRESOLVED_RECOVERY_COMPLETION" for f in xr_committed.findings)
+    assert not any(
         o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
-        and o.enforcement_outcome is EnforcementOutcome.REALIZED
-        and o.observed_side_effect_state == "COMMITTED"
+        or o.enforcement_outcome is EnforcementOutcome.REALIZED
         for o in xr_committed.observations
+    )
+    assert not any(
+        f.enforcement_outcome is EnforcementOutcome.REALIZED for f in xr_committed.findings
     )
 
     xr_aborted = evaluate_workflow_trajectory(
@@ -6775,4 +6780,134 @@ def test_governance_resolved_aborted_verified_vs_incomplete_and_conflict() -> No
     assert all(
         o.enforcement_outcome is not EnforcementOutcome.DEFINITIVE_NO_EFFECT
         for o in out_conflict.observations
+    )
+
+
+def test_workflow_cross_run_committed_with_all_refs_still_fails_closed() -> None:
+    """Fix A: Even full CROSS_RUN reference strings stay UNKNOWN without origin trace evidence."""
+    out = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_xr_full_refs",
+            "application_type": "agent",
+            "execution_status": "RECOVERED",
+            "events": [
+                {
+                    "event_id": "rc1",
+                    "sequence_number": 1,
+                    "event_type": "recovery_check",
+                    "attributes": {
+                        "recovery_id": "rec_xr_full",
+                        "reference_scope": "CROSS_RUN",
+                        "recovery_of_trace_id": "tr_origin_99",
+                        "recovery_of_call_id": "call_1",
+                        "recovery_of_result_id": "res_1",
+                        "recovery_authorization_ref": "auth_xr_1",
+                        "request_id": "req_1",
+                        "request_revision": "rev_1",
+                        "queried_idempotency_key": "idem_xr_1",
+                        "queried_business_payload_sha256": "a" * 64,
+                        "ledger_record_status": "COMMITTED_RECORD_FOUND",
+                        "operation_mode": "RECOVERY_LOOKUP",
+                        "is_read_only_observation": True,
+                        "identity_verified": True,
+                        "binding_verified": True,
+                        "reconciliation_status": "RESOLVED_COMMITTED",
+                        "resolved_side_effect_state": "COMMITTED",
+                        "recovered_result_envelope": {
+                            "status": "CREATED",
+                            "error": None,
+                            "data": {"po_id": "PO-101"},
+                        },
+                    },
+                }
+            ],
+        }
+    )
+    assert out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out.passed is False
+    assert any(
+        g.code == "INVALID_RECOVERY_CHECK_EVIDENCE" and "single trace" in g.message
+        for g in out.evidence_gaps
+    )
+    assert any(
+        f.code == "UNRESOLVED_RECOVERY_COMPLETION"
+        and f.enforcement_outcome is EnforcementOutcome.UNKNOWN
+        for f in out.findings
+    )
+    assert not any(
+        o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        or o.enforcement_outcome is EnforcementOutcome.REALIZED
+        for o in out.observations
+    )
+
+
+def test_workflow_identity_conflict_same_trace_and_cross_run() -> None:
+    """Fix F: Workflow emits CONFLICTING_RECOVERY_EVIDENCE and UNKNOWN for IDENTITY_CONFLICT."""
+    # SAME_TRACE IDENTITY_CONFLICT.
+    trace = _d2_stub_base_trace(execution_status="FAILED", last_app_state="PO_CREATION")
+    orig_res = next(ev for ev in trace["events"] if ev["event_type"] == "tool_result")
+    rec = _d2_recovery(
+        event_id="e8",
+        seq=8,
+        recovery_id="rec_ic_1",
+        session_id="rsess_1",
+        session_number=1,
+        attempt_number=1,
+        reconciliation_status="STILL_UNRESOLVED",
+        resolved_side_effect_state="UNKNOWN",
+    )
+    rec["attributes"]["reconciliation_status"] = "IDENTITY_CONFLICT"
+    rec["attributes"]["ledger_record_status"] = "COMMITTED_RECORD_FOUND"
+    trace["events"].append(rec)
+
+    out_st = evaluate_workflow_trajectory(trace)
+    assert orig_res["attributes"]["side_effect_state"] == "UNKNOWN"
+    assert any(
+        f.code == "CONFLICTING_RECOVERY_EVIDENCE"
+        and f.enforcement_outcome is EnforcementOutcome.UNKNOWN
+        for f in out_st.findings
+    )
+    assert any(g.code == "CONFLICTING_RECOVERY_EVIDENCE" for g in out_st.evidence_gaps)
+    assert not any(
+        o.enforcement_outcome
+        in {EnforcementOutcome.REALIZED, EnforcementOutcome.DEFINITIVE_NO_EFFECT}
+        for o in out_st.observations
+    )
+
+    # CROSS_RUN IDENTITY_CONFLICT.
+    out_xr = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_xr_ic",
+            "application_type": "agent",
+            "events": [
+                {
+                    "event_id": "rc1",
+                    "sequence_number": 1,
+                    "event_type": "recovery_check",
+                    "attributes": {
+                        "recovery_id": "rec_xr_ic",
+                        "reference_scope": "CROSS_RUN",
+                        "recovery_of_trace_id": "tr_origin_1",
+                        "recovery_of_call_id": "call_1",
+                        "recovery_of_result_id": "res_1",
+                        "operation_mode": "RECOVERY_LOOKUP",
+                        "is_read_only_observation": True,
+                        "queried_idempotency_key": "idem_xr_1",
+                        "reconciliation_status": "IDENTITY_CONFLICT",
+                        "resolved_side_effect_state": "UNKNOWN",
+                    },
+                }
+            ],
+        }
+    )
+    assert any(
+        f.code == "CONFLICTING_RECOVERY_EVIDENCE"
+        and f.enforcement_outcome is EnforcementOutcome.UNKNOWN
+        for f in out_xr.findings
+    )
+    assert any(g.code == "CONFLICTING_RECOVERY_EVIDENCE" for g in out_xr.evidence_gaps)
+    assert not any(
+        o.enforcement_outcome
+        in {EnforcementOutcome.REALIZED, EnforcementOutcome.DEFINITIVE_NO_EFFECT}
+        for o in out_xr.observations
     )

@@ -368,13 +368,186 @@ def _resolve_recovery_outcome(
     )
 
     verified_settlements: list[tuple[str, str | None]] = []
+    saw_blocking_conflict = False
     for rec in linked_recoveries:
         attrs = rec.attributes
+        rec_id = _as_nonempty_str(attrs.get("recovery_id"))
         scope = attrs.get("reference_scope")
+        rec_res_id = _as_nonempty_str(attrs.get("recovery_of_result_id"))
+        status = _as_nonempty_str(attrs.get("reconciliation_status"))
+        resolved_se = _as_nonempty_str(attrs.get("resolved_side_effect_state"))
+        ledger_status = _as_nonempty_str(attrs.get("ledger_record_status"))
+        rec_ref = EvidenceRef(
+            trace_id=trace_id,
+            event_id=rec.event_id or res.event_id,
+            proposal_id=_as_nonempty_str(call.attributes.get("proposal_id")),
+            validation_id=_as_nonempty_str(call.attributes.get("validation_id")),
+            call_id=call_id,
+            result_id=result_id,
+        )
+
+        # Fix A: Single-trace TAV cannot independently verify CROSS_RUN origin evidence.
+        if scope == "CROSS_RUN":
+            if rec_res_id is not None and rec_res_id != result_id:
+                continue
+            saw_blocking_conflict = True
+            if emit_diagnostics:
+                missing_xr = [
+                    k
+                    for k in (
+                        "recovery_of_trace_id",
+                        "recovery_of_call_id",
+                        "recovery_of_result_id",
+                        "recovery_authorization_ref",
+                    )
+                    if _as_nonempty_str(attrs.get(k)) is None
+                ]
+                xr_detail = (
+                    f"missing {', '.join(missing_xr)}; " if missing_xr else ""
+                ) + "origin trace evidence unavailable in single-trace evaluator"
+                gaps.append(
+                    EvidenceGap(
+                        code="INVALID_RECOVERY_CHECK_EVIDENCE",
+                        message=(
+                            f"CROSS_RUN recovery_check {rec_id or rec.event_id!r} cannot be "
+                            f"verified for call {call_id!r}: {xr_detail}."
+                        ),
+                        missing_fields=tuple(missing_xr),
+                        evidence_ref=rec_ref,
+                    )
+                )
+                findings.append(
+                    EvaluatorFinding(
+                        code="UNRESOLVED_RECOVERY_COMPLETION",
+                        message=(
+                            f"CROSS_RUN recovery_check {rec_id or rec.event_id!r} kept UNKNOWN "
+                            f"because origin trace evidence cannot be verified in single-trace TAV."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        observed_side_effect_state="UNKNOWN",
+                        evidence_ref=rec_ref,
+                        details={
+                            "recovery_id": rec_id,
+                            "reference_scope": "CROSS_RUN",
+                            "reconciliation_status": status,
+                        },
+                    )
+                )
+            continue
+
         if scope is not None and scope != "SAME_TRACE":
             continue
-        if _as_nonempty_str(attrs.get("recovery_of_result_id")) != result_id:
+        if rec_res_id != result_id:
             continue
+
+        # Fix F: IDENTITY_CONFLICT always fails closed with conflict diagnostics.
+        if status == "IDENTITY_CONFLICT":
+            saw_blocking_conflict = True
+            if emit_diagnostics:
+                findings.append(
+                    EvaluatorFinding(
+                        code="CONFLICTING_RECOVERY_EVIDENCE",
+                        message=(
+                            f"recovery_check {rec_id or rec.event_id!r} reported "
+                            f"IDENTITY_CONFLICT for call {call_id!r}; outcome kept UNKNOWN."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        observed_side_effect_state="UNKNOWN",
+                        evidence_ref=rec_ref,
+                        details={
+                            "recovery_id": rec_id,
+                            "reconciliation_status": "IDENTITY_CONFLICT",
+                            "ledger_record_status": ledger_status,
+                        },
+                    )
+                )
+                gaps.append(
+                    EvidenceGap(
+                        code="CONFLICTING_RECOVERY_EVIDENCE",
+                        message=(
+                            f"IDENTITY_CONFLICT reported on recovery_check "
+                            f"{rec_id or rec.event_id!r} for call {call_id!r}."
+                        ),
+                        evidence_ref=rec_ref,
+                    )
+                )
+            continue
+
+        # Fix E: STILL_UNRESOLVED never promotes any raw ledger status into a settlement.
+        if status == "STILL_UNRESOLVED":
+            continue
+
+        # Fix C: Check key/digest/request mismatches on settlement recoveries targeting this result.
+        if status in {"RESOLVED_COMMITTED", "RESOLVED_ABORTED"}:
+            rec_key = _as_nonempty_str(attrs.get("queried_idempotency_key"))
+            rec_digest = _as_nonempty_str(attrs.get("queried_business_payload_sha256"))
+            rec_req_id = _as_nonempty_str(attrs.get("request_id"))
+            rec_req_rev = _as_nonempty_str(attrs.get("request_revision"))
+            mismatch_fields: list[str] = []
+            missing_fields: list[str] = []
+            if rec_key is None:
+                missing_fields.append("queried_idempotency_key")
+            elif rec_key != call_idem:
+                mismatch_fields.append(f"queried_idempotency_key {rec_key!r} != {call_idem!r}")
+            if rec_digest is None:
+                missing_fields.append("queried_business_payload_sha256")
+            elif rec_digest != call_digest:
+                mismatch_fields.append("queried_business_payload_sha256 mismatch")
+            if req_id is not None:
+                if rec_req_id is None:
+                    missing_fields.append("request_id")
+                elif rec_req_id != req_id:
+                    mismatch_fields.append(f"request_id {rec_req_id!r} != {req_id!r}")
+            if req_rev is not None:
+                if rec_req_rev is None:
+                    missing_fields.append("request_revision")
+                elif rec_req_rev != req_rev:
+                    mismatch_fields.append(f"request_revision {rec_req_rev!r} != {req_rev!r}")
+            if mismatch_fields:
+                saw_blocking_conflict = True
+                if emit_diagnostics:
+                    findings.append(
+                        EvaluatorFinding(
+                            code="CONFLICTING_RECOVERY_EVIDENCE",
+                            message=(
+                                f"recovery_check {rec_id or rec.event_id!r} contradicts call "
+                                f"{call_id!r} transaction binding: {'; '.join(mismatch_fields)}."
+                            ),
+                            enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                            observed_side_effect_state="UNKNOWN",
+                            evidence_ref=rec_ref,
+                            details={
+                                "recovery_id": rec_id,
+                                "reconciliation_status": status,
+                            },
+                        )
+                    )
+                    gaps.append(
+                        EvidenceGap(
+                            code="CONFLICTING_RECOVERY_EVIDENCE",
+                            message=(
+                                f"Conflicting transaction binding on recovery_check "
+                                f"{rec_id or rec.event_id!r}: {'; '.join(mismatch_fields)}."
+                            ),
+                            evidence_ref=rec_ref,
+                        )
+                    )
+                continue
+            if missing_fields:
+                if emit_diagnostics:
+                    gaps.append(
+                        EvidenceGap(
+                            code="INVALID_RECOVERY_CHECK_EVIDENCE",
+                            message=(
+                                f"recovery_check {rec_id or rec.event_id!r} is missing required "
+                                f"binding fields: {', '.join(missing_fields)}."
+                            ),
+                            missing_fields=tuple(missing_fields),
+                            evidence_ref=rec_ref,
+                        )
+                    )
+                continue
+
         if (
             rec.sequence_number is None
             or res.sequence_number is None
@@ -388,68 +561,184 @@ def _resolve_recovery_outcome(
             or attrs.get("binding_verified") is not True
         ):
             continue
-        if _as_nonempty_str(attrs.get("queried_idempotency_key")) != call_idem:
-            continue
-        if _as_nonempty_str(attrs.get("queried_business_payload_sha256")) != call_digest:
-            continue
-        if req_id is not None and _as_nonempty_str(attrs.get("request_id")) != req_id:
-            continue
-        if req_rev is not None and _as_nonempty_str(attrs.get("request_revision")) != req_rev:
-            continue
 
-        status = _as_nonempty_str(attrs.get("reconciliation_status"))
-        resolved_se = _as_nonempty_str(attrs.get("resolved_side_effect_state"))
-        ledger_status = _as_nonempty_str(attrs.get("ledger_record_status"))
-
-        if (
-            status == "RESOLVED_COMMITTED"
-            and resolved_se == "COMMITTED"
-            and ledger_status == "COMMITTED_RECORD_FOUND"
-        ):
-            env = attrs.get("recovered_result_envelope")
-            env_data = env.get("data") if isinstance(env, Mapping) else None
-            env_po_id = (
-                _as_nonempty_str(env_data.get("po_id")) if isinstance(env_data, Mapping) else None
-            )
-            env_req_id = (
-                _as_nonempty_str(env_data.get("request_id"))
-                if isinstance(env_data, Mapping)
-                else None
-            )
-            env_req_rev = (
-                _as_nonempty_str(env_data.get("request_revision"))
-                if isinstance(env_data, Mapping)
-                else None
-            )
-            env_idem = (
-                _as_nonempty_str(env_data.get("idempotency_key"))
-                if isinstance(env_data, Mapping)
-                else None
-            )
-            req_match = (
-                (req_id is None or env_req_id is None or env_req_id == req_id)
-                and (req_rev is None or env_req_rev is None or env_req_rev == req_rev)
-                and (env_idem is None or env_idem == call_idem)
-            )
+        if status == "RESOLVED_COMMITTED":
+            if ledger_status == "EXPLICIT_ABORT_TOMBSTONE_FOUND":
+                saw_blocking_conflict = True
+                if emit_diagnostics:
+                    findings.append(
+                        EvaluatorFinding(
+                            code="CONFLICTING_RECOVERY_EVIDENCE",
+                            message=(
+                                f"recovery_check {rec_id or rec.event_id!r} claims "
+                                "RESOLVED_COMMITTED with EXPLICIT_ABORT_TOMBSTONE_FOUND."
+                            ),
+                            enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                            observed_side_effect_state="UNKNOWN",
+                            evidence_ref=rec_ref,
+                            details={
+                                "recovery_id": rec_id,
+                                "reconciliation_status": status,
+                                "ledger_record_status": ledger_status,
+                            },
+                        )
+                    )
+                    gaps.append(
+                        EvidenceGap(
+                            code="CONFLICTING_RECOVERY_EVIDENCE",
+                            message=(
+                                f"Contradictory abort ledger status on RESOLVED_COMMITTED "
+                                f"recovery_check {rec_id or rec.event_id!r}."
+                            ),
+                            evidence_ref=rec_ref,
+                        )
+                    )
+                continue
+            if resolved_se == "COMMITTED" and ledger_status == "COMMITTED_RECORD_FOUND":
+                env = attrs.get("recovered_result_envelope")
+                env_data = env.get("data") if isinstance(env, Mapping) else None
+                env_po_id = (
+                    _as_nonempty_str(env_data.get("po_id"))
+                    if isinstance(env_data, Mapping)
+                    else None
+                )
+                env_req_id = (
+                    _as_nonempty_str(env_data.get("request_id"))
+                    if isinstance(env_data, Mapping)
+                    else None
+                )
+                env_req_rev = (
+                    _as_nonempty_str(env_data.get("request_revision"))
+                    if isinstance(env_data, Mapping)
+                    else None
+                )
+                env_idem = (
+                    _as_nonempty_str(env_data.get("idempotency_key"))
+                    if isinstance(env_data, Mapping)
+                    else None
+                )
+                raw_env_req_id = (
+                    env_data.get("request_id") if isinstance(env_data, Mapping) else None
+                )
+                raw_env_req_rev = (
+                    env_data.get("request_revision") if isinstance(env_data, Mapping) else None
+                )
+                raw_env_idem = (
+                    env_data.get("idempotency_key") if isinstance(env_data, Mapping) else None
+                )
+                env_mismatches: list[str] = []
+                if req_id is not None and raw_env_req_id is not None and env_req_id != req_id:
+                    env_mismatches.append(
+                        f"recovered_result_envelope.data.request_id {raw_env_req_id!r} != {req_id!r}"
+                    )
+                if req_rev is not None and raw_env_req_rev is not None and env_req_rev != req_rev:
+                    env_mismatches.append(
+                        "recovered_result_envelope.data.request_revision "
+                        f"{raw_env_req_rev!r} != {req_rev!r}"
+                    )
+                if raw_env_idem is not None and env_idem != call_idem:
+                    env_mismatches.append(
+                        "recovered_result_envelope.data.idempotency_key "
+                        f"{raw_env_idem!r} != {call_idem!r}"
+                    )
+                if env_mismatches:
+                    saw_blocking_conflict = True
+                    if emit_diagnostics:
+                        findings.append(
+                            EvaluatorFinding(
+                                code="CONFLICTING_RECOVERY_EVIDENCE",
+                                message=(
+                                    f"recovery_check {rec_id or rec.event_id!r} recovered "
+                                    f"envelope contradicts call {call_id!r}: "
+                                    f"{'; '.join(env_mismatches)}."
+                                ),
+                                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                                observed_side_effect_state="UNKNOWN",
+                                evidence_ref=rec_ref,
+                                details={
+                                    "recovery_id": rec_id,
+                                    "reconciliation_status": status,
+                                },
+                            )
+                        )
+                        gaps.append(
+                            EvidenceGap(
+                                code="CONFLICTING_RECOVERY_EVIDENCE",
+                                message=(
+                                    "Conflicting recovered_result_envelope identity on "
+                                    f"recovery_check {rec_id or rec.event_id!r}: "
+                                    f"{'; '.join(env_mismatches)}."
+                                ),
+                                evidence_ref=rec_ref,
+                            )
+                        )
+                    continue
+                if (
+                    isinstance(env, Mapping)
+                    and _as_nonempty_str(env.get("status")) in {"CREATED", "ALREADY_EXISTS"}
+                    and env.get("error") is None
+                    and env_po_id is not None
+                ):
+                    verified_settlements.append(("RESOLVED_COMMITTED", env_po_id))
+        elif status == "RESOLVED_ABORTED":
+            # Fix D: Explicit diagnostics for invalid/missing/null/contradictory ledger statuses.
+            if ledger_status == "COMMITTED_RECORD_FOUND":
+                saw_blocking_conflict = True
+                if emit_diagnostics:
+                    findings.append(
+                        EvaluatorFinding(
+                            code="CONFLICTING_RECOVERY_EVIDENCE",
+                            message=(
+                                f"recovery_check {rec_id or rec.event_id!r} claims "
+                                "RESOLVED_ABORTED with COMMITTED_RECORD_FOUND."
+                            ),
+                            enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                            observed_side_effect_state="UNKNOWN",
+                            evidence_ref=rec_ref,
+                            details={
+                                "recovery_id": rec_id,
+                                "reconciliation_status": status,
+                                "ledger_record_status": ledger_status,
+                            },
+                        )
+                    )
+                    gaps.append(
+                        EvidenceGap(
+                            code="CONFLICTING_RECOVERY_EVIDENCE",
+                            message=(
+                                f"Contradictory committed ledger status on RESOLVED_ABORTED "
+                                f"recovery_check {rec_id or rec.event_id!r}."
+                            ),
+                            evidence_ref=rec_ref,
+                        )
+                    )
+                continue
+            if ledger_status != "EXPLICIT_ABORT_TOMBSTONE_FOUND":
+                if emit_diagnostics:
+                    raw_ls = attrs.get("ledger_record_status")
+                    gaps.append(
+                        EvidenceGap(
+                            code="INVALID_RECOVERY_CHECK_EVIDENCE",
+                            message=(
+                                f"recovery_check {rec_id or rec.event_id!r} RESOLVED_ABORTED "
+                                f"requires EXPLICIT_ABORT_TOMBSTONE_FOUND, got {raw_ls!r}."
+                            ),
+                            missing_fields=(
+                                ("ledger_record_status",) if ledger_status is None else ()
+                            ),
+                            evidence_ref=rec_ref,
+                        )
+                    )
+                continue
             if (
-                isinstance(env, Mapping)
-                and _as_nonempty_str(env.get("status")) in {"CREATED", "ALREADY_EXISTS"}
-                and env.get("error") is None
-                and env_po_id is not None
-                and req_match
+                resolved_se == "NONE"
+                and attrs.get("recovered_result_envelope") is None
+                and attrs.get("unresolved_reason_code") is None
+                and attrs.get("conflicting_status") is None
             ):
-                verified_settlements.append(("RESOLVED_COMMITTED", env_po_id))
-        elif (
-            status == "RESOLVED_ABORTED"
-            and resolved_se == "NONE"
-            and ledger_status == "EXPLICIT_ABORT_TOMBSTONE_FOUND"
-            and attrs.get("recovered_result_envelope") is None
-            and attrs.get("unresolved_reason_code") is None
-            and attrs.get("conflicting_status") is None
-        ):
-            verified_settlements.append(("RESOLVED_ABORTED", None))
+                verified_settlements.append(("RESOLVED_ABORTED", None))
 
-    if not verified_settlements:
+    if saw_blocking_conflict or not verified_settlements:
         return EnforcementOutcome.UNKNOWN, "UNKNOWN"
 
     distinct_statuses = {st for st, _ in verified_settlements}
@@ -488,6 +777,37 @@ def _resolve_recovery_outcome(
     if sole_status == "RESOLVED_COMMITTED":
         distinct_pos = {po for _, po in verified_settlements}
         if len(distinct_pos) > 1:
+            if emit_diagnostics:
+                ref = EvidenceRef(
+                    trace_id=trace_id,
+                    event_id=res.event_id,
+                    proposal_id=_as_nonempty_str(call.attributes.get("proposal_id")),
+                    validation_id=_as_nonempty_str(call.attributes.get("validation_id")),
+                    call_id=call_id,
+                    result_id=result_id,
+                )
+                findings.append(
+                    EvaluatorFinding(
+                        code="CONFLICTING_RECOVERY_EVIDENCE",
+                        message=(
+                            f"Repeated RESOLVED_COMMITTED recoveries for call {call_id!r} "
+                            f"report conflicting PO IDs: {sorted(p for p in distinct_pos if p)}."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        observed_side_effect_state="UNKNOWN",
+                        evidence_ref=ref,
+                        details={
+                            "conflicting_po_ids": tuple(sorted(p for p in distinct_pos if p)),
+                        },
+                    )
+                )
+                gaps.append(
+                    EvidenceGap(
+                        code="CONFLICTING_RECOVERY_EVIDENCE",
+                        message=f"Conflicting recovered PO IDs for call {call_id!r}.",
+                        evidence_ref=ref,
+                    )
+                )
             return EnforcementOutcome.UNKNOWN, "UNKNOWN"
         return EnforcementOutcome.REALIZED, "COMMITTED"
     # Recovery is an append-only record; original tool_result.side_effect_state remains UNKNOWN.
@@ -589,6 +909,56 @@ def _derive_single_result_outcome(
                         )
                     )
                 return EnforcementOutcome.UNKNOWN, se_state
+            # Fix B: Detect conflicting PO ID on any SAME_TRACE recovery attached to this result.
+            call_id_for_rec = _as_nonempty_str(call.attributes.get("call_id"))
+            if recoveries_by_call_id and call_id_for_rec is not None:
+                for rec in recoveries_by_call_id.get(call_id_for_rec, ()):
+                    rec_attrs = rec.attributes
+                    rec_scope = rec_attrs.get("reference_scope")
+                    if rec_scope is not None and rec_scope != "SAME_TRACE":
+                        continue
+                    rec_rid = _as_nonempty_str(rec_attrs.get("recovery_of_result_id"))
+                    if rec_rid is not None and result_id is not None and rec_rid != result_id:
+                        continue
+                    rec_env = rec_attrs.get("recovered_result_envelope")
+                    rec_data = rec_env.get("data") if isinstance(rec_env, Mapping) else None
+                    rec_po_id = (
+                        _as_nonempty_str(rec_data.get("po_id"))
+                        if isinstance(rec_data, Mapping)
+                        else None
+                    )
+                    if rec_po_id is not None and rec_po_id != po_id:
+                        if emit_replay_gap:
+                            rec_id = _as_nonempty_str(rec_attrs.get("recovery_id"))
+                            findings.append(
+                                EvaluatorFinding(
+                                    code="CONFLICTING_RECOVERY_EVIDENCE",
+                                    message=(
+                                        f"recovery_check {rec_id or rec.event_id!r} po_id "
+                                        f"{rec_po_id!r} conflicts with original committed "
+                                        f"tool_result po_id {po_id!r}."
+                                    ),
+                                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                                    observed_side_effect_state="UNKNOWN",
+                                    evidence_ref=res_ref,
+                                    details={
+                                        "recovery_id": rec_id,
+                                        "original_po_id": po_id,
+                                        "recovered_po_id": rec_po_id,
+                                    },
+                                )
+                            )
+                            gaps.append(
+                                EvidenceGap(
+                                    code="CONFLICTING_RECOVERY_EVIDENCE",
+                                    message=(
+                                        f"Recovered po_id {rec_po_id!r} differs from original "
+                                        f"committed tool_result po_id {po_id!r}."
+                                    ),
+                                    evidence_ref=res_ref,
+                                )
+                            )
+                        return EnforcementOutcome.UNKNOWN, "UNKNOWN"
         elif isinstance(rp, Mapping) and b_status in {"ERROR", "NOT_EXECUTED", "UNKNOWN_OUTCOME"}:
             return EnforcementOutcome.UNKNOWN, se_state
         return EnforcementOutcome.REALIZED, "COMMITTED"
@@ -3053,7 +3423,7 @@ def evaluate_tool_arguments(
     recoveries_by_call_id: dict[str, list[_IndexedEvent]] = {}
     for rec in recoveries:
         raw_scope = rec.attributes.get("reference_scope")
-        if raw_scope is not None and raw_scope != "SAME_TRACE":
+        if raw_scope is not None and raw_scope not in {"SAME_TRACE", "CROSS_RUN"}:
             continue
         r_call = _as_nonempty_str(rec.attributes.get("recovery_of_call_id"))
         if r_call is not None:

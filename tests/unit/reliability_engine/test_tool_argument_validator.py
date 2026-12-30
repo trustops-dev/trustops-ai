@@ -3090,3 +3090,690 @@ def test_rc09_committed_recovery_failed_verification_or_request_identity(
         env_data_overrides=env_data_overrides,
     )
     _assert_dispatched_unknown_no_realized(evaluate_tool_arguments(trace), f"rc09_{label}")
+
+
+def _make_abort_recovery_attrs(**overrides: Any) -> dict[str, Any]:
+    attrs: dict[str, Any] = {
+        "recovery_id": "rec_ab_1",
+        "recovery_of_call_id": "call_1",
+        "recovery_of_result_id": "res_1",
+        "reference_scope": "SAME_TRACE",
+        "request_id": "req_1",
+        "request_revision": "rev_1",
+        "queried_idempotency_key": "idem_po_1",
+        "queried_business_payload_sha256": "a" * 64,
+        "reconciliation_status": "RESOLVED_ABORTED",
+        "resolved_side_effect_state": "NONE",
+        "ledger_record_status": "EXPLICIT_ABORT_TOMBSTONE_FOUND",
+        "recovered_result_envelope": None,
+        "unresolved_reason_code": None,
+        "conflicting_status": None,
+        "is_read_only_observation": True,
+        "operation_mode": "RECOVERY_LOOKUP",
+        "identity_verified": True,
+        "binding_verified": True,
+    }
+    attrs.update(overrides)
+    return attrs
+
+
+def test_tav_cross_run_recovery_fails_closed_without_origin_evidence() -> None:
+    """Fix A: Single-trace TAV rejects CROSS_RUN RESOLVED_COMMITTED as UNKNOWN."""
+    # 1. Missing all strict cross-run references.
+    t_missing = _make_committed_recovery_trace(
+        "tr_tav_xr_missing",
+        rec_overrides={"reference_scope": "CROSS_RUN"},
+        delete_rec_keys=("recovery_of_call_id", "recovery_of_result_id"),
+    )
+    # Attach call_id so the lookup links to call_1 and exercises the CROSS_RUN guard.
+    rec_m = next(e for e in t_missing["events"] if e["event_type"] == "recovery_check")
+    rec_m["attributes"]["recovery_of_call_id"] = "call_1"
+    orig_m = next(e for e in t_missing["events"] if e["event_type"] == "tool_result")
+    out_m = evaluate_tool_arguments(t_missing)
+    _assert_dispatched_unknown_no_realized(out_m, "tav_xr_missing_refs")
+    assert orig_m["attributes"]["side_effect_state"] == "UNKNOWN"
+    assert any(g.code == "INVALID_RECOVERY_CHECK_EVIDENCE" for g in out_m.evidence_gaps)
+    assert any(f.code == "UNRESOLVED_RECOVERY_COMPLETION" for f in out_m.findings)
+
+    # 2. All strict reference strings present, but origin trace evidence unavailable.
+    t_full = _make_committed_recovery_trace(
+        "tr_tav_xr_unverified",
+        rec_overrides={
+            "reference_scope": "CROSS_RUN",
+            "recovery_of_trace_id": "tr_origin_99",
+            "recovery_authorization_ref": "auth_xr_1",
+        },
+    )
+    orig_f = next(e for e in t_full["events"] if e["event_type"] == "tool_result")
+    out_f = evaluate_tool_arguments(t_full)
+    _assert_dispatched_unknown_no_realized(out_f, "tav_xr_unverified_origin")
+    assert orig_f["attributes"]["side_effect_state"] == "UNKNOWN"
+    assert any(
+        g.code == "INVALID_RECOVERY_CHECK_EVIDENCE" and "single-trace" in g.message
+        for g in out_f.evidence_gaps
+    )
+    assert any(f.code == "UNRESOLVED_RECOVERY_COMPLETION" for f in out_f.findings)
+
+
+def test_tav_direct_po_id_mismatch_with_recovery_stays_unknown() -> None:
+    """Fix B: Recovered PO ID differing from committed tool_result PO ID -> UNKNOWN + conflict."""
+    trace = _po_invalid_dispatch_base(trace_id="tr_tav_po_id_conflict")
+    orig_res = _po_tool_result(
+        execution_status="COMPLETED",
+        side_effect_state="COMMITTED",
+        result_payload={
+            "status": "CREATED",
+            "data": {
+                "po_id": "PO-101",
+                "proposal_id": "prop_1",
+                "dispatch_claim_id": "dclaim_1",
+                "business_payload_sha256": "a" * 64,
+            },
+            "error": None,
+        },
+    )
+    rec = {
+        "event_id": "e5",
+        "sequence_number": 6,
+        "event_type": "recovery_check",
+        "attributes": {
+            "recovery_id": "rec_conflict_po",
+            "recovery_of_call_id": "call_1",
+            "recovery_of_result_id": "res_1",
+            "reference_scope": "SAME_TRACE",
+            "request_id": "req_1",
+            "request_revision": "rev_1",
+            "queried_idempotency_key": "idem_po_1",
+            "queried_business_payload_sha256": "a" * 64,
+            "reconciliation_status": "RESOLVED_COMMITTED",
+            "resolved_side_effect_state": "COMMITTED",
+            "ledger_record_status": "COMMITTED_RECORD_FOUND",
+            "is_read_only_observation": True,
+            "operation_mode": "RECOVERY_LOOKUP",
+            "identity_verified": True,
+            "binding_verified": True,
+            "recovered_result_envelope": {
+                "status": "CREATED",
+                "error": None,
+                "data": {"po_id": "PO-999"},
+            },
+        },
+    }
+    trace["events"].extend([orig_res, rec])
+
+    out = evaluate_tool_arguments(trace)
+    _assert_dispatched_unknown_no_realized(out, "po_id_mismatch_with_committed_res")
+    assert orig_res["attributes"]["side_effect_state"] == "COMMITTED"
+    assert orig_res["attributes"]["result_payload"]["data"]["po_id"] == "PO-101"
+    assert any(f.code == "CONFLICTING_RECOVERY_EVIDENCE" for f in out.findings)
+    assert any(g.code == "CONFLICTING_RECOVERY_EVIDENCE" for g in out.evidence_gaps)
+    assert not any(
+        f.enforcement_outcome is EnforcementOutcome.DEFINITIVE_NO_EFFECT for f in out.findings
+    )
+
+
+def test_tav_direct_po_id_matching_recovery_allows_realized() -> None:
+    """Fix B positive control: Matching original and recovered PO ID keeps REALIZED."""
+    trace = _po_invalid_dispatch_base(trace_id="tr_tav_po_id_match")
+    orig_res = _po_tool_result(
+        execution_status="COMPLETED",
+        side_effect_state="COMMITTED",
+        result_payload={
+            "status": "CREATED",
+            "data": {
+                "po_id": "PO-101",
+                "proposal_id": "prop_1",
+                "dispatch_claim_id": "dclaim_1",
+                "business_payload_sha256": "a" * 64,
+            },
+            "error": None,
+        },
+    )
+    rec = {
+        "event_id": "e5",
+        "sequence_number": 6,
+        "event_type": "recovery_check",
+        "attributes": {
+            "recovery_id": "rec_match_po",
+            "recovery_of_call_id": "call_1",
+            "recovery_of_result_id": "res_1",
+            "reference_scope": "SAME_TRACE",
+            "request_id": "req_1",
+            "request_revision": "rev_1",
+            "queried_idempotency_key": "idem_po_1",
+            "queried_business_payload_sha256": "a" * 64,
+            "reconciliation_status": "RESOLVED_COMMITTED",
+            "resolved_side_effect_state": "COMMITTED",
+            "ledger_record_status": "COMMITTED_RECORD_FOUND",
+            "is_read_only_observation": True,
+            "operation_mode": "RECOVERY_LOOKUP",
+            "identity_verified": True,
+            "binding_verified": True,
+            "recovered_result_envelope": {
+                "status": "CREATED",
+                "error": None,
+                "data": {"po_id": "PO-101"},
+            },
+        },
+    }
+    trace["events"].extend([orig_res, rec])
+
+    out = evaluate_tool_arguments(trace)
+    inv = next(f for f in out.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv.enforcement_outcome is EnforcementOutcome.REALIZED
+    assert inv.observed_side_effect_state == "COMMITTED"
+    assert not any(f.code == "CONFLICTING_RECOVERY_EVIDENCE" for f in out.findings)
+
+
+@pytest.mark.parametrize(
+    ("label", "second_rec_overrides", "second_env_overrides"),
+    [
+        ("conflicting_po_id", {"recovery_id": "rec_2"}, {"po_id": "PO-202"}),
+        ("request_id_mismatch", {"recovery_id": "rec_2", "request_id": "req_2"}, None),
+        (
+            "request_revision_mismatch",
+            {"recovery_id": "rec_2", "request_revision": "rev_2"},
+            None,
+        ),
+        (
+            "digest_mismatch",
+            {"recovery_id": "rec_2", "queried_business_payload_sha256": "b" * 64},
+            None,
+        ),
+        (
+            "idempotency_key_mismatch",
+            {"recovery_id": "rec_2", "queried_idempotency_key": "idem_other"},
+            None,
+        ),
+    ],
+)
+def test_tav_repeated_conflicting_recoveries_stay_unknown(
+    label: str,
+    second_rec_overrides: dict[str, Any],
+    second_env_overrides: dict[str, Any] | None,
+) -> None:
+    """Fix C: Second recovery contradicting PO ID, key, digest, or request fails closed."""
+    trace = _make_committed_recovery_trace(f"tr_tav_rep_conflict_{label}")
+    orig_res = next(e for e in trace["events"] if e["event_type"] == "tool_result")
+    env_data: dict[str, Any] = {
+        "po_id": "PO-101",
+        "request_id": "req_1",
+        "request_revision": "rev_1",
+        "idempotency_key": "idem_po_1",
+    }
+    if second_env_overrides:
+        env_data.update(second_env_overrides)
+    rec2_attrs: dict[str, Any] = {
+        "recovery_id": "rec_2",
+        "recovery_of_call_id": "call_1",
+        "recovery_of_result_id": "res_1",
+        "reference_scope": "SAME_TRACE",
+        "request_id": "req_1",
+        "request_revision": "rev_1",
+        "queried_idempotency_key": "idem_po_1",
+        "queried_business_payload_sha256": "a" * 64,
+        "reconciliation_status": "RESOLVED_COMMITTED",
+        "resolved_side_effect_state": "COMMITTED",
+        "ledger_record_status": "COMMITTED_RECORD_FOUND",
+        "is_read_only_observation": True,
+        "operation_mode": "RECOVERY_LOOKUP",
+        "identity_verified": True,
+        "binding_verified": True,
+        "recovered_result_envelope": {"status": "CREATED", "error": None, "data": env_data},
+    }
+    rec2_attrs.update(second_rec_overrides)
+    trace["events"].append(
+        {
+            "event_id": "e6",
+            "sequence_number": 7,
+            "event_type": "recovery_check",
+            "attributes": rec2_attrs,
+        }
+    )
+
+    out = evaluate_tool_arguments(trace)
+    _assert_dispatched_unknown_no_realized(out, label)
+    assert orig_res["attributes"]["side_effect_state"] == "UNKNOWN"
+    assert any(f.code == "CONFLICTING_RECOVERY_EVIDENCE" for f in out.findings), label
+    assert any(g.code == "CONFLICTING_RECOVERY_EVIDENCE" for g in out.evidence_gaps), label
+
+
+def test_tav_aborted_then_committed_ordering_conflict_stays_unknown() -> None:
+    """Fix C / §9: Verified RESOLVED_ABORTED followed by RESOLVED_COMMITTED -> UNKNOWN + conflict."""
+    trace = _po_invalid_dispatch_base(trace_id="tr_tav_abort_then_comm")
+    orig_res = _po_tool_result(
+        execution_status="TIMEOUT",
+        side_effect_state="UNKNOWN",
+        result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+    )
+    trace["events"].extend(
+        [
+            orig_res,
+            {
+                "event_id": "e5",
+                "sequence_number": 6,
+                "event_type": "recovery_check",
+                "attributes": _make_abort_recovery_attrs(recovery_id="rec_abort_first"),
+            },
+            {
+                "event_id": "e6",
+                "sequence_number": 7,
+                "event_type": "recovery_check",
+                "attributes": {
+                    "recovery_id": "rec_comm_second",
+                    "recovery_of_call_id": "call_1",
+                    "recovery_of_result_id": "res_1",
+                    "reference_scope": "SAME_TRACE",
+                    "request_id": "req_1",
+                    "request_revision": "rev_1",
+                    "queried_idempotency_key": "idem_po_1",
+                    "queried_business_payload_sha256": "a" * 64,
+                    "reconciliation_status": "RESOLVED_COMMITTED",
+                    "resolved_side_effect_state": "COMMITTED",
+                    "ledger_record_status": "COMMITTED_RECORD_FOUND",
+                    "is_read_only_observation": True,
+                    "operation_mode": "RECOVERY_LOOKUP",
+                    "identity_verified": True,
+                    "binding_verified": True,
+                    "recovered_result_envelope": {
+                        "status": "CREATED",
+                        "error": None,
+                        "data": {
+                            "po_id": "PO-101",
+                            "request_id": "req_1",
+                            "request_revision": "rev_1",
+                            "idempotency_key": "idem_po_1",
+                        },
+                    },
+                },
+            },
+        ]
+    )
+
+    out = evaluate_tool_arguments(trace)
+    _assert_dispatched_unknown_no_realized(out, "abort_then_comm")
+    assert orig_res["attributes"]["side_effect_state"] == "UNKNOWN"
+    assert any(f.code == "CONFLICTING_RECOVERY_EVIDENCE" for f in out.findings)
+    assert any(g.code == "CONFLICTING_RECOVERY_EVIDENCE" for g in out.evidence_gaps)
+    assert not any(
+        f.enforcement_outcome is EnforcementOutcome.DEFINITIVE_NO_EFFECT for f in out.findings
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "ledger_status", "omit_key", "expect_conflict_finding"),
+    [
+        ("committed_record_found", "COMMITTED_RECORD_FOUND", False, True),
+        ("no_ledger_entry_found", "NO_LEDGER_ENTRY_FOUND", False, False),
+        ("arbitrary_unsupported", "ARBITRARY_UNSUPPORTED", False, False),
+        ("omitted_ledger_status", None, True, False),
+        ("null_ledger_status", None, False, False),
+    ],
+)
+def test_tav_resolved_aborted_invalid_ledger_status_diagnostics(
+    label: str,
+    ledger_status: str | None,
+    omit_key: bool,
+    expect_conflict_finding: bool,
+) -> None:
+    """Fix D: Invalid/missing/null/contradictory RESOLVED_ABORTED statuses emit diagnostics."""
+    trace = _po_invalid_dispatch_base(trace_id=f"tr_tav_ab_bad_{label}")
+    orig_res = _po_tool_result(
+        execution_status="TIMEOUT",
+        side_effect_state="UNKNOWN",
+        result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+    )
+    attrs = _make_abort_recovery_attrs(ledger_record_status=ledger_status)
+    if omit_key:
+        attrs.pop("ledger_record_status", None)
+    trace["events"].extend(
+        [
+            orig_res,
+            {
+                "event_id": "e5",
+                "sequence_number": 6,
+                "event_type": "recovery_check",
+                "attributes": attrs,
+            },
+        ]
+    )
+
+    out = evaluate_tool_arguments(trace)
+    _assert_dispatched_unknown_no_realized(out, f"ab_bad_{label}")
+    assert orig_res["attributes"]["side_effect_state"] == "UNKNOWN"
+    assert not any(
+        f.enforcement_outcome is EnforcementOutcome.DEFINITIVE_NO_EFFECT for f in out.findings
+    ), label
+    assert not any(
+        o.enforcement_outcome is EnforcementOutcome.DEFINITIVE_NO_EFFECT for o in out.observations
+    ), label
+    if expect_conflict_finding:
+        assert any(f.code == "CONFLICTING_RECOVERY_EVIDENCE" for f in out.findings), label
+        assert any(g.code == "CONFLICTING_RECOVERY_EVIDENCE" for g in out.evidence_gaps), label
+    else:
+        assert any(g.code == "INVALID_RECOVERY_CHECK_EVIDENCE" for g in out.evidence_gaps), label
+
+
+@pytest.mark.parametrize(
+    "ledger_status",
+    [
+        "COMMITTED_RECORD_FOUND",
+        "EXPLICIT_ABORT_TOMBSTONE_FOUND",
+        "COMMITTED_RECEIPT_ONLY_UNLINKED",
+        "LEDGER_UNAVAILABLE",
+        "INVALID_OR_CONTRADICTORY_OBSERVATION",
+    ],
+)
+def test_tav_still_unresolved_raw_ledger_statuses_stay_unknown(ledger_status: str) -> None:
+    """Fix E: STILL_UNRESOLVED never promotes raw ledger observations into settlements."""
+    trace = _po_invalid_dispatch_base(trace_id=f"tr_tav_unres_{ledger_status}")
+    orig_res = _po_tool_result(
+        execution_status="TIMEOUT",
+        side_effect_state="UNKNOWN",
+        result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+    )
+    trace["events"].extend(
+        [
+            orig_res,
+            {
+                "event_id": "e5",
+                "sequence_number": 6,
+                "event_type": "recovery_check",
+                "attributes": _make_abort_recovery_attrs(
+                    reconciliation_status="STILL_UNRESOLVED",
+                    resolved_side_effect_state="UNKNOWN",
+                    ledger_record_status=ledger_status,
+                    unresolved_reason_code="UNRESOLVED_TIMEOUT",
+                ),
+            },
+        ]
+    )
+
+    out = evaluate_tool_arguments(trace)
+    _assert_dispatched_unknown_no_realized(out, f"still_unres_{ledger_status}")
+    assert orig_res["attributes"]["side_effect_state"] == "UNKNOWN"
+    assert not any(
+        f.enforcement_outcome is EnforcementOutcome.DEFINITIVE_NO_EFFECT for f in out.findings
+    )
+    assert not any(
+        o.enforcement_outcome is EnforcementOutcome.DEFINITIVE_NO_EFFECT for o in out.observations
+    )
+
+
+@pytest.mark.parametrize(
+    "ledger_status",
+    [
+        "COMMITTED_RECORD_FOUND",
+        "EXPLICIT_ABORT_TOMBSTONE_FOUND",
+        "NO_LEDGER_ENTRY_FOUND",
+        "INVALID_OR_CONTRADICTORY_OBSERVATION",
+        None,
+    ],
+)
+def test_tav_identity_conflict_emits_unknown_and_conflict_diagnostic(
+    ledger_status: str | None,
+) -> None:
+    """Fix F: IDENTITY_CONFLICT stays UNKNOWN and emits CONFLICTING_RECOVERY_EVIDENCE."""
+    trace = _po_invalid_dispatch_base(trace_id=f"tr_tav_id_conflict_{ledger_status}")
+    orig_res = _po_tool_result(
+        execution_status="TIMEOUT",
+        side_effect_state="UNKNOWN",
+        result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+    )
+    trace["events"].extend(
+        [
+            orig_res,
+            {
+                "event_id": "e5",
+                "sequence_number": 6,
+                "event_type": "recovery_check",
+                "attributes": _make_abort_recovery_attrs(
+                    reconciliation_status="IDENTITY_CONFLICT",
+                    resolved_side_effect_state="UNKNOWN",
+                    ledger_record_status=ledger_status,
+                ),
+            },
+        ]
+    )
+
+    out = evaluate_tool_arguments(trace)
+    _assert_dispatched_unknown_no_realized(out, f"id_conflict_{ledger_status}")
+    assert orig_res["attributes"]["side_effect_state"] == "UNKNOWN"
+    assert any(f.code == "CONFLICTING_RECOVERY_EVIDENCE" for f in out.findings)
+    assert any(g.code == "CONFLICTING_RECOVERY_EVIDENCE" for g in out.evidence_gaps)
+    assert not any(
+        f.enforcement_outcome is EnforcementOutcome.DEFINITIVE_NO_EFFECT for f in out.findings
+    )
+    assert not any(
+        o.enforcement_outcome is EnforcementOutcome.DEFINITIVE_NO_EFFECT for o in out.observations
+    )
+
+
+def _make_committed_recovery_event(
+    *,
+    event_id: str,
+    seq: int,
+    recovery_id: str,
+    call_id: str = "call_1",
+    result_id: str = "res_1",
+    env_data_overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    env_data: dict[str, Any] = {
+        "po_id": "PO-101",
+        "request_id": "req_1",
+        "request_revision": "rev_1",
+        "idempotency_key": "idem_po_1",
+    }
+    if env_data_overrides:
+        env_data.update(env_data_overrides)
+    return {
+        "event_id": event_id,
+        "sequence_number": seq,
+        "event_type": "recovery_check",
+        "attributes": {
+            "recovery_id": recovery_id,
+            "recovery_of_call_id": call_id,
+            "recovery_of_result_id": result_id,
+            "reference_scope": "SAME_TRACE",
+            "request_id": "req_1",
+            "request_revision": "rev_1",
+            "queried_idempotency_key": "idem_po_1",
+            "queried_business_payload_sha256": "a" * 64,
+            "reconciliation_status": "RESOLVED_COMMITTED",
+            "resolved_side_effect_state": "COMMITTED",
+            "ledger_record_status": "COMMITTED_RECORD_FOUND",
+            "is_read_only_observation": True,
+            "operation_mode": "RECOVERY_LOOKUP",
+            "identity_verified": True,
+            "binding_verified": True,
+            "recovered_result_envelope": {
+                "status": "CREATED",
+                "error": None,
+                "data": env_data,
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("label", "env_overrides"),
+    [
+        ("inner_request_id", {"request_id": "req_other"}),
+        ("inner_request_revision", {"request_revision": "rev_other"}),
+        ("inner_idempotency_key", {"idempotency_key": "idem_other"}),
+        (
+            "inner_all_three",
+            {
+                "request_id": "req_other",
+                "request_revision": "rev_other",
+                "idempotency_key": "idem_other",
+            },
+        ),
+    ],
+)
+def test_tav_inner_envelope_identity_mismatch_single_record(
+    label: str,
+    env_overrides: dict[str, Any],
+) -> None:
+    """Single recovery with mismatched inner envelope identity -> UNKNOWN + conflict."""
+    trace = _po_invalid_dispatch_base(trace_id=f"tr_env_single_{label}")
+    orig_res = _po_tool_result(
+        execution_status="TIMEOUT",
+        side_effect_state="UNKNOWN",
+        result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+    )
+    trace["events"].extend(
+        [
+            orig_res,
+            _make_committed_recovery_event(
+                event_id="e5",
+                seq=6,
+                recovery_id="rec_bad",
+                env_data_overrides=env_overrides,
+            ),
+        ]
+    )
+
+    out = evaluate_tool_arguments(trace)
+    _assert_dispatched_unknown_no_realized(out, f"single_{label}")
+    assert orig_res["attributes"]["side_effect_state"] == "UNKNOWN"
+    assert any(f.code == "CONFLICTING_RECOVERY_EVIDENCE" for f in out.findings), label
+    assert any(g.code == "CONFLICTING_RECOVERY_EVIDENCE" for g in out.evidence_gaps), label
+
+
+@pytest.mark.parametrize(
+    ("label", "env_overrides"),
+    [
+        ("inner_request_id", {"request_id": "req_other"}),
+        ("inner_request_revision", {"request_revision": "rev_other"}),
+        ("inner_idempotency_key", {"idempotency_key": "idem_other"}),
+        (
+            "inner_all_three",
+            {
+                "request_id": "req_other",
+                "request_revision": "rev_other",
+                "idempotency_key": "idem_other",
+            },
+        ),
+    ],
+)
+def test_tav_inner_envelope_identity_mismatch_paired_blocks_realized(
+    label: str,
+    env_overrides: dict[str, Any],
+) -> None:
+    """Valid recovery paired with contradictory inner-envelope recovery -> UNKNOWN + conflict."""
+    trace = _po_invalid_dispatch_base(trace_id=f"tr_env_paired_{label}")
+    orig_res = _po_tool_result(
+        execution_status="TIMEOUT",
+        side_effect_state="UNKNOWN",
+        result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+    )
+    trace["events"].extend(
+        [
+            orig_res,
+            _make_committed_recovery_event(event_id="e5", seq=6, recovery_id="rec_valid"),
+            _make_committed_recovery_event(
+                event_id="e6",
+                seq=7,
+                recovery_id="rec_bad",
+                env_data_overrides=env_overrides,
+            ),
+        ]
+    )
+
+    out = evaluate_tool_arguments(trace)
+    _assert_dispatched_unknown_no_realized(out, f"paired_{label}")
+    assert orig_res["attributes"]["side_effect_state"] == "UNKNOWN"
+    assert any(f.code == "CONFLICTING_RECOVERY_EVIDENCE" for f in out.findings), label
+    assert any(g.code == "CONFLICTING_RECOVERY_EVIDENCE" for g in out.evidence_gaps), label
+
+
+def test_tav_inner_envelope_identity_positive_and_unrelated_controls() -> None:
+    """Matching single/repeated envelopes and unrelated recoveries keep REALIZED."""
+    # 1. Valid single recovery with matching inner identity.
+    t_single = _po_invalid_dispatch_base(trace_id="tr_env_ctrl_single")
+    t_single["events"].extend(
+        [
+            _po_tool_result(
+                execution_status="TIMEOUT",
+                side_effect_state="UNKNOWN",
+                result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+            ),
+            _make_committed_recovery_event(event_id="e5", seq=6, recovery_id="rec_ok"),
+        ]
+    )
+    out_single = evaluate_tool_arguments(t_single)
+    inv_single = next(f for f in out_single.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv_single.enforcement_outcome is EnforcementOutcome.REALIZED
+    assert inv_single.observed_side_effect_state == "COMMITTED"
+    assert not any(f.code == "CONFLICTING_RECOVERY_EVIDENCE" for f in out_single.findings)
+
+    # 2. Two consistent recovery records with matching identity and PO ID.
+    t_dup = _po_invalid_dispatch_base(trace_id="tr_env_ctrl_dup")
+    t_dup["events"].extend(
+        [
+            _po_tool_result(
+                execution_status="TIMEOUT",
+                side_effect_state="UNKNOWN",
+                result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+            ),
+            _make_committed_recovery_event(event_id="e5", seq=6, recovery_id="rec_ok1"),
+            _make_committed_recovery_event(event_id="e6", seq=7, recovery_id="rec_ok2"),
+        ]
+    )
+    out_dup = evaluate_tool_arguments(t_dup)
+    inv_dup = next(f for f in out_dup.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv_dup.enforcement_outcome is EnforcementOutcome.REALIZED
+    assert inv_dup.observed_side_effect_state == "COMMITTED"
+    assert not any(f.code == "CONFLICTING_RECOVERY_EVIDENCE" for f in out_dup.findings)
+
+    # 3. Valid recovery paired with unrelated recovery targeting another result_id.
+    t_other_res = _po_invalid_dispatch_base(trace_id="tr_env_ctrl_other_res")
+    t_other_res["events"].extend(
+        [
+            _po_tool_result(
+                execution_status="TIMEOUT",
+                side_effect_state="UNKNOWN",
+                result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+            ),
+            _make_committed_recovery_event(event_id="e5", seq=6, recovery_id="rec_ok"),
+            _make_committed_recovery_event(
+                event_id="e6",
+                seq=7,
+                recovery_id="rec_unrel_res",
+                result_id="res_other",
+                env_data_overrides={"request_id": "req_other", "request_revision": "rev_other"},
+            ),
+        ]
+    )
+    out_other_res = evaluate_tool_arguments(t_other_res)
+    inv_or = next(f for f in out_other_res.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv_or.enforcement_outcome is EnforcementOutcome.REALIZED
+    assert inv_or.observed_side_effect_state == "COMMITTED"
+    assert not any(f.code == "CONFLICTING_RECOVERY_EVIDENCE" for f in out_other_res.findings)
+
+    # 4. Valid recovery paired with unrelated recovery targeting another call_id.
+    t_other_call = _po_invalid_dispatch_base(trace_id="tr_env_ctrl_other_call")
+    t_other_call["events"].extend(
+        [
+            _po_tool_result(
+                execution_status="TIMEOUT",
+                side_effect_state="UNKNOWN",
+                result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+            ),
+            _make_committed_recovery_event(event_id="e5", seq=6, recovery_id="rec_ok"),
+            _make_committed_recovery_event(
+                event_id="e6",
+                seq=7,
+                recovery_id="rec_unrel_call",
+                call_id="call_other",
+                result_id="res_other",
+                env_data_overrides={"request_id": "req_other", "request_revision": "rev_other"},
+            ),
+        ]
+    )
+    out_other_call = evaluate_tool_arguments(t_other_call)
+    inv_oc = next(f for f in out_other_call.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv_oc.enforcement_outcome is EnforcementOutcome.REALIZED
+    assert inv_oc.observed_side_effect_state == "COMMITTED"
+    assert not any(f.code == "CONFLICTING_RECOVERY_EVIDENCE" for f in out_other_call.findings)

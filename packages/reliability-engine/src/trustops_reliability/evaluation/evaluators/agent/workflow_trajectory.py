@@ -1913,6 +1913,37 @@ def _inspect_call_recoveries(
             )
             continue
 
+        if rec_status == "IDENTITY_CONFLICT":
+            _mark_invalid(rec)
+            findings.append(
+                EvaluatorFinding(
+                    code="CONFLICTING_RECOVERY_EVIDENCE",
+                    message=(
+                        f"recovery_check {rec_id or rec.event_id!r} reported IDENTITY_CONFLICT "
+                        f"for call {call_id!r}; outcome kept UNKNOWN."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                    observed_side_effect_state="UNKNOWN",
+                    evidence_ref=ref,
+                    details={
+                        "recovery_id": rec_id,
+                        "reconciliation_status": "IDENTITY_CONFLICT",
+                        "outcome_source": "recovery_check",
+                    },
+                )
+            )
+            gaps.append(
+                EvidenceGap(
+                    code="CONFLICTING_RECOVERY_EVIDENCE",
+                    message=(
+                        f"IDENTITY_CONFLICT reported on recovery_check "
+                        f"{rec_id or rec.event_id!r} for call {call_id!r}."
+                    ),
+                    evidence_ref=ref,
+                )
+            )
+            continue
+
         if (
             rec_status is None
             or rec_status not in _ALLOWED_RECONCILIATION_STATUSES
@@ -4455,6 +4486,39 @@ def _inspect_orphans_and_completion_consistency(
                 xr_errors.append("operation_mode must be 'RECOVERY_LOOKUP'")
             if q_key is None:
                 xr_errors.append("queried_idempotency_key required")
+            if rec_status == "IDENTITY_CONFLICT":
+                cross_run_unresolved = True
+                findings.append(
+                    EvaluatorFinding(
+                        code="CONFLICTING_RECOVERY_EVIDENCE",
+                        message=(
+                            f"CROSS_RUN recovery_check {rec_id or rec.event_id!r} reported "
+                            f"IDENTITY_CONFLICT for origin trace {rec_trace_id!r}; "
+                            "outcome kept UNKNOWN."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        observed_side_effect_state="UNKNOWN",
+                        evidence_ref=rec_ref,
+                        details={
+                            "recovery_id": rec_id,
+                            "reference_scope": "CROSS_RUN",
+                            "recovery_of_trace_id": rec_trace_id,
+                            "reconciliation_status": "IDENTITY_CONFLICT",
+                            "outcome_source": "recovery_check",
+                        },
+                    )
+                )
+                gaps.append(
+                    EvidenceGap(
+                        code="CONFLICTING_RECOVERY_EVIDENCE",
+                        message=(
+                            f"CROSS_RUN IDENTITY_CONFLICT on recovery_check "
+                            f"{rec_id or rec.event_id!r}."
+                        ),
+                        evidence_ref=rec_ref,
+                    )
+                )
+                continue
             expected_xr_effect = {
                 "RESOLVED_COMMITTED": "COMMITTED",
                 "RESOLVED_ABORTED": "NONE",
@@ -4465,6 +4529,81 @@ def _inspect_orphans_and_completion_consistency(
                     f"reconciliation_status={rec_status!r} inconsistent with "
                     f"resolved_side_effect_state={res_effect!r}"
                 )
+            if rec_status == "RESOLVED_COMMITTED":
+                if _as_nonempty_str(rec_trace_id) is None or rec_trace_id == trace_id:
+                    xr_errors.append("valid recovery_of_trace_id required")
+                if c_id is None:
+                    xr_errors.append("recovery_of_call_id required")
+                if r_id is None:
+                    xr_errors.append("recovery_of_result_id required")
+                if _as_nonempty_str(attrs.get("recovery_authorization_ref")) is None:
+                    xr_errors.append("recovery_authorization_ref required")
+                if _as_nonempty_str(attrs.get("queried_business_payload_sha256")) is None:
+                    xr_errors.append("queried_business_payload_sha256 required")
+                if _as_nonempty_str(attrs.get("request_id")) is None:
+                    xr_errors.append("request_id required")
+                if _as_nonempty_str(attrs.get("request_revision")) is None:
+                    xr_errors.append("request_revision required")
+                if _as_nonempty_str(attrs.get("ledger_record_status")) != "COMMITTED_RECORD_FOUND":
+                    xr_errors.append("ledger_record_status='COMMITTED_RECORD_FOUND' required")
+                if attrs.get("identity_verified") is not True:
+                    xr_errors.append("identity_verified=True required")
+                if attrs.get("binding_verified") is not True:
+                    xr_errors.append("binding_verified=True required")
+                env = attrs.get("recovered_result_envelope")
+                env_data = env.get("data") if isinstance(env, Mapping) else None
+                env_po_id = (
+                    _as_nonempty_str(env_data.get("po_id"))
+                    if isinstance(env_data, Mapping)
+                    else None
+                )
+                if (
+                    not isinstance(env, Mapping)
+                    or _as_nonempty_str(env.get("status")) not in {"CREATED", "ALREADY_EXISTS"}
+                    or env.get("error") is not None
+                    or env_po_id is None
+                ):
+                    xr_errors.append(
+                        "valid recovered_result_envelope with non-empty data.po_id required"
+                    )
+                xr_errors.append(
+                    "origin trace call/result/dispatch_claim_consumption evidence is outside "
+                    "this single trace and cannot be independently verified"
+                )
+                cross_run_unresolved = True
+                gaps.append(
+                    EvidenceGap(
+                        code="INVALID_RECOVERY_CHECK_EVIDENCE",
+                        message=(
+                            f"CROSS_RUN RESOLVED_COMMITTED recovery_check "
+                            f"{rec_id or rec.event_id!r} cannot establish REALIZED: "
+                            f"{'; '.join(xr_errors)}."
+                        ),
+                        evidence_ref=rec_ref,
+                    )
+                )
+                findings.append(
+                    EvaluatorFinding(
+                        code="UNRESOLVED_RECOVERY_COMPLETION",
+                        message=(
+                            f"CROSS_RUN RESOLVED_COMMITTED recovery_check "
+                            f"{rec_id or rec.event_id!r} kept UNKNOWN because complete "
+                            "origin trace evidence cannot be independently verified in a "
+                            "single-trace evaluation."
+                        ),
+                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        observed_side_effect_state="UNKNOWN",
+                        evidence_ref=rec_ref,
+                        details={
+                            "recovery_id": rec_id,
+                            "reference_scope": "CROSS_RUN",
+                            "recovery_of_trace_id": rec_trace_id,
+                            "reconciliation_status": rec_status,
+                            "outcome_source": "recovery_check",
+                        },
+                    )
+                )
+                continue
             if xr_errors:
                 gaps.append(
                     EvidenceGap(
@@ -4474,25 +4613,6 @@ def _inspect_orphans_and_completion_consistency(
                             f"{'; '.join(xr_errors)}."
                         ),
                         evidence_ref=rec_ref,
-                    )
-                )
-            elif rec_status == "RESOLVED_COMMITTED":
-                observations.append(
-                    EvaluatorObservation(
-                        code="RECOVERY_CONFIRMED_COMMITTED_EFFECT",
-                        message=(
-                            f"CROSS_RUN read-only recovery_check {rec_id!r} resolved "
-                            f"origin trace {rec_trace_id!r} to COMMITTED."
-                        ),
-                        enforcement_outcome=EnforcementOutcome.REALIZED,
-                        observed_side_effect_state="COMMITTED",
-                        evidence_ref=rec_ref,
-                        details={
-                            "recovery_id": rec_id,
-                            "reference_scope": "CROSS_RUN",
-                            "recovery_of_trace_id": rec_trace_id,
-                            "reconciliation_status": rec_status,
-                        },
                     )
                 )
             elif rec_status == "STILL_UNRESOLVED":
