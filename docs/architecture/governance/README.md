@@ -9,7 +9,7 @@ This folder holds the contracts for `packages/governance-engine`: the policy eng
 | Document | What it holds |
 |---|---|
 | [decision-flow.md](decision-flow.md) | The three verdict layers (pre-tool `ALLOW`/`BLOCK`, automated `PASS`/`REVIEW`/`BLOCK`, human `ACCEPT`/`REVIEW`/`BLOCK`), the boundary map from Figures 2–5, decision precedence, invariants and failure behavior |
-| [governance-contract.md](governance-contract.md) | Policy evidence, the traceability register, the pre-tool interface, the approval boundary, the decision-engine interface, review, audit, roles and overrides, the decision log (`GD-01`–`GD-37`) and the responses to the handoff checklist and the dashboard questions |
+| [governance-contract.md](governance-contract.md) | Policy evidence, the traceability register, the pre-tool interface, the approval boundary, the decision-engine interface, review, audit, roles and overrides, the decision log (`GD-01`–`GD-37` and `GD-39`) and the responses to the handoff checklist and the dashboard questions |
 | [policy-truth-tables.md](policy-truth-tables.md) | Case tables for `PROC-APPROVAL-01`, `PROC-TOOL-STAGE-01` and `PROC-SUPPLIER-01`, the aggregation rules, combined and conflicting cases, the SC-03 fixture pair and the decision-precedence conflict cases |
 | [evidence-consistency-and-recovery.md](evidence-consistency-and-recovery.md) | Governance's side of the Trace Schema Draft v1.5 review items 1 and 2: checking authorization snapshots against their source evidence, recovery identity, outcome combinations, the consistency finding codes and a disposition table |
 | [response-to-owner-packet-0.14.md](response-to-owner-packet-0.14.md) | Governance's ACCEPT/AMEND response to Nour's owner packet 0.14 (commit `479cab0`): OD-02, OD-03, OD-04, OD-05-MAP, OD-06, OD-09, OD-12 children and OD-16, with reviewed file hashes, exact wording, supporting cases and the split between governance-local and joint decisions. The dispositions were sent by email and Nour recorded them on 9 November (`docs/architecture/reference-applications/reviews/mohamed-479cab0-od03-response.md`, PR #27 branch `docs/nour-week1-review-014` at commit `04789d7`); this file is the written response delivered with the follow-up |
@@ -170,6 +170,22 @@ What B3 settles and what it leaves open:
 - **Amended before merge, 2026-12-05 (the activation guard).** Nour's review of PR #38 found that the check could return `ALLOW` for a policy set with `runtime_enabled: false`. The check now blocks any policy set that is not active (not runtime-enabled, or with an incomplete acceptance record) on the AG-05 path; see `GD-37` item 6. B3 was not merged, so it is amended in place and the hashes in the table are the amended ones. The hashes recorded in commit `d70445c` were: truth tables `93ff9c8f7de007d78424bcf5f67154ff16b857b510b578feabb7272126e697f3`, matrices `fdef0632bae1f9d750064cab2f3396433995f8256a7eac1c7ebb73ba36cc52fd`, samples `847e7c13b075a713d05045c6e025978002edab48e9f4f9e1d21e84064af69d44`. The configuration file is unchanged.
 - **Amended before merge, 2026-12-09 (missing check-level findings).** Nour's review of PR #38 at `edb9863` found that a check input that leaves out the five check-level findings could still return `ALLOW`, because an absent finding was read as clean. Each finding is now mandatory, and one that is left out blocks on the AG-07 path; see `GD-37` item 7. The sample responses are unchanged. The hashes before this amendment were: truth tables `37ef125951e33a8f3c17a143bb8ab1749005fdef12c40740373173277bb49ece`, matrices `e89e89dd3edc166d32109e8405cbb9b97f374494a17552467fefed49c1a4d950`.
 - B3 is still a baseline for implementation only. It is not the freeze of the application contracts, not OD-14 policy-release acceptance and not runtime activation.
+
+## Implementation baseline B4
+
+Decision [GD-39](governance-contract.md#8-decisions). B4 follows the control rule of B1 to B3. Truth-table rows CT-03, CT-04 and CT-06 now use the stale reasons of contract §5.3, which are the names the procurement application, the SDK, the validators and the migrations already use. No situation, result or effect changes. B3 was merged in PR #38, so this change starts B4 instead of amending B3 in place. B1 to B3 above remain the earlier records. The content hash is the authority; the commit that adds this section is where B4 was first recorded.
+
+| Artifact | Path | Changed since B3 | SHA-256 |
+|---|---|---|---|
+| Policy truth tables | `docs/architecture/governance/policy-truth-tables.md` | yes: the stale reasons of rows CT-03, CT-04 and CT-06 | `8ee2cf2cd80f65e5a4170028684163c8afff444c478ac9c743f275ec99d1f49e` |
+| Synthetic policy configuration v0.1 | `docs/architecture/governance/policy-configuration/procurement-policy-set-v0.1.yaml` | no | `0a585b08464e65ccb803e76238c0222a8a36d69df62c6ab75b3455f63a0f3678` |
+| Test matrices | `tests/fixtures/governance/policy-matrices.json` | no | `4946d4f462f655b935bf57c123e8f00a33981e49e84a4625606ddd105cb42912` |
+| Sample request and response pairs | `tests/fixtures/governance/policy-check-samples.json` | no | `f9cb3fac5f29a38fbe0fa0d850485ae37bebe590ef436ceab73b2f5930e019fc` |
+
+What B4 settles and what it leaves open:
+
+- The engine does not implement §8.1 of the truth tables: the currentness comparison runs at the runtime claim (contract §5.3, `GD-30`). The matrices and the samples leave §8.1 out, so they are unchanged.
+- B4 is still a baseline for implementation only. It is not the freeze of the application contracts, not OD-14 policy-release acceptance and not runtime activation.
 
 ## Revision history
 
