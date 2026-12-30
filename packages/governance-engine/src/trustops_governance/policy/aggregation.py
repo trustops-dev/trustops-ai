@@ -15,13 +15,18 @@ MANDATORY_POLICIES = frozenset({POLICY_APPROVAL, POLICY_TOOL_STAGE, POLICY_SUPPL
 
 @dataclass(frozen=True)
 class CheckFindings:
-    """Problems with the check itself, found outside any single policy."""
+    """Problems with the check itself, found outside any single policy.
+
+    ``missing_checks`` names the findings the caller did not supply. A check that was not
+    reported was not verified, so any missing check is a problem, never a clean result.
+    """
 
     policy_set_version_matches: bool
     context_consistent: bool
     request_well_formed: bool
     evidence_consistency_findings: tuple[str, ...]
     evidence_unresolved: bool
+    missing_checks: tuple[str, ...] = ()
 
     @property
     def has_problem(self) -> bool:
@@ -31,6 +36,7 @@ class CheckFindings:
             and self.request_well_formed
             and not self.evidence_consistency_findings
             and not self.evidence_unresolved
+            and not self.missing_checks
         )
 
 

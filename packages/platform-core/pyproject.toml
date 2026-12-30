@@ -3,7 +3,11 @@ name = "trustops-platform-core"
 version = "0.1.0"
 description = "Trace ingestion, storage, and synchronous platform orchestration."
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "psycopg[binary]>=3.2",
+    "sqlalchemy>=2.0.35",
+    "trustops-instrumentation-sdk",
+]
 
 [build-system]
 requires = ["hatchling==1.32.4"]

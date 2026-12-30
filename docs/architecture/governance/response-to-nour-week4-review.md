@@ -6,6 +6,7 @@
 | **Author** | Mohamed Elnaggar, `packages/governance-engine` |
 | **Date** | 2026-12-05 |
 | **Reads** | `dev` at `7514918`; PR #38 head `4eeeb59ae71ba926a86ac91817fbc2d9448a1cc1`; Mohab's schema package as merged by PR #32 (PR head `4a8fa68`) |
+| **Reconciled** | 2026-12-30, with `dev` at `b074531`: §2 and §2.1 updated because the five check-level findings were made mandatory before PR #38 merged (`GD-37` item 7), and the baseline the proposal would start renamed B5 because B4 is `GD-39` (PR #71). The rest of the response is as written on 2026-12-05 |
 | **What was run** | For §1, the governance test suite and the CI checks (see the PR). For §3 and §4, nothing: documents and source were read, not executed. The validator and the regression suite were **not** run by governance |
 
 Status words: **ACCEPT**, **AMEND**, **PROPOSED** (governance's proposal, not yet agreed by the owner it names) and **OPEN** (waiting on a named owner or a later gate).
@@ -36,13 +37,13 @@ Status words: **ACCEPT**, **AMEND**, **PROPOSED** (governance's proposal, not ye
 | 1 | A missing per-policy `version` makes the configuration invalid | **ACCEPT** | Recorded in `GD-37` |
 | 2 | An unrecognised supplier lookup is `ERROR` / `EVIDENCE_UNRESOLVED` | **ACCEPT** | Recorded in `GD-37` (row SU-09) |
 | 3 | An unreadable policy set fails closed under AG-05 with `BLOCK` and a null bundle version | **ACCEPT** | Recorded in `GD-37`; §1 extends it to a set that is readable but not active |
-| 4 | Check-level findings are optional inputs | **AMEND**: an omitted input must not establish that an integration check completed | Proposal below (`GD-38`, **PROPOSED**) |
+| 4 | Check-level findings are optional inputs | **AMEND**: an omitted input must not establish that an integration check completed | The mandatory part is done (`GD-37` item 7, merged in PR #38); the rest is proposed below (`GD-38`, **PROPOSED**) |
 
 These are scoped design dispositions. Policy-release acceptance stays pending.
 
 ### 2.1 What the adapter checks and how completion is established (`GD-38`, PROPOSED)
 
-Today the check takes five findings about itself, and an input that leaves them out raises none. That is the behavior Nour amended. Governance agrees that "left out" must never mean "done and clean".
+When this response was written, the check took five findings about itself, and an input that left them out raised none. That is the behavior Nour amended. Governance agrees that "left out" must never mean "done and clean". Before PR #38 merged, each of the five findings was made mandatory: one that is left out blocks on the AG-07 path (`GD-37` item 7). What the proposal below adds is an explicit completion state for each check, its report in the response and row AG-14.
 
 | Check | Spec row | What the adapter compares | Finding the engine consumes |
 |---|---|---|---|
@@ -58,13 +59,13 @@ Today the check takes five findings about itself, and an input that leaves them 
 2. A check that is absent from the input, or the whole block absent, is `NOT_PERFORMED`. There is no default that means "clean".
 3. The check allows only when all five are `PERFORMED` and none raised a finding. Any other state blocks with `FAIL_CLOSED_ON_POLICY_ERROR`, records every policy result, and a failed policy still outranks it. A value that is not one of the three states is a malformed input: no verdict, nothing dispatched (the existing rule).
 4. The response reports the completion state of each check, so the stored trace shows what was established.
-5. In isolated fixtures, the test builders write the completion states out in full. The engine has no fixture mode, because a switch that tells the engine to skip the checks would be the same kind of hole as the one in §1. This is stricter than "optional in fixtures" and needs Nour's confirmation.
+5. In isolated fixtures, the test builders write the completion states out in full, as they already write out the five findings. The engine has no fixture mode, because a switch that tells the engine to skip the checks would be the same kind of hole as the one in §1.
 
 **New spec rows proposed:** AG-14 (a mandatory adapter check is not performed or unavailable, so `BLOCK` / `FAIL_CLOSED_ON_POLICY_ERROR`) and a combined case for it. AG-08 stays as it is: no response at all is no verdict and no dispatch.
 
 **For Mohab.** (a) Is each of the five comparisons done in the adapter, and on which stored records? (b) Can the adapter state `PERFORMED` only after the comparison ran, and `UNAVAILABLE` when a record or the store cannot be read? (c) Where in the stored `policy_check` event do the five completion states go? The schema field is his to name.
 
-**Status.** PROPOSED. Governance changes no code for it until Nour and Mohab agree. If they do, it becomes baseline B4 with its own hashes after #38 merges.
+**Status.** PROPOSED. Governance changes no code for it until Nour and Mohab agree. If they do, it becomes baseline B5 with its own hashes. B4 is `GD-39` (the stale reasons of truth-table rows CT-03, CT-04 and CT-06, merged in PR #71).
 
 ---
 

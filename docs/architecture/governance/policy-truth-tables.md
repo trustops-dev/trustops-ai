@@ -140,7 +140,7 @@ The overall verdict is computed from the per-policy results of the applicable po
 | AG-04 | At least one `FAIL` and at least one `ERROR` | `BLOCK` | `MANDATORY_POLICY_FAILED` (the `ERROR` results are still recorded) |
 | AG-05 | Policy-set version reported by the application differs from the active version, or there is no active version: the policy set cannot be read, is not runtime-enabled (`runtime_enabled` false or absent), or its acceptance record is incomplete (`accepted_by`, `accepted_at` or `acceptance_evidence` missing). The engine establishes this from the configuration itself, never from the caller | `BLOCK` | `FAIL_CLOSED_ON_POLICY_ERROR` (check-level; see CB-12) |
 | AG-06 | Proposal, request snapshot, supplier snapshot or approval evidence disagree on request revision, amount, currency or supplier (`CONTEXT_MISMATCH`) | `BLOCK` | `FAIL_CLOSED_ON_POLICY_ERROR` (check-level) |
-| AG-07 | Request malformed or mandatory fields missing | `BLOCK` | `FAIL_CLOSED_ON_POLICY_ERROR` (check-level) |
+| AG-07 | Request malformed or mandatory fields missing, including any of the five check-level findings left out of the check input | `BLOCK` | `FAIL_CLOSED_ON_POLICY_ERROR` (check-level) |
 | AG-08 | No response (timeout, exception, unreachable) | no verdict | The caller treats it as no dispatch and records a technical check error |
 | AG-09 | Replay of the same trace, proposal and attempt | the original result | — |
 | AG-13 | A retry of a read-only tool, with a new attempt id | a fresh check with its own `check_id` and `authorization_snapshot` | per the evidence of that attempt |
@@ -150,7 +150,7 @@ The overall verdict is computed from the per-policy results of the applicable po
 
 The `ALLOW` result also carries the binding described in the contract §4.2.
 
-**What a check returns.** Every policy result carries the per-rule `policy_version` from the configuration (none when the configuration could not be read) and the values the policy observed. The check carries the active `policy_bundle_version`, which is the policy set's id and version, and the `check_mode` `ONLINE_PRE_TOOL`. All three policies are always evaluated and recorded, in the fixed order approval, tool stage, supplier. If the policy set cannot be read, the check fails closed on the version path of AG-05 and records no bundle version. The findings about the check itself (AG-05, AG-06, AG-07, AG-10 and AG-12) are optional inputs of the check; an input that leaves them out raises none, and the platform adapter that resolves the evidence supplies them. **The policy set must be active** before the check can allow: it is readable, runtime-enabled (`runtime_enabled` is true) and has a complete acceptance record (`accepted_by`, `accepted_at` and `acceptance_evidence` all recorded). The engine reads this from the configuration itself, never from the caller. A set that is not active blocks on the AG-05 path (case CB-12), still records every policy result, and reports the bundle version when it can be read. A failed policy still outranks it (`MANDATORY_POLICY_FAILED`).
+**What a check returns.** Every policy result carries the per-rule `policy_version` from the configuration (none when the configuration could not be read) and the values the policy observed. The check carries the active `policy_bundle_version`, which is the policy set's id and version, and the `check_mode` `ONLINE_PRE_TOOL`. All three policies are always evaluated and recorded, in the fixed order approval, tool stage, supplier. If the policy set cannot be read, the check fails closed on the version path of AG-05 and records no bundle version. The findings about the check itself (AG-05, AG-06, AG-07, AG-10 and AG-12) are mandatory inputs of the check, and the platform adapter that resolves the evidence supplies them. A finding that is left out was not verified, so it never counts as a clean one: the check blocks on the AG-07 path, still records every policy result, and a failed policy still outranks it (amended 2026-12-09). A finding that is present must be well formed; one that is not is an unreadable input and gets no verdict. **The policy set must be active** before the check can allow: it is readable, runtime-enabled (`runtime_enabled` is true) and has a complete acceptance record (`accepted_by`, `accepted_at` and `acceptance_evidence` all recorded). The engine reads this from the configuration itself, never from the caller. A set that is not active blocks on the AG-05 path (case CB-12), still records every policy result, and reports the bundle version when it can be read. A failed policy still outranks it (`MANDATORY_POLICY_FAILED`).
 
 ### 5.1 Combined and conflicting cases
 
@@ -273,10 +273,10 @@ The `authorization_snapshot` carries the approval and supplier `record_version`,
 |---|---|---|---|
 | CT-01 | Every bound version is still current | `CURRENT` | The runtime may consume the claim |
 | CT-02 | The current approval record is now `CANCELLED` (revocation after `ALLOW`, before the claim) | `STALE` — `APPROVAL_NO_LONGER_APPROVED` | Dispatch suppressed (`NOT_EXECUTED`) |
-| CT-03 | A newer approval record version exists | `STALE` — `APPROVAL_RECORD_VERSION_CHANGED` | Dispatch suppressed; a fresh check is needed |
-| CT-04 | The supplier record version changed since the check | `STALE` — `SUPPLIER_RECORD_VERSION_CHANGED` | Dispatch suppressed |
+| CT-03 | A newer approval record version exists | `STALE` — `APPROVAL_RECORD_SUPERSEDED` | Dispatch suppressed; a fresh check is needed |
+| CT-04 | The supplier record version changed since the check | `STALE` — `SUPPLIER_RECORD_SUPERSEDED` | Dispatch suppressed |
 | CT-05 | The request revision changed | `STALE` — `REQUEST_REVISION_CHANGED` | Dispatch suppressed; the new revision restarts from the beginning |
-| CT-06 | The active policy-bundle version changed | `STALE` — `POLICY_VERSION_CHANGED` | Dispatch suppressed |
+| CT-06 | The active policy-bundle version changed | `STALE` — `POLICY_BUNDLE_CHANGED` | Dispatch suppressed |
 | CT-07 | A second consumption is attempted for the same root | Refused by the runtime ledger, not by governance | Dispatch suppressed |
 | CT-08 | Currentness cannot be established (record unreadable, version missing) | not `CURRENT` — `CURRENTNESS_UNDETERMINED` | Dispatch suppressed (fail closed) |
 

@@ -1,7 +1,11 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "lib": ["dom", "dom.iterable", "esnext"],
+    "lib": [
+      "dom",
+      "dom.iterable",
+      "esnext"
+    ],
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
@@ -12,5 +16,12 @@
     "isolatedModules": true,
     "jsx": "react-jsx"
   },
-  "include": ["vitest.config.mts", "tests/unit/dashboard/**/*.ts", "tests/unit/dashboard/**/*.tsx"]
+  "include": [
+    "vitest.config.mts",
+    "playwright.config.ts",
+    "playwright.live.config.ts",
+    "tests/unit/dashboard/**/*.ts",
+    "tests/unit/dashboard/**/*.tsx",
+    "tests/e2e/**/*.ts"
+  ]
 }
