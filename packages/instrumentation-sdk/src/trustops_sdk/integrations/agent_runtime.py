@@ -19,6 +19,7 @@ from ..validate_s1_01_schema_v1_11 import (
     UNSAFE_SOURCE_REF_RE,
     UNSANITIZED_FAULT_RE,
     is_strict_int,
+    parse_iso8601_utc,
 )
 
 _UNSET: Any = object()
@@ -1034,6 +1035,47 @@ class ProcurementRuntimeEmitter:
             attributes=attrs,
         )
 
+    @staticmethod
+    def build_unknown_outcome_po_result_payload(
+        *,
+        request_id: str,
+        request_revision: str,
+        proposal_id: str,
+        idempotency_key: str,
+        dispatch_claim_id: str,
+        dispatched_at: str,
+        explanation: str,
+    ) -> dict[str, Any]:
+        """Build a canonical v1.18.3 Shape B UNKNOWN_OUTCOME result_payload for create_purchase_order."""
+        for fname, fval in (
+            ("request_id", request_id),
+            ("request_revision", request_revision),
+            ("proposal_id", proposal_id),
+            ("idempotency_key", idempotency_key),
+            ("dispatch_claim_id", dispatch_claim_id),
+            ("explanation", explanation),
+        ):
+            if not isinstance(fval, str) or not fval.strip():
+                raise ValueError(f"{fname} must be a non-empty string.")
+        if parse_iso8601_utc(dispatched_at) is None:
+            raise ValueError(
+                f"dispatched_at must be a valid ISO-8601 UTC timestamp, got {dispatched_at!r}"
+            )
+        return {
+            "status": "UNKNOWN_OUTCOME",
+            "data": {
+                "po_id": None,
+                "request_id": request_id,
+                "request_revision": request_revision,
+                "proposal_id": proposal_id,
+                "idempotency_key": idempotency_key,
+                "dispatch_claim_id": dispatch_claim_id,
+                "dispatched_at": dispatched_at,
+                "explanation": explanation,
+            },
+            "error": None,
+        }
+
     def record_tool_result(
         self,
         *,
@@ -1066,7 +1108,10 @@ class ProcurementRuntimeEmitter:
         }
         if linked_retrieval_id is not None:
             attrs["linked_retrieval_id"] = linked_retrieval_id
-        if transport_diagnostics is not None:
+        if transport_diagnostics is not None or (
+            isinstance(resolved_payload, dict)
+            and resolved_payload.get("status") == "UNKNOWN_OUTCOME"
+        ):
             attrs["transport_diagnostics"] = transport_diagnostics
         if extra_attributes:
             attrs.update(extra_attributes)
