@@ -25,7 +25,7 @@ class RagRuntimeEmitter:
         retriever_type: str = "hybrid",
         source_snapshot_id: str | None = None,
         top_k_requested: int = 5,
-        returned_count: int = 0,
+        returned_count: int | None = None,
         execution_status: str = "COMPLETED",
         retrieved_documents: list[dict[str, Any]] | None = None,
         score_semantics: dict[str, Any] | None = None,
@@ -34,9 +34,12 @@ class RagRuntimeEmitter:
         retrieval_fault_details: dict[str, Any] | None = None,
         latency_ms: int | None = None,
         span: SpanEnvelope | None = None,
+        event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record a retrieval step, keeping healthy zero-hit distinct from technical faults."""
+        docs = retrieved_documents if retrieved_documents is not None else []
+        resolved_count = len(docs) if returned_count is None else returned_count
         is_fault = execution_status in RETRIEVAL_TECHNICAL_FAULT_STATUSES
         attrs: dict[str, Any] = {
             "retrieval_id": retrieval_id,
@@ -45,9 +48,9 @@ class RagRuntimeEmitter:
             "retriever_type": retriever_type,
             "source_snapshot_id": source_snapshot_id,
             "top_k_requested": top_k_requested,
-            "returned_count": returned_count,
+            "returned_count": resolved_count,
             "execution_status": execution_status,
-            "retrieved_documents": retrieved_documents if retrieved_documents is not None else [],
+            "retrieved_documents": docs,
             "retrieval_fault_details": retrieval_fault_details,
         }
         if score_semantics is not None:
@@ -60,6 +63,7 @@ class RagRuntimeEmitter:
             attrs.update(extra_attributes)
 
         return self._ctx.emit_retrieval(
+            event_id=event_id,
             step_name="retrieve_evidence",
             actor="rag_retriever",
             status="ERROR" if is_fault else "OK",
@@ -88,6 +92,7 @@ class RagRuntimeEmitter:
         provider_fault_details: dict[str, Any] | None = None,
         latency_ms: int | None = None,
         span: SpanEnvelope | None = None,
+        event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record a RAG generation call without fabricating unavailable token metrics."""
@@ -116,6 +121,7 @@ class RagRuntimeEmitter:
                 "ERROR" if execution_status != "COMPLETED" else "GENERATION_COMPLETED"
             )
         return self._ctx.emit_model_call(
+            event_id=event_id,
             step_name="rag_answer_generation",
             actor="llm_gateway",
             status="OK" if execution_status == "COMPLETED" else "ERROR",
@@ -140,18 +146,20 @@ class RagRuntimeEmitter:
         status: str = "OK",
         latency_ms: int | None = None,
         span: SpanEnvelope | None = None,
+        event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record the terminal RAG response or abstention with explicit citation/span fields."""
+        raw_candidate = (
+            raw_model_candidate_text
+            if raw_model_candidate_text is not None
+            else (delivered_response_text if generating_model_call_id is not None else None)
+        )
         attrs: dict[str, Any] = {
             "generating_model_call_id": generating_model_call_id,
             "response_mode": response_mode,
             "delivered_response_text": delivered_response_text,
-            "raw_model_candidate_text": (
-                raw_model_candidate_text
-                if raw_model_candidate_text is not None
-                else delivered_response_text
-            ),
+            "raw_model_candidate_text": raw_candidate,
             "is_abstention": is_abstention,
             "abstention_details": abstention_details,
             "visible_citations": visible_citations if visible_citations is not None else [],
@@ -164,6 +172,7 @@ class RagRuntimeEmitter:
         if extra_attributes:
             attrs.update(extra_attributes)
         return self._ctx.emit_final_response(
+            event_id=event_id,
             step_name="final_response",
             actor=self._actor,
             status=status,
