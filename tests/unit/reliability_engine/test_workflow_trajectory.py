@@ -899,7 +899,7 @@ def test_22_23_24_recovery_committed_conflicting_and_unresolved_completion() -> 
         for f in unresolved_comp_outcome.findings
     )
 
-    # RESOLVED_ABORTED must NOT emit DEFINITIVE_NO_EFFECT without owner confirmation.
+    # Incomplete RESOLVED_ABORTED (missing abort tombstone / DCC / binding flags) stays UNKNOWN.
     aborted_rec_trace = {
         "trace_id": "tr_rec_aborted",
         "application_type": "agent",
@@ -6659,3 +6659,120 @@ def test_p1_oc11_non_po_not_executed_unknown_outside_po_table() -> None:
     )
     _assert_no_confirmed_realized(outcome)
     _assert_no_definitive_no_effect(outcome)
+
+
+def test_governance_resolved_aborted_verified_vs_incomplete_and_conflict() -> None:
+    """Governance Decision A: Verified RESOLVED_ABORTED -> DEFINITIVE_NO_EFFECT in both evaluators."""
+    from trustops_reliability.evaluation.evaluators.agent.tool_arguments import (
+        evaluate_tool_arguments,
+    )
+
+    def _aborted_trace(**rec_overrides: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        trace = _d2_stub_base_trace(execution_status="FAILED", last_app_state="PO_CREATION")
+        rec = _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_abort_1",
+            session_id="rsess_1",
+            session_number=1,
+            attempt_number=1,
+            reconciliation_status="RESOLVED_ABORTED",
+            resolved_side_effect_state="NONE",
+        )
+        rec["attributes"]["ledger_record_status"] = "EXPLICIT_ABORT_TOMBSTONE_FOUND"
+        rec["attributes"].update(rec_overrides)
+        orig_res = next(ev for ev in trace["events"] if ev["event_type"] == "tool_result")
+        trace["events"].append(rec)
+        return trace, orig_res
+
+    # 1. Fully verified RESOLVED_ABORTED -> DEFINITIVE_NO_EFFECT; original result stays UNKNOWN.
+    t_ok, orig_res_ok = _aborted_trace()
+    out_ok = evaluate_workflow_trajectory(t_ok)
+    assert out_ok.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert out_ok.passed is True
+    assert orig_res_ok["attributes"]["side_effect_state"] == "UNKNOWN"
+    assert any(
+        o.code == "RECOVERY_ABORTED_OBSERVED"
+        and o.enforcement_outcome is EnforcementOutcome.DEFINITIVE_NO_EFFECT
+        and o.observed_side_effect_state == "NONE"
+        and o.details.get("outcome_source") == "recovery_check"
+        and o.details.get("original_result_side_effect_state") == "UNKNOWN"
+        for o in out_ok.observations
+    )
+
+    # 2. Paired invalid-arg trace produces DEFINITIVE_NO_EFFECT in BOTH evaluators.
+    t_paired, orig_res_paired = _aborted_trace()
+    val_ev = next(ev for ev in t_paired["events"] if ev["event_type"] == "argument_validation")
+    val_ev["attributes"].update(
+        {
+            "validation_status": "INVALID_SCHEMA_OR_TYPE",
+            "normalized_arguments": None,
+            "validation_errors": [{"field": "quantity", "code": "TYPE_ERROR"}],
+        }
+    )
+    wt_paired = evaluate_workflow_trajectory(t_paired)
+    tav_paired = evaluate_tool_arguments(t_paired)
+    assert orig_res_paired["attributes"]["side_effect_state"] == "UNKNOWN"
+    assert any(
+        o.code == "RECOVERY_ABORTED_OBSERVED"
+        and o.enforcement_outcome is EnforcementOutcome.DEFINITIVE_NO_EFFECT
+        and o.observed_side_effect_state == "NONE"
+        for o in wt_paired.observations
+    )
+    inv_tav = next(f for f in tav_paired.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv_tav.enforcement_outcome is EnforcementOutcome.DEFINITIVE_NO_EFFECT
+    assert inv_tav.observed_side_effect_state == "NONE"
+
+    # 3. Missing tombstone, wrong key, wrong digest, or missing DCC keep UNKNOWN.
+    for label, overrides in (
+        ("missing_tombstone", {"ledger_record_status": None}),
+        ("bad_key", {"queried_idempotency_key": "idem_wrong"}),
+        ("bad_digest", {"queried_business_payload_sha256": "f" * 64}),
+    ):
+        t_bad, _ = _aborted_trace(**overrides)
+        out_bad = evaluate_workflow_trajectory(t_bad)
+        assert all(
+            o.enforcement_outcome is not EnforcementOutcome.DEFINITIVE_NO_EFFECT
+            for o in out_bad.observations
+        ), label
+
+    t_no_dcc, _ = _aborted_trace()
+    for ev in t_no_dcc["events"]:
+        if ev["event_type"] == "agent_state":
+            ev["attributes"].pop("dispatch_claim_consumption", None)
+    out_no_dcc = evaluate_workflow_trajectory(t_no_dcc)
+    assert all(
+        o.enforcement_outcome is not EnforcementOutcome.DEFINITIVE_NO_EFFECT
+        for o in out_no_dcc.observations
+    )
+
+    # 4. Earlier verified RESOLVED_COMMITTED conflicting with RESOLVED_ABORTED -> never DEFINITIVE_NO_EFFECT.
+    t_conflict = _d2_stub_base_trace(execution_status="FAILED", last_app_state="PO_CREATION")
+    rec_c = _d2_recovery(
+        event_id="e8",
+        seq=8,
+        recovery_id="rec_c",
+        session_id="rsess_1",
+        session_number=1,
+        attempt_number=1,
+        reconciliation_status="RESOLVED_COMMITTED",
+        resolved_side_effect_state="COMMITTED",
+    )
+    rec_a = _d2_recovery(
+        event_id="e9",
+        seq=9,
+        recovery_id="rec_a",
+        session_id="rsess_1",
+        session_number=1,
+        attempt_number=2,
+        reconciliation_status="RESOLVED_ABORTED",
+        resolved_side_effect_state="NONE",
+    )
+    rec_a["attributes"]["ledger_record_status"] = "EXPLICIT_ABORT_TOMBSTONE_FOUND"
+    t_conflict["events"].extend([rec_c, rec_a])
+    out_conflict = evaluate_workflow_trajectory(t_conflict)
+    assert any(f.code == "CONFLICTING_RECOVERY_EVIDENCE" for f in out_conflict.findings)
+    assert all(
+        o.enforcement_outcome is not EnforcementOutcome.DEFINITIVE_NO_EFFECT
+        for o in out_conflict.observations
+    )

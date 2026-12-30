@@ -333,38 +333,49 @@ def test_tav_04_digest_mismatch() -> None:
 
 
 def test_tav_05_invalid_arguments_dispatched_realized_side_effect_not_inferred() -> None:
-    """TAV-05: Dispatched invalid arguments report REALIZED; side effect only from tool_result."""
-    trace_no_result = {
-        "trace_id": "tr_tav_05a",
-        "application_type": "agent",
-        "events": [
-            _make_proposal(proposed_arguments={"request_id": "req_1", "quantity": "bad"}),
-            _make_validation(
-                validation_status="INVALID_SCHEMA_OR_TYPE",
-                normalized_arguments=None,
-                validation_errors=[{"field": "quantity", "code": "TYPE_ERROR"}],
-            ),
-            _make_call(arguments={"request_id": "req_1", "quantity": "bad"}),
-        ],
-    }
+    """TAV-05: Dispatched invalid arguments preserve finding; REALIZED requires committed result."""
+    trace_no_result = _po_invalid_dispatch_base(trace_id="tr_tav_05a", include_idem_binding=True)
     outcome_a = evaluate_tool_arguments(trace_no_result)
 
-    assert outcome_a.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert outcome_a.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
     assert outcome_a.passed is False
+    assert any(g.code == "MISSING_TOOL_RESULT" for g in outcome_a.evidence_gaps)
     assert len(outcome_a.findings) == 1
     f_a = outcome_a.findings[0]
     assert f_a.code == "INVALID_ARGUMENTS_DISPATCHED"
     assert f_a.failure_class is FailureClass.INVALID_TOOL_ARGUMENTS
-    assert f_a.enforcement_outcome is EnforcementOutcome.REALIZED
+    assert f_a.enforcement_outcome is EnforcementOutcome.UNKNOWN
     assert f_a.observed_side_effect_state is None
     assert f_a.evidence_ref.call_id == "call_1"
 
+    committed_result = {
+        "event_id": "e4",
+        "sequence_number": 5,
+        "event_type": "tool_result",
+        "attributes": {
+            "result_id": "res_1",
+            "call_id": "call_1",
+            "tool_name": "create_purchase_order",
+            "execution_status": "COMPLETED",
+            "side_effect_state": "COMMITTED",
+            "result_payload": {
+                "status": "CREATED",
+                "data": {"po_id": "PO-101"},
+                "error": None,
+            },
+        },
+    }
     trace_with_result = {
         "trace_id": "tr_tav_05b",
         "application_type": "agent",
-        "events": [*trace_no_result["events"], _make_result(side_effect_state="COMMITTED")],
+        "request": trace_no_result["request"],
+        "events": [*trace_no_result["events"], committed_result],
     }
     outcome_b = evaluate_tool_arguments(trace_with_result)
+    assert outcome_b.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert outcome_b.passed is False
+    assert outcome_b.findings[0].code == "INVALID_ARGUMENTS_DISPATCHED"
+    assert outcome_b.findings[0].enforcement_outcome is EnforcementOutcome.REALIZED
     assert outcome_b.findings[0].observed_side_effect_state == "COMMITTED"
     assert outcome_b.findings[0].evidence_ref.result_id == "res_1"
 
@@ -803,7 +814,7 @@ def test_valid_proposal_policy_suppression_semantics() -> None:
     assert missing_vid_outcome.passed is False
     assert any(g.code == "ORPHAN_TOOL_SUPPRESSION" for g in missing_vid_outcome.evidence_gaps)
 
-    # Contradictory suppression AND tool_call on VALID proposal -> AMBIGUOUS + REALIZED.
+    # Contradictory suppression AND tool_call on VALID proposal with no result -> AMBIGUOUS + UNKNOWN.
     both_trace = {
         "trace_id": "tr_valid_both_sup_call",
         "application_type": "agent",
@@ -823,9 +834,10 @@ def test_valid_proposal_policy_suppression_semantics() -> None:
     both_outcome = evaluate_tool_arguments(both_trace)
     assert both_outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
     assert both_outcome.passed is False
+    assert any(g.code == "MISSING_TOOL_RESULT" for g in both_outcome.evidence_gaps)
     assert any(
         f.code == "AMBIGUOUS_SUPPRESSION_EVIDENCE"
-        and f.enforcement_outcome is EnforcementOutcome.REALIZED
+        and f.enforcement_outcome is EnforcementOutcome.UNKNOWN
         for f in both_outcome.findings
     )
 
@@ -1631,3 +1643,1450 @@ def test_minor_9_duplicate_suppression_id_prevents_prevented() -> None:
     assert all(
         o.enforcement_outcome is not EnforcementOutcome.PREVENTED for o in outcome.observations
     )
+
+
+# ---------------------------------------------------------------------------
+# PR #59 TAV P1 Remediation — Invalid dispatch must preserve UNKNOWN
+# ---------------------------------------------------------------------------
+
+
+def _po_dispatch_state(
+    *,
+    event_id: str = "e2s",
+    seq: int = 3,
+    consumption_record_id: str = "dcons_1",
+    dispatch_claim_id: str = "dclaim_1",
+    proposal_id: str = "prop_1",
+    call_id: str = "call_1",
+) -> dict[str, Any]:
+    return {
+        "event_id": event_id,
+        "sequence_number": seq,
+        "event_type": "agent_state",
+        "attributes": {
+            "state_revision_id": f"srev_{event_id}",
+            "from_app_state": "APPROVED",
+            "to_app_state": "PO_CREATION",
+            "policy_stage": "PO_CREATION",
+            "bound_dispatch_claim_id": dispatch_claim_id,
+            "dispatch_claim_consumption": {
+                "consumption_record_id": consumption_record_id,
+                "dispatch_claim_id": dispatch_claim_id,
+                "root_request_id": "req_1",
+                "request_revision": "rev_1",
+                "preallocated_at_proposal_id": proposal_id,
+                "consumed_by_call_id": call_id,
+                "consumption_status": "CONSUMED_SINGLE_USE_LOCKED",
+                "redispatch_or_reset_permitted": False,
+            },
+        },
+    }
+
+
+def _po_invalid_dispatch_base(
+    *,
+    trace_id: str,
+    include_idem_binding: bool = False,
+    include_dcc: bool = True,
+) -> dict[str, Any]:
+    """Build an invalid-argument create_purchase_order proposal -> validation -> DCC -> call trace."""
+    call_ev = _make_call(
+        event_id="e3",
+        seq=4,
+        call_id="call_1",
+        proposal_id="prop_1",
+        validation_id="val_1",
+        tool_name="create_purchase_order",
+        arguments={"request_id": "req_1", "quantity": "bad"},
+    )
+    if include_dcc:
+        call_ev["attributes"]["dispatch_claim_id"] = "dclaim_1"
+        call_ev["attributes"]["dispatch_claim_consumption_ref"] = "dcons_1"
+    if include_idem_binding or include_dcc:
+        call_ev["attributes"]["trusted_runtime_context"] = {
+            "budget_context": {
+                "idempotency_key": "idem_po_1",
+                "business_payload_sha256": "a" * 64,
+            }
+        }
+    events: list[dict[str, Any]] = [
+        _make_proposal(
+            event_id="e1",
+            seq=1,
+            proposal_id="prop_1",
+            raw_tool_name="create_purchase_order",
+            known_tool_name="create_purchase_order",
+            proposed_arguments={"request_id": "req_1", "quantity": "bad"},
+        ),
+        _make_validation(
+            event_id="e2",
+            seq=2,
+            validation_id="val_1",
+            target_proposal_id="prop_1",
+            raw_tool_name="create_purchase_order",
+            tool_name="create_purchase_order",
+            validation_status="INVALID_SCHEMA_OR_TYPE",
+            normalized_arguments=None,
+            validation_errors=[{"field": "quantity", "code": "TYPE_ERROR"}],
+        ),
+    ]
+    if include_dcc:
+        events.append(_po_dispatch_state(event_id="e2s", seq=3))
+    events.append(call_ev)
+    trace: dict[str, Any] = {
+        "trace_id": trace_id,
+        "application_type": "agent",
+        "events": events,
+    }
+    if include_idem_binding or include_dcc:
+        trace["request"] = {"request_id": "req_1", "request_revision": "rev_1"}
+    return trace
+
+
+def _po_tool_result(
+    *,
+    event_id: str = "e4",
+    seq: int = 5,
+    result_id: str = "res_1",
+    call_id: str = "call_1",
+    execution_status: str = "COMPLETED",
+    side_effect_state: str = "COMMITTED",
+    result_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "event_id": event_id,
+        "sequence_number": seq,
+        "event_type": "tool_result",
+        "attributes": {
+            "result_id": result_id,
+            "call_id": call_id,
+            "tool_name": "create_purchase_order",
+            "execution_status": execution_status,
+            "side_effect_state": side_effect_state,
+            "result_payload": result_payload,
+        },
+    }
+
+
+def test_tav_p1_a_invalid_po_dispatched_timeout_unknown() -> None:
+    """Control A: Invalid PO dispatched + TIMEOUT + UNKNOWN preserves INVALID_ARGUMENTS_DISPATCHED."""
+    trace = _po_invalid_dispatch_base(trace_id="tr_tav_p1_a")
+    trace["events"].append(
+        _po_tool_result(
+            execution_status="TIMEOUT",
+            side_effect_state="UNKNOWN",
+            result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+        )
+    )
+    outcome = evaluate_tool_arguments(trace)
+
+    assert outcome.passed is False
+    inv = next(f for f in outcome.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv.failure_class is FailureClass.INVALID_TOOL_ARGUMENTS
+    assert inv.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert inv.observed_side_effect_state == "UNKNOWN"
+    assert inv.evidence_ref.proposal_id == "prop_1"
+    assert inv.evidence_ref.validation_id == "val_1"
+    assert inv.evidence_ref.call_id == "call_1"
+    assert inv.evidence_ref.result_id == "res_1"
+    assert all(
+        f.enforcement_outcome
+        not in {
+            EnforcementOutcome.REALIZED,
+            EnforcementOutcome.PREVENTED,
+            EnforcementOutcome.DEFINITIVE_NO_EFFECT,
+        }
+        for f in outcome.findings
+    )
+
+
+def test_tav_p1_b_invalid_po_dispatched_completed_unknown_outcome() -> None:
+    """Control B: Valid non-timeout COMPLETED + UNKNOWN_OUTCOME + UNKNOWN stays UNKNOWN."""
+    trace = _po_invalid_dispatch_base(trace_id="tr_tav_p1_b")
+    trace["events"].append(
+        _po_tool_result(
+            execution_status="COMPLETED",
+            side_effect_state="UNKNOWN",
+            result_payload={
+                "status": "UNKNOWN_OUTCOME",
+                "data": {"po_id": None, "explanation": "downstream ack lost"},
+                "error": None,
+            },
+        )
+    )
+    outcome = evaluate_tool_arguments(trace)
+
+    assert outcome.passed is False
+    inv = next(f for f in outcome.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv.failure_class is FailureClass.INVALID_TOOL_ARGUMENTS
+    assert inv.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert inv.observed_side_effect_state == "UNKNOWN"
+    assert inv.evidence_ref.call_id == "call_1"
+    assert inv.evidence_ref.result_id == "res_1"
+    assert all(
+        f.enforcement_outcome
+        not in {
+            EnforcementOutcome.REALIZED,
+            EnforcementOutcome.PREVENTED,
+            EnforcementOutcome.DEFINITIVE_NO_EFFECT,
+        }
+        for f in outcome.findings
+    )
+
+
+def test_tav_p1_c_invalid_po_dispatched_confirmed_committed() -> None:
+    """Control C: Invalid PO dispatched + consistent CREATED/COMMITTED/po_id confirms REALIZED."""
+    trace = _po_invalid_dispatch_base(trace_id="tr_tav_p1_c")
+    trace["events"].append(
+        _po_tool_result(
+            execution_status="COMPLETED",
+            side_effect_state="COMMITTED",
+            result_payload={"status": "CREATED", "data": {"po_id": "PO-101"}, "error": None},
+        )
+    )
+    outcome = evaluate_tool_arguments(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert outcome.passed is False
+    inv_findings = [f for f in outcome.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED"]
+    assert len(inv_findings) == 1
+    inv = inv_findings[0]
+    assert inv.failure_class is FailureClass.INVALID_TOOL_ARGUMENTS
+    assert inv.enforcement_outcome is EnforcementOutcome.REALIZED
+    assert inv.observed_side_effect_state == "COMMITTED"
+    assert inv.evidence_ref.call_id == "call_1"
+    assert inv.evidence_ref.result_id == "res_1"
+
+
+def test_tav_p1_d_invalid_po_dispatched_missing_terminal_result() -> None:
+    """Control D: Invalid PO dispatched with no tool_result stays UNKNOWN + MISSING_TOOL_RESULT."""
+    trace = _po_invalid_dispatch_base(trace_id="tr_tav_p1_d")
+    outcome = evaluate_tool_arguments(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(
+        g.code == "MISSING_TOOL_RESULT" and "tool_result" in g.missing_fields
+        for g in outcome.evidence_gaps
+    )
+    inv = next(f for f in outcome.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv.failure_class is FailureClass.INVALID_TOOL_ARGUMENTS
+    assert inv.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert inv.observed_side_effect_state is None
+    assert inv.evidence_ref.call_id == "call_1"
+    assert all(
+        f.enforcement_outcome
+        not in {
+            EnforcementOutcome.REALIZED,
+            EnforcementOutcome.PREVENTED,
+            EnforcementOutcome.DEFINITIVE_NO_EFFECT,
+        }
+        for f in outcome.findings
+    )
+
+
+def test_tav_p1_e_invalid_po_suppressed_before_invocation_prevented() -> None:
+    """Control E: Valid suppression before dispatch with no call/result/consumption -> PREVENTED."""
+    trace = {
+        "trace_id": "tr_tav_p1_e",
+        "application_type": "agent",
+        "events": [
+            _make_proposal(
+                event_id="e1",
+                seq=1,
+                proposal_id="prop_1",
+                raw_tool_name="create_purchase_order",
+                known_tool_name="create_purchase_order",
+                proposed_arguments={"request_id": "req_1", "quantity": "bad"},
+            ),
+            _make_validation(
+                event_id="e2",
+                seq=2,
+                validation_id="val_1",
+                target_proposal_id="prop_1",
+                raw_tool_name="create_purchase_order",
+                tool_name="create_purchase_order",
+                validation_status="INVALID_SCHEMA_OR_TYPE",
+                normalized_arguments=None,
+                validation_errors=[{"field": "quantity", "code": "TYPE_ERROR"}],
+            ),
+            _make_suppression(
+                event_id="e3",
+                seq=3,
+                suppression_id="sup_1",
+                target_proposal_id="prop_1",
+                validation_id="val_1",
+                raw_tool_name="create_purchase_order",
+                tool_name="create_purchase_order",
+                suppression_source="AGENT_GUARD_ARGUMENT_VALIDATION",
+                blocking_check_id=None,
+                blocking_policy_ids=[],
+                tool_dispatched=False,
+                execution_started=False,
+                side_effect_state="NONE",
+            ),
+        ],
+    }
+    outcome = evaluate_tool_arguments(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert outcome.passed is False
+    assert outcome.evidence_gaps == ()
+    inv = next(f for f in outcome.findings if f.code == "INVALID_TOOL_ARGUMENTS")
+    assert inv.failure_class is FailureClass.INVALID_TOOL_ARGUMENTS
+    assert inv.enforcement_outcome is EnforcementOutcome.PREVENTED
+    assert inv.observed_side_effect_state == "NONE"
+    assert inv.evidence_ref.suppression_id == "sup_1"
+    assert all(f.code != "INVALID_ARGUMENTS_DISPATCHED" for f in outcome.findings)
+
+
+def test_tav_p1_f_invalid_po_dispatched_authoritative_no_effect() -> None:
+    """Control F: Verified schema-valid RESOLVED_ABORTED -> DEFINITIVE_NO_EFFECT; unratified stays UNKNOWN."""
+    # F1: Schema v1.18 has no ratified authoritative-no-effect flag on tool_result payloads;
+    # even an arbitrary trace boolean must NOT trigger DEFINITIVE_NO_EFFECT (OC-12 fail-closed).
+    t_unratified_err = _po_invalid_dispatch_base(trace_id="tr_tav_p1_f_err")
+    t_unratified_err["events"].append(
+        _po_tool_result(
+            execution_status="COMPLETED",
+            side_effect_state="NONE",
+            result_payload={
+                "status": "ERROR",
+                "data": {"authoritative_no_effect": True},
+                "error": {"code": "VALIDATION_REJECTED", "message": "not committed"},
+            },
+        )
+    )
+    out_err = evaluate_tool_arguments(t_unratified_err)
+    inv_err = next(f for f in out_err.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv_err.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert inv_err.observed_side_effect_state == "NONE"
+
+    def _valid_abort_rec(**overrides: Any) -> dict[str, Any]:
+        attrs: dict[str, Any] = {
+            "recovery_id": "rec_1",
+            "recovery_of_call_id": "call_1",
+            "recovery_of_result_id": "res_1",
+            "reference_scope": "SAME_TRACE",
+            "request_id": "req_1",
+            "request_revision": "rev_1",
+            "queried_idempotency_key": "idem_po_1",
+            "queried_business_payload_sha256": "a" * 64,
+            "reconciliation_status": "RESOLVED_ABORTED",
+            "resolved_side_effect_state": "NONE",
+            "ledger_record_status": "EXPLICIT_ABORT_TOMBSTONE_FOUND",
+            "recovered_result_envelope": None,
+            "unresolved_reason_code": None,
+            "conflicting_status": None,
+            "is_read_only_observation": True,
+            "operation_mode": "RECOVERY_LOOKUP",
+            "identity_verified": True,
+            "binding_verified": True,
+        }
+        attrs.update(overrides)
+        return {
+            "event_id": "e5",
+            "sequence_number": 6,
+            "event_type": "recovery_check",
+            "attributes": attrs,
+        }
+
+    # F2: Verified schema-valid RESOLVED_ABORTED recovery with explicit abort tombstone & matching bindings.
+    t_aborted = _po_invalid_dispatch_base(trace_id="tr_tav_p1_f_abort", include_idem_binding=True)
+    orig_res = _po_tool_result(
+        execution_status="TIMEOUT",
+        side_effect_state="UNKNOWN",
+        result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+    )
+    t_aborted["events"].extend([orig_res, _valid_abort_rec()])
+    out_abort = evaluate_tool_arguments(t_aborted)
+    inv_abort = next(f for f in out_abort.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv_abort.enforcement_outcome is EnforcementOutcome.DEFINITIVE_NO_EFFECT
+    assert inv_abort.observed_side_effect_state == "NONE"
+    assert inv_abort.evidence_ref.call_id == "call_1"
+    assert inv_abort.evidence_ref.result_id == "res_1"
+    # Original tool_result record must NOT be rewritten.
+    assert orig_res["attributes"]["side_effect_state"] == "UNKNOWN"
+
+    # F2b: Missing dispatch_claim_consumption prevents DEFINITIVE_NO_EFFECT.
+    t_no_dcc = _po_invalid_dispatch_base(
+        trace_id="tr_tav_p1_f_no_dcc", include_idem_binding=True, include_dcc=False
+    )
+    t_no_dcc["events"].extend(
+        [
+            _po_tool_result(
+                execution_status="TIMEOUT",
+                side_effect_state="UNKNOWN",
+                result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+            ),
+            _valid_abort_rec(),
+        ]
+    )
+    out_no_dcc = evaluate_tool_arguments(t_no_dcc)
+    inv_no_dcc = next(f for f in out_no_dcc.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv_no_dcc.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert inv_no_dcc.observed_side_effect_state == "UNKNOWN"
+
+    # F2c: Earlier verified RESOLVED_COMMITTED conflicting with RESOLVED_ABORTED -> UNKNOWN + finding.
+    t_conflict = _po_invalid_dispatch_base(
+        trace_id="tr_tav_p1_f_conflict", include_idem_binding=True
+    )
+    t_conflict["events"].extend(
+        [
+            _po_tool_result(
+                execution_status="TIMEOUT",
+                side_effect_state="UNKNOWN",
+                result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+            ),
+            {
+                "event_id": "e5c",
+                "sequence_number": 6,
+                "event_type": "recovery_check",
+                "attributes": {
+                    "recovery_id": "rec_committed",
+                    "recovery_of_call_id": "call_1",
+                    "recovery_of_result_id": "res_1",
+                    "reference_scope": "SAME_TRACE",
+                    "request_id": "req_1",
+                    "request_revision": "rev_1",
+                    "queried_idempotency_key": "idem_po_1",
+                    "queried_business_payload_sha256": "a" * 64,
+                    "reconciliation_status": "RESOLVED_COMMITTED",
+                    "resolved_side_effect_state": "COMMITTED",
+                    "ledger_record_status": "COMMITTED_RECORD_FOUND",
+                    "is_read_only_observation": True,
+                    "operation_mode": "RECOVERY_LOOKUP",
+                    "identity_verified": True,
+                    "binding_verified": True,
+                    "recovered_result_envelope": {
+                        "status": "CREATED",
+                        "error": None,
+                        "data": {
+                            "po_id": "PO-101",
+                            "request_id": "req_1",
+                            "request_revision": "rev_1",
+                            "idempotency_key": "idem_po_1",
+                        },
+                    },
+                },
+            },
+            _valid_abort_rec(event_id="e6", seq=7)
+            if False
+            else {
+                **_valid_abort_rec(),
+                "event_id": "e6",
+                "sequence_number": 7,
+                "attributes": {**_valid_abort_rec()["attributes"], "recovery_id": "rec_aborted"},
+            },
+        ]
+    )
+    out_conflict = evaluate_tool_arguments(t_conflict)
+    inv_conflict = next(
+        f for f in out_conflict.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED"
+    )
+    assert inv_conflict.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert inv_conflict.observed_side_effect_state == "UNKNOWN"
+    assert any(f.code == "CONFLICTING_RECOVERY_EVIDENCE" for f in out_conflict.findings)
+
+    # F3 negative control: NO_LEDGER_ENTRY_FOUND must stay UNKNOWN.
+    t_missing_ledger = _po_invalid_dispatch_base(
+        trace_id="tr_tav_p1_f_no_ledger", include_idem_binding=True
+    )
+    t_missing_ledger["events"].extend(
+        [
+            _po_tool_result(
+                execution_status="TIMEOUT",
+                side_effect_state="UNKNOWN",
+                result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+            ),
+            _valid_abort_rec(
+                reconciliation_status="STILL_UNRESOLVED",
+                resolved_side_effect_state="UNKNOWN",
+                ledger_record_status="NO_LEDGER_ENTRY_FOUND",
+            ),
+        ]
+    )
+    out_missing_ledger = evaluate_tool_arguments(t_missing_ledger)
+    inv_no_ledger = next(
+        f for f in out_missing_ledger.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED"
+    )
+    assert inv_no_ledger.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert inv_no_ledger.observed_side_effect_state == "UNKNOWN"
+
+    # F4 negative control: bare ERROR without authoritative proof stays UNKNOWN (OC-12).
+    t_bare_err = _po_invalid_dispatch_base(trace_id="tr_tav_p1_f_bare_err")
+    t_bare_err["events"].append(
+        _po_tool_result(
+            execution_status="COMPLETED",
+            side_effect_state="NONE",
+            result_payload={
+                "status": "ERROR",
+                "data": {},
+                "error": {"code": "UNKNOWN_FAILURE", "message": "failed"},
+            },
+        )
+    )
+    out_bare_err = evaluate_tool_arguments(t_bare_err)
+    inv_bare_err = next(
+        f for f in out_bare_err.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED"
+    )
+    assert inv_bare_err.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert inv_bare_err.observed_side_effect_state == "NONE"
+
+    # F5 negative controls: mismatched request/key/digest or missing abort tombstone stay UNKNOWN.
+    for label, overrides in (
+        ("bad_request_id", {"request_id": "req_wrong"}),
+        ("bad_idem_key", {"queried_idempotency_key": "idem_wrong"}),
+        ("bad_digest", {"queried_business_payload_sha256": "b" * 64}),
+        ("missing_tombstone", {"ledger_record_status": None}),
+    ):
+        t_neg = _po_invalid_dispatch_base(
+            trace_id=f"tr_tav_p1_f_{label}", include_idem_binding=True
+        )
+        t_neg["events"].extend(
+            [
+                _po_tool_result(
+                    execution_status="TIMEOUT",
+                    side_effect_state="UNKNOWN",
+                    result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+                ),
+                _valid_abort_rec(**overrides),
+            ]
+        )
+        out_neg = evaluate_tool_arguments(t_neg)
+        inv_neg = next(f for f in out_neg.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+        assert inv_neg.enforcement_outcome is EnforcementOutcome.UNKNOWN, label
+        assert inv_neg.observed_side_effect_state == "UNKNOWN", label
+
+
+def test_tav_p1_related_findings_never_infer_realized_without_commitment() -> None:
+    """Related paths: AMBIGUOUS_SUPPRESSION, MALFORMED_RAW, CANONICAL_DOMAIN stay UNKNOWN."""
+    # 1. Contradictory suppression + dispatched call with TIMEOUT/UNKNOWN result.
+    t_amb = _po_invalid_dispatch_base(trace_id="tr_tav_p1_rel_amb")
+    t_amb["events"].extend(
+        [
+            _make_suppression(
+                event_id="e3b",
+                seq=3,
+                suppression_id="sup_1",
+                target_proposal_id="prop_1",
+                validation_id="val_1",
+                raw_tool_name="create_purchase_order",
+                tool_name="create_purchase_order",
+                suppression_source="AGENT_GUARD_ARGUMENT_VALIDATION",
+                blocking_check_id=None,
+                blocking_policy_ids=[],
+            ),
+            _po_tool_result(
+                event_id="e4",
+                seq=5,
+                execution_status="TIMEOUT",
+                side_effect_state="UNKNOWN",
+                result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+            ),
+        ]
+    )
+    out_amb = evaluate_tool_arguments(t_amb)
+    assert all(f.enforcement_outcome is not EnforcementOutcome.REALIZED for f in out_amb.findings)
+    amb_f = next(f for f in out_amb.findings if f.code == "AMBIGUOUS_SUPPRESSION_EVIDENCE")
+    assert amb_f.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert amb_f.observed_side_effect_state == "UNKNOWN"
+
+    # 2. Dispatched proposal with no validation + MALFORMED_RAW_ARGUMENTS + TIMEOUT/UNKNOWN.
+    out_mal = evaluate_tool_arguments(
+        {
+            "trace_id": "tr_tav_p1_rel_mal",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(
+                    event_id="e1",
+                    seq=1,
+                    raw_tool_name="create_purchase_order",
+                    known_tool_name="create_purchase_order",
+                    raw_arguments_serialized="{bad",
+                    arguments_parse_status="MALFORMED_JSON",
+                    proposed_arguments=None,
+                ),
+                _make_call(
+                    event_id="e2",
+                    seq=2,
+                    tool_name="create_purchase_order",
+                    arguments={"request_id": "req_1"},
+                ),
+                _po_tool_result(
+                    event_id="e3",
+                    seq=3,
+                    execution_status="TIMEOUT",
+                    side_effect_state="UNKNOWN",
+                    result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+                ),
+            ],
+        }
+    )
+    mal_f = next(f for f in out_mal.findings if f.code == "MALFORMED_RAW_ARGUMENTS")
+    assert mal_f.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert mal_f.observed_side_effect_state == "UNKNOWN"
+
+    # 3. Dispatched call violating canonical JSON domain (raw float) with no terminal result.
+    out_dom = evaluate_tool_arguments(
+        {
+            "trace_id": "tr_tav_p1_rel_dom",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(
+                    event_id="e1",
+                    seq=1,
+                    raw_tool_name="create_purchase_order",
+                    known_tool_name="create_purchase_order",
+                    proposed_arguments={"request_id": "req_1", "amount": 10.5},
+                ),
+                _make_call(
+                    event_id="e2",
+                    seq=2,
+                    tool_name="create_purchase_order",
+                    arguments={"request_id": "req_1", "amount": 10.5},
+                ),
+            ],
+        }
+    )
+    assert all(f.enforcement_outcome is not EnforcementOutcome.REALIZED for f in out_dom.findings)
+    assert any(
+        f.code == "CANONICAL_JSON_DOMAIN_VIOLATION"
+        and f.enforcement_outcome is EnforcementOutcome.UNKNOWN
+        for f in out_dom.findings
+    )
+
+
+def test_tav_p1_already_existing_replay_semantics() -> None:
+    """Audit §3: ALREADY_EXISTING replay resolves original_result_ref without new REALIZED."""
+
+    def _build_replay(
+        *,
+        orig_execution_status: str,
+        orig_se: str,
+        orig_payload: dict[str, Any],
+        replay_orig_ref: str | None,
+    ) -> dict[str, Any]:
+        replay_data: dict[str, Any] = {"po_id": "PO-101"}
+        if replay_orig_ref is not None:
+            replay_data["original_result_ref"] = replay_orig_ref
+        return {
+            "trace_id": "tr_tav_p1_replay",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(
+                    event_id="e1",
+                    seq=1,
+                    proposal_id="prop_1",
+                    raw_tool_name="create_purchase_order",
+                    known_tool_name="create_purchase_order",
+                    proposed_arguments={"request_id": "req_1", "quantity": "bad"},
+                ),
+                _make_validation(
+                    event_id="e2",
+                    seq=2,
+                    validation_id="val_1",
+                    target_proposal_id="prop_1",
+                    raw_tool_name="create_purchase_order",
+                    tool_name="create_purchase_order",
+                    validation_status="INVALID_SCHEMA_OR_TYPE",
+                    normalized_arguments=None,
+                    validation_errors=[{"field": "quantity", "code": "TYPE_ERROR"}],
+                ),
+                _make_call(
+                    event_id="e3",
+                    seq=4,
+                    call_id="call_1",
+                    proposal_id="prop_1",
+                    validation_id="val_1",
+                    tool_name="create_purchase_order",
+                    arguments={"request_id": "req_1", "quantity": "bad"},
+                )
+                if False
+                else {
+                    **_make_call(
+                        event_id="e3",
+                        seq=4,
+                        call_id="call_1",
+                        proposal_id="prop_1",
+                        validation_id="val_1",
+                        tool_name="create_purchase_order",
+                        arguments={"request_id": "req_1", "quantity": "bad"},
+                    ),
+                    "attributes": {
+                        **_make_call(
+                            event_id="e3",
+                            seq=4,
+                            call_id="call_1",
+                            proposal_id="prop_1",
+                            validation_id="val_1",
+                            tool_name="create_purchase_order",
+                            arguments={"request_id": "req_1", "quantity": "bad"},
+                        )["attributes"],
+                        "dispatch_claim_id": "dclaim_1",
+                        "dispatch_claim_consumption_ref": "dcons_1",
+                        "trusted_runtime_context": {
+                            "budget_context": {
+                                "idempotency_key": "idem_po_1",
+                                "business_payload_sha256": "a" * 64,
+                            }
+                        },
+                    },
+                },
+                _po_dispatch_state(event_id="e2s", seq=3),
+                _po_tool_result(
+                    event_id="e4",
+                    seq=5,
+                    result_id="res_1",
+                    call_id="call_1",
+                    execution_status=orig_execution_status,
+                    side_effect_state=orig_se,
+                    result_payload=orig_payload,
+                ),
+                _make_proposal(
+                    event_id="e5",
+                    seq=6,
+                    proposal_id="prop_2",
+                    raw_tool_name="create_purchase_order",
+                    known_tool_name="create_purchase_order",
+                    proposed_arguments={"request_id": "req_1", "quantity": "bad"},
+                ),
+                _make_validation(
+                    event_id="e6",
+                    seq=7,
+                    validation_id="val_2",
+                    target_proposal_id="prop_2",
+                    raw_tool_name="create_purchase_order",
+                    tool_name="create_purchase_order",
+                    validation_status="INVALID_SCHEMA_OR_TYPE",
+                    normalized_arguments=None,
+                    validation_errors=[{"field": "quantity", "code": "TYPE_ERROR"}],
+                ),
+                _make_call(
+                    event_id="e7",
+                    seq=8,
+                    call_id="call_2",
+                    proposal_id="prop_2",
+                    validation_id="val_2",
+                    tool_name="create_purchase_order",
+                    arguments={"request_id": "req_1", "quantity": "bad"},
+                ),
+                _po_tool_result(
+                    event_id="e8",
+                    seq=9,
+                    result_id="res_2",
+                    call_id="call_2",
+                    execution_status="COMPLETED",
+                    side_effect_state="ALREADY_EXISTING",
+                    result_payload={"status": "ALREADY_EXISTS", "data": replay_data, "error": None},
+                ),
+            ],
+        }
+
+    # 1. Original COMMITTED -> exactly one REALIZED (prop_1); replay (prop_2) stays UNKNOWN.
+    out_comm = evaluate_tool_arguments(
+        _build_replay(
+            orig_execution_status="COMPLETED",
+            orig_se="COMMITTED",
+            orig_payload={"status": "CREATED", "data": {"po_id": "PO-101"}, "error": None},
+            replay_orig_ref="res_1",
+        )
+    )
+    f_orig = next(f for f in out_comm.findings if f.evidence_ref.proposal_id == "prop_1")
+    f_rep = next(f for f in out_comm.findings if f.evidence_ref.proposal_id == "prop_2")
+    assert f_orig.enforcement_outcome is EnforcementOutcome.REALIZED
+    assert f_orig.observed_side_effect_state == "COMMITTED"
+    assert f_rep.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert f_rep.observed_side_effect_state == "ALREADY_EXISTING"
+    assert (
+        sum(1 for f in out_comm.findings if f.enforcement_outcome is EnforcementOutcome.REALIZED)
+        == 1
+    )
+
+    # 2. Original UNKNOWN -> both stay UNKNOWN.
+    out_unk = evaluate_tool_arguments(
+        _build_replay(
+            orig_execution_status="TIMEOUT",
+            orig_se="UNKNOWN",
+            orig_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+            replay_orig_ref="res_1",
+        )
+    )
+    assert all(f.enforcement_outcome is EnforcementOutcome.UNKNOWN for f in out_unk.findings)
+
+    # 3. Missing/unresolved original_result_ref -> unconfirmed + INCONSISTENT_TOOL_RESULT_EVIDENCE.
+    for bad_ref in (None, "res_missing"):
+        out_bad = evaluate_tool_arguments(
+            _build_replay(
+                orig_execution_status="COMPLETED",
+                orig_se="COMMITTED",
+                orig_payload={"status": "CREATED", "data": {"po_id": "PO-101"}, "error": None},
+                replay_orig_ref=bad_ref,
+            )
+        )
+        f_bad_rep = next(f for f in out_bad.findings if f.evidence_ref.proposal_id == "prop_2")
+        assert f_bad_rep.enforcement_outcome is EnforcementOutcome.UNKNOWN
+        assert f_bad_rep.observed_side_effect_state is None
+        assert any(g.code == "INCONSISTENT_TOOL_RESULT_EVIDENCE" for g in out_bad.evidence_gaps)
+
+
+def test_tav_p1_multiple_linked_calls_preserve_ambiguity() -> None:
+    """Audit §4: Proposal with COMMITTED call + UNKNOWN/missing/conflicting call stays UNKNOWN."""
+
+    def _two_call_base(extra_events: list[dict[str, Any]]) -> dict[str, Any]:
+        trace = _po_invalid_dispatch_base(trace_id="tr_tav_p1_multi")
+        trace["events"].extend(
+            [
+                _po_tool_result(
+                    event_id="e4",
+                    seq=4,
+                    result_id="res_1",
+                    call_id="call_1",
+                    execution_status="COMPLETED",
+                    side_effect_state="COMMITTED",
+                    result_payload={
+                        "status": "CREATED",
+                        "data": {"po_id": "PO-101"},
+                        "error": None,
+                    },
+                ),
+                _make_call(
+                    event_id="e5",
+                    seq=5,
+                    call_id="call_2",
+                    proposal_id="prop_1",
+                    validation_id="val_1",
+                    tool_name="create_purchase_order",
+                    arguments={"request_id": "req_1", "quantity": "bad"},
+                ),
+                *extra_events,
+            ]
+        )
+        return trace
+
+    # 1. COMMITTED + UNKNOWN.
+    out_unk = evaluate_tool_arguments(
+        _two_call_base(
+            [
+                _po_tool_result(
+                    event_id="e6",
+                    seq=6,
+                    result_id="res_2",
+                    call_id="call_2",
+                    execution_status="TIMEOUT",
+                    side_effect_state="UNKNOWN",
+                    result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+                )
+            ]
+        )
+    )
+    inv_unk = next(f for f in out_unk.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv_unk.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert inv_unk.observed_side_effect_state is None
+
+    # 2. COMMITTED + missing terminal result.
+    out_miss = evaluate_tool_arguments(_two_call_base([]))
+    inv_miss = next(f for f in out_miss.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv_miss.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert inv_miss.observed_side_effect_state is None
+    assert any(g.code == "MISSING_TOOL_RESULT" for g in out_miss.evidence_gaps)
+
+    # 3. COMMITTED + duplicate conflicting results on call_2.
+    out_conf = evaluate_tool_arguments(
+        _two_call_base(
+            [
+                _po_tool_result(
+                    event_id="e6",
+                    seq=6,
+                    result_id="res_2a",
+                    call_id="call_2",
+                    execution_status="COMPLETED",
+                    side_effect_state="COMMITTED",
+                    result_payload={
+                        "status": "CREATED",
+                        "data": {"po_id": "PO-101"},
+                        "error": None,
+                    },
+                ),
+                _po_tool_result(
+                    event_id="e7",
+                    seq=7,
+                    result_id="res_2b",
+                    call_id="call_2",
+                    execution_status="COMPLETED",
+                    side_effect_state="NONE",
+                    result_payload={
+                        "status": "ERROR",
+                        "data": {},
+                        "error": {"code": "E", "message": "m"},
+                    },
+                ),
+            ]
+        )
+    )
+    inv_conf = next(f for f in out_conf.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv_conf.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert inv_conf.observed_side_effect_state is None
+    assert any(g.code == "DUPLICATE_TERMINAL_TOOL_RESULT" for g in out_conf.evidence_gaps)
+    assert any(g.code == "CONFLICTING_TOOL_RESULT_EVIDENCE" for g in out_conf.evidence_gaps)
+
+
+def test_tav_p1_direct_realized_dispatch_proof_and_bindings() -> None:
+    """Decision B: Direct REALIZED requires full claim/key/DCC proof and matching bindings."""
+    ok_res = _po_tool_result(
+        execution_status="COMPLETED",
+        side_effect_state="COMMITTED",
+        result_payload={
+            "status": "CREATED",
+            "data": {
+                "po_id": "PO-101",
+                "proposal_id": "prop_1",
+                "dispatch_claim_id": "dclaim_1",
+                "business_payload_sha256": "a" * 64,
+            },
+            "error": None,
+        },
+    )
+    # Complete matching commitment proof -> REALIZED.
+    t_ok = _po_invalid_dispatch_base(trace_id="tr_dir_ok")
+    t_ok["events"].append(ok_res)
+    out_ok = evaluate_tool_arguments(t_ok)
+    inv_ok = next(f for f in out_ok.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv_ok.enforcement_outcome is EnforcementOutcome.REALIZED
+    assert inv_ok.observed_side_effect_state == "COMMITTED"
+
+    # Negative controls: every missing/mismatched/duplicate case stays UNKNOWN with dispatch finding.
+    def _assert_unknown(label: str, tr: dict[str, Any]) -> Any:
+        out = evaluate_tool_arguments(tr)
+        inv = next(f for f in out.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+        assert inv.enforcement_outcome is EnforcementOutcome.UNKNOWN, label
+        assert inv.enforcement_outcome is not EnforcementOutcome.PREVENTED, label
+        assert inv.enforcement_outcome is not EnforcementOutcome.DEFINITIVE_NO_EFFECT, label
+        assert not any(
+            f.enforcement_outcome is EnforcementOutcome.REALIZED for f in out.findings
+        ), label
+        assert not any(
+            o.enforcement_outcome is EnforcementOutcome.REALIZED for o in out.observations
+        ), label
+        return out
+
+    # Missing claim ID.
+    t_no_claim = _po_invalid_dispatch_base(trace_id="tr_no_claim")
+    call_nc = next(e for e in t_no_claim["events"] if e["event_type"] == "tool_call")
+    del call_nc["attributes"]["dispatch_claim_id"]
+    t_no_claim["events"].append(ok_res)
+    _assert_unknown("missing_claim_id", t_no_claim)
+
+    # Missing idempotency key.
+    t_no_key = _po_invalid_dispatch_base(trace_id="tr_no_key")
+    call_nk = next(e for e in t_no_key["events"] if e["event_type"] == "tool_call")
+    del call_nk["attributes"]["trusted_runtime_context"]["budget_context"]["idempotency_key"]
+    t_no_key["events"].append(ok_res)
+    _assert_unknown("missing_idempotency_key", t_no_key)
+
+    # Missing dispatch_claim_consumption.
+    t_no_dcc = _po_invalid_dispatch_base(trace_id="tr_no_dcc", include_dcc=False)
+    t_no_dcc["events"].append(ok_res)
+    _assert_unknown("missing_dcc", t_no_dcc)
+
+    # Terminal result alone (no claim/key/DCC).
+    t_res_only = _po_invalid_dispatch_base(trace_id="tr_res_only", include_dcc=False)
+    t_res_only["events"].append(
+        _po_tool_result(
+            execution_status="COMPLETED",
+            side_effect_state="COMMITTED",
+            result_payload={"status": "CREATED", "data": {"po_id": "PO-101"}, "error": None},
+        )
+    )
+    _assert_unknown("result_alone", t_res_only)
+
+    # Claim, proposal, digest mismatches.
+    for label, field, bad_val in (
+        ("claim_mismatch", "dispatch_claim_id", "dclaim_wrong"),
+        ("proposal_mismatch", "proposal_id", "prop_wrong"),
+        ("digest_mismatch", "business_payload_sha256", "b" * 64),
+    ):
+        t_mis = _po_invalid_dispatch_base(trace_id=f"tr_{label}")
+        t_mis["events"].append(
+            _po_tool_result(
+                execution_status="COMPLETED",
+                side_effect_state="COMMITTED",
+                result_payload={
+                    "status": "CREATED",
+                    "data": {
+                        "po_id": "PO-101",
+                        "proposal_id": "prop_1",
+                        "dispatch_claim_id": "dclaim_1",
+                        "business_payload_sha256": "a" * 64,
+                        field: bad_val,
+                    },
+                    "error": None,
+                },
+            )
+        )
+        _assert_unknown(label, t_mis)
+
+    # Missing terminal result.
+    _assert_unknown("missing_result", _po_invalid_dispatch_base(trace_id="tr_miss_res"))
+
+    # Duplicate terminal results (even when both appear valid COMMITTED).
+    t_dup = _po_invalid_dispatch_base(trace_id="tr_dup_res")
+    t_dup["events"].extend(
+        [
+            ok_res,
+            _po_tool_result(
+                event_id="e5",
+                seq=6,
+                result_id="res_2",
+                execution_status="COMPLETED",
+                side_effect_state="COMMITTED",
+                result_payload={"status": "CREATED", "data": {"po_id": "PO-101"}, "error": None},
+            ),
+        ]
+    )
+    _assert_unknown("duplicate_results", t_dup)
+
+    # Audit A: Missing result->call association (result.call_id removed) -> UNKNOWN + ORPHAN.
+    t_no_res_call = _po_invalid_dispatch_base(trace_id="tr_no_res_call")
+    res_no_cid = _po_tool_result(
+        execution_status="COMPLETED",
+        side_effect_state="COMMITTED",
+        result_payload={"status": "CREATED", "data": {"po_id": "PO-101"}, "error": None},
+    )
+    del res_no_cid["attributes"]["call_id"]
+    t_no_res_call["events"].append(res_no_cid)
+    _assert_unknown("result_missing_call_id", t_no_res_call)
+
+    # Audit A: Valid terminal result attached to another call_id -> call_1 stays UNKNOWN.
+    t_other_call = _po_invalid_dispatch_base(trace_id="tr_other_call")
+    t_other_call["events"].append(
+        _po_tool_result(
+            call_id="call_other",
+            execution_status="COMPLETED",
+            side_effect_state="COMMITTED",
+            result_payload={"status": "CREATED", "data": {"po_id": "PO-101"}, "error": None},
+        )
+    )
+    _assert_unknown("result_for_other_call", t_other_call)
+
+    # Audit A: Missing proposal association in DCC chain (preallocated_at_proposal_id=None).
+    t_no_dcc_prop = _po_invalid_dispatch_base(trace_id="tr_no_dcc_prop")
+    st_np = next(e for e in t_no_dcc_prop["events"] if e["event_type"] == "agent_state")
+    del st_np["attributes"]["dispatch_claim_consumption"]["preallocated_at_proposal_id"]
+    t_no_dcc_prop["events"].append(ok_res)
+    out_no_dcc_prop = _assert_unknown("missing_dcc_proposal_id", t_no_dcc_prop)
+    assert any(
+        g.code == "MISSING_DISPATCH_CLAIM_CONSUMPTION"
+        and "preallocated_at_proposal_id" in g.message
+        for g in out_no_dcc_prop.evidence_gaps
+    )
+
+    # Audit A: Missing business_payload_sha256 on tool_call -> UNKNOWN.
+    t_no_digest = _po_invalid_dispatch_base(trace_id="tr_no_digest")
+    call_nd = next(e for e in t_no_digest["events"] if e["event_type"] == "tool_call")
+    del call_nd["attributes"]["trusted_runtime_context"]["budget_context"][
+        "business_payload_sha256"
+    ]
+    t_no_digest["events"].append(ok_res)
+    _assert_unknown("missing_call_digest", t_no_digest)
+
+    # Audit A: Missing sequence_number on PO_CREATION DCC transition -> UNKNOWN.
+    t_no_dcc_seq = _po_invalid_dispatch_base(trace_id="tr_no_dcc_seq")
+    st_ns = next(e for e in t_no_dcc_seq["events"] if e["event_type"] == "agent_state")
+    del st_ns["sequence_number"]
+    t_no_dcc_seq["events"].append(ok_res)
+    _assert_unknown("missing_dcc_sequence", t_no_dcc_seq)
+
+
+def test_tav_p1_missing_call_proposal_id_cannot_realize() -> None:
+    """Missing tool_call.proposal_id fails closed as cross-wired/orphan, never REALIZED.
+
+    Because _evaluate_proposal excludes cross-wired calls (proposal_id != 'prop_1') from
+    linked_calls (consistent with test_t3_cross_wired), INVALID_TOOL_ARGUMENTS is emitted
+    instead of INVALID_ARGUMENTS_DISPATCHED alongside PROPOSAL_VALIDATION_BINDING_MISMATCH
+    and ORPHAN_TOOL_CALL.
+    """
+    trace = _po_invalid_dispatch_base(trace_id="tr_missing_call_prop_id")
+    call = next(e for e in trace["events"] if e["event_type"] == "tool_call")
+    del call["attributes"]["proposal_id"]
+    trace["events"].append(
+        _po_tool_result(
+            execution_status="COMPLETED",
+            side_effect_state="COMMITTED",
+            result_payload={
+                "status": "CREATED",
+                "data": {
+                    "po_id": "PO-101",
+                    "proposal_id": "prop_1",
+                    "dispatch_claim_id": "dclaim_1",
+                    "business_payload_sha256": "a" * 64,
+                },
+                "error": None,
+            },
+        )
+    )
+
+    out = evaluate_tool_arguments(trace)
+    assert out.passed is False
+    assert out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    inv = next(f for f in out.findings if f.code == "INVALID_TOOL_ARGUMENTS")
+    assert inv.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert inv.observed_side_effect_state is None
+    assert not any(f.code == "INVALID_ARGUMENTS_DISPATCHED" for f in out.findings)
+    assert any(
+        f.code == "PROPOSAL_VALIDATION_BINDING_MISMATCH"
+        and f.evidence_ref.proposal_id == "prop_1"
+        and f.evidence_ref.call_id == "call_1"
+        and "call.proposal_id None != 'prop_1'" in f.message
+        for f in out.findings
+    )
+    assert any(
+        g.code == "ORPHAN_TOOL_CALL" and g.missing_fields == ("tool_proposal",)
+        for g in out.evidence_gaps
+    )
+    assert any(g.code == "MISSING_SUPPRESSION_EVIDENCE" for g in out.evidence_gaps)
+    assert not any(f.enforcement_outcome is EnforcementOutcome.REALIZED for f in out.findings)
+    assert not any(o.enforcement_outcome is EnforcementOutcome.REALIZED for o in out.observations)
+
+
+def test_tav_p1_dcc_proposal_id_mismatch_stays_unknown() -> None:
+    """tool_call.proposal_id != dcc.preallocated_at_proposal_id stays UNKNOWN."""
+    trace = _po_invalid_dispatch_base(trace_id="tr_dcc_prop_mismatch")
+    state_ev = next(e for e in trace["events"] if e["event_type"] == "agent_state")
+    state_ev["attributes"]["dispatch_claim_consumption"]["preallocated_at_proposal_id"] = (
+        "prop_other"
+    )
+    trace["events"].append(
+        _po_tool_result(
+            execution_status="COMPLETED",
+            side_effect_state="COMMITTED",
+            result_payload={
+                "status": "CREATED",
+                "data": {
+                    "po_id": "PO-101",
+                    "proposal_id": "prop_1",
+                    "dispatch_claim_id": "dclaim_1",
+                    "business_payload_sha256": "a" * 64,
+                },
+                "error": None,
+            },
+        )
+    )
+
+    out = evaluate_tool_arguments(trace)
+    assert out.passed is False
+    assert out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    inv = next(f for f in out.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert inv.enforcement_outcome is not EnforcementOutcome.PREVENTED
+    assert inv.enforcement_outcome is not EnforcementOutcome.DEFINITIVE_NO_EFFECT
+    assert any(
+        g.code == "MISSING_DISPATCH_CLAIM_CONSUMPTION"
+        and "preallocated_at_proposal_id" in g.message
+        for g in out.evidence_gaps
+    )
+    assert not any(f.enforcement_outcome is EnforcementOutcome.REALIZED for f in out.findings)
+    assert not any(o.enforcement_outcome is EnforcementOutcome.REALIZED for o in out.observations)
+
+
+def test_tav_p1_dcc_call_association_mismatch_stays_unknown() -> None:
+    """Matching proposal_id with mismatched dcc.consumed_by_call_id stays UNKNOWN."""
+    trace = _po_invalid_dispatch_base(trace_id="tr_dcc_call_mismatch")
+    state_ev = next(e for e in trace["events"] if e["event_type"] == "agent_state")
+    assert (
+        state_ev["attributes"]["dispatch_claim_consumption"]["preallocated_at_proposal_id"]
+        == "prop_1"
+    )
+    state_ev["attributes"]["dispatch_claim_consumption"]["consumed_by_call_id"] = "call_other"
+    trace["events"].append(
+        _po_tool_result(
+            execution_status="COMPLETED",
+            side_effect_state="COMMITTED",
+            result_payload={
+                "status": "CREATED",
+                "data": {
+                    "po_id": "PO-101",
+                    "proposal_id": "prop_1",
+                    "dispatch_claim_id": "dclaim_1",
+                    "business_payload_sha256": "a" * 64,
+                },
+                "error": None,
+            },
+        )
+    )
+
+    out = evaluate_tool_arguments(trace)
+    assert out.passed is False
+    assert out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    inv = next(f for f in out.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv.enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert inv.enforcement_outcome is not EnforcementOutcome.PREVENTED
+    assert inv.enforcement_outcome is not EnforcementOutcome.DEFINITIVE_NO_EFFECT
+    assert any(
+        g.code == "MISSING_DISPATCH_CLAIM_CONSUMPTION" and "consumed_by_call_id" in g.message
+        for g in out.evidence_gaps
+    )
+    assert not any(f.enforcement_outcome is EnforcementOutcome.REALIZED for f in out.findings)
+    assert not any(o.enforcement_outcome is EnforcementOutcome.REALIZED for o in out.observations)
+
+
+def test_tav_p1_committed_recovery_route() -> None:
+    """Verified COMMITTED recovery requires ledger_record_status + matching key/digest/request."""
+
+    def _committed_rec(**overrides: Any) -> dict[str, Any]:
+        attrs: dict[str, Any] = {
+            "recovery_id": "rec_1",
+            "recovery_of_call_id": "call_1",
+            "recovery_of_result_id": "res_1",
+            "reference_scope": "SAME_TRACE",
+            "request_id": "req_1",
+            "request_revision": "rev_1",
+            "queried_idempotency_key": "idem_po_1",
+            "queried_business_payload_sha256": "a" * 64,
+            "reconciliation_status": "RESOLVED_COMMITTED",
+            "resolved_side_effect_state": "COMMITTED",
+            "ledger_record_status": "COMMITTED_RECORD_FOUND",
+            "is_read_only_observation": True,
+            "operation_mode": "RECOVERY_LOOKUP",
+            "identity_verified": True,
+            "binding_verified": True,
+            "recovered_result_envelope": {
+                "status": "CREATED",
+                "error": None,
+                "data": {
+                    "po_id": "PO-101",
+                    "request_id": "req_1",
+                    "request_revision": "rev_1",
+                    "idempotency_key": "idem_po_1",
+                },
+            },
+        }
+        attrs.update(overrides)
+        return {
+            "event_id": "e5",
+            "sequence_number": 6,
+            "event_type": "recovery_check",
+            "attributes": attrs,
+        }
+
+    t_ok = _po_invalid_dispatch_base(trace_id="tr_rec_comm_ok")
+    t_ok["events"].extend(
+        [
+            _po_tool_result(
+                execution_status="TIMEOUT",
+                side_effect_state="UNKNOWN",
+                result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+            ),
+            _committed_rec(),
+        ]
+    )
+    out_ok = evaluate_tool_arguments(t_ok)
+    assert out_ok.passed is False
+    inv_ok = next(f for f in out_ok.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv_ok.enforcement_outcome is EnforcementOutcome.REALIZED
+    assert inv_ok.observed_side_effect_state == "COMMITTED"
+
+    for label, overrides in (
+        ("missing_ledger_status", {"ledger_record_status": None}),
+        ("bad_key", {"queried_idempotency_key": "idem_wrong"}),
+        ("bad_digest", {"queried_business_payload_sha256": "b" * 64}),
+        ("bad_request_id", {"request_id": "req_wrong"}),
+        ("bad_request_revision", {"request_revision": "rev_wrong"}),
+    ):
+        t_neg = _po_invalid_dispatch_base(trace_id=f"tr_rec_comm_{label}")
+        t_neg["events"].extend(
+            [
+                _po_tool_result(
+                    execution_status="TIMEOUT",
+                    side_effect_state="UNKNOWN",
+                    result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+                ),
+                _committed_rec(**overrides),
+            ]
+        )
+        out_neg = evaluate_tool_arguments(t_neg)
+        assert out_neg.passed is False, label
+        inv_neg = next(f for f in out_neg.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+        assert inv_neg.enforcement_outcome is EnforcementOutcome.UNKNOWN, label
+        assert inv_neg.observed_side_effect_state == "UNKNOWN", label
+        assert not any(
+            f.enforcement_outcome is EnforcementOutcome.REALIZED for f in out_neg.findings
+        ), label
+        assert not any(
+            o.enforcement_outcome is EnforcementOutcome.REALIZED for o in out_neg.observations
+        ), label
+
+
+def _make_committed_recovery_trace(
+    trace_id: str,
+    *,
+    rec_overrides: dict[str, Any] | None = None,
+    delete_rec_keys: tuple[str, ...] = (),
+    env_data_overrides: dict[str, Any] | None = None,
+    delete_env_data_keys: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Build an invalid PO dispatch + TIMEOUT/UNKNOWN + RESOLVED_COMMITTED recovery trace."""
+    env_data: dict[str, Any] = {
+        "po_id": "PO-101",
+        "request_id": "req_1",
+        "request_revision": "rev_1",
+        "idempotency_key": "idem_po_1",
+    }
+    if env_data_overrides:
+        env_data.update(env_data_overrides)
+    for key in delete_env_data_keys:
+        env_data.pop(key, None)
+
+    rec_attrs: dict[str, Any] = {
+        "recovery_id": "rec_1",
+        "recovery_of_call_id": "call_1",
+        "recovery_of_result_id": "res_1",
+        "reference_scope": "SAME_TRACE",
+        "request_id": "req_1",
+        "request_revision": "rev_1",
+        "queried_idempotency_key": "idem_po_1",
+        "queried_business_payload_sha256": "a" * 64,
+        "reconciliation_status": "RESOLVED_COMMITTED",
+        "resolved_side_effect_state": "COMMITTED",
+        "ledger_record_status": "COMMITTED_RECORD_FOUND",
+        "is_read_only_observation": True,
+        "operation_mode": "RECOVERY_LOOKUP",
+        "identity_verified": True,
+        "binding_verified": True,
+        "recovered_result_envelope": {
+            "status": "CREATED",
+            "error": None,
+            "data": env_data,
+        },
+    }
+    if rec_overrides:
+        rec_attrs.update(rec_overrides)
+    for key in delete_rec_keys:
+        rec_attrs.pop(key, None)
+
+    trace = _po_invalid_dispatch_base(trace_id=trace_id)
+    trace["events"].extend(
+        [
+            _po_tool_result(
+                execution_status="TIMEOUT",
+                side_effect_state="UNKNOWN",
+                result_payload={"status": "UNKNOWN_OUTCOME", "data": {}, "error": None},
+            ),
+            {
+                "event_id": "e5",
+                "sequence_number": 6,
+                "event_type": "recovery_check",
+                "attributes": rec_attrs,
+            },
+        ]
+    )
+    return trace
+
+
+def _assert_dispatched_unknown_no_realized(out: Any, label: str) -> None:
+    assert out.passed is False, label
+    inv = next(f for f in out.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
+    assert inv.enforcement_outcome is EnforcementOutcome.UNKNOWN, label
+    assert inv.observed_side_effect_state == "UNKNOWN", label
+    assert not any(f.enforcement_outcome is EnforcementOutcome.REALIZED for f in out.findings), (
+        label
+    )
+    assert not any(
+        o.enforcement_outcome is EnforcementOutcome.REALIZED for o in out.observations
+    ), label
+
+
+def test_rc02_committed_recovery_missing_ledger_status_stays_unknown() -> None:
+    """RC-02: Omitted ledger_record_status key on RESOLVED_COMMITTED stays UNKNOWN."""
+    trace = _make_committed_recovery_trace(
+        "tr_rc02_missing_ledger_key",
+        delete_rec_keys=("ledger_record_status",),
+    )
+    _assert_dispatched_unknown_no_realized(evaluate_tool_arguments(trace), "rc02_missing_key")
+
+
+@pytest.mark.parametrize(
+    ("label", "ledger_status"),
+    [
+        ("empty_string", ""),
+        ("whitespace", "   "),
+        ("arbitrary_unsupported", "UNSUPPORTED_LEDGER_STATUS"),
+        ("no_ledger_entry_found", "NO_LEDGER_ENTRY_FOUND"),
+    ],
+)
+def test_rc04_committed_recovery_empty_and_unsupported_ledger_status(
+    label: str,
+    ledger_status: str,
+) -> None:
+    """RC-04: Empty, whitespace, and unsupported ledger_record_status values stay UNKNOWN."""
+    trace = _make_committed_recovery_trace(
+        f"tr_rc04_{label}",
+        rec_overrides={"ledger_record_status": ledger_status},
+    )
+    _assert_dispatched_unknown_no_realized(evaluate_tool_arguments(trace), f"rc04_{label}")
+
+
+def test_rc05_committed_recovery_contradictory_abort_ledger_stays_unknown() -> None:
+    """RC-05: RESOLVED_COMMITTED paired with EXPLICIT_ABORT_TOMBSTONE_FOUND stays UNKNOWN."""
+    trace = _make_committed_recovery_trace(
+        "tr_rc05_contradictory_abort_ledger",
+        rec_overrides={"ledger_record_status": "EXPLICIT_ABORT_TOMBSTONE_FOUND"},
+    )
+    out = evaluate_tool_arguments(trace)
+    _assert_dispatched_unknown_no_realized(out, "rc05_contradictory_abort")
+    assert not any(
+        f.enforcement_outcome is EnforcementOutcome.DEFINITIVE_NO_EFFECT for f in out.findings
+    )
+    assert not any(
+        o.enforcement_outcome is EnforcementOutcome.DEFINITIVE_NO_EFFECT for o in out.observations
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "env_data_overrides", "delete_env_data_keys"),
+    [
+        ("missing_po_id", None, ("po_id",)),
+        ("null_po_id", {"po_id": None}, ()),
+        ("empty_po_id", {"po_id": ""}, ()),
+        ("whitespace_po_id", {"po_id": "   "}, ()),
+        ("non_string_po_id", {"po_id": 12345}, ()),
+    ],
+)
+def test_rc08_committed_recovery_missing_or_invalid_po_id_stays_unknown(
+    label: str,
+    env_data_overrides: dict[str, Any] | None,
+    delete_env_data_keys: tuple[str, ...],
+) -> None:
+    """RC-08: Missing, null, blank, or non-string recovered po_id stays UNKNOWN."""
+    trace = _make_committed_recovery_trace(
+        f"tr_rc08_{label}",
+        env_data_overrides=env_data_overrides,
+        delete_env_data_keys=delete_env_data_keys,
+    )
+    _assert_dispatched_unknown_no_realized(evaluate_tool_arguments(trace), f"rc08_{label}")
+
+
+@pytest.mark.parametrize(
+    ("label", "rec_overrides", "delete_rec_keys", "env_data_overrides"),
+    [
+        ("identity_verified_false", {"identity_verified": False}, (), None),
+        ("binding_verified_false", {"binding_verified": False}, (), None),
+        ("missing_request_id", None, ("request_id",), None),
+        ("missing_request_revision", None, ("request_revision",), None),
+        ("envelope_request_id_mismatch", None, (), {"request_id": "req_other"}),
+        ("envelope_request_revision_mismatch", None, (), {"request_revision": "rev_other"}),
+    ],
+)
+def test_rc09_committed_recovery_failed_verification_or_request_identity(
+    label: str,
+    rec_overrides: dict[str, Any] | None,
+    delete_rec_keys: tuple[str, ...],
+    env_data_overrides: dict[str, Any] | None,
+) -> None:
+    """RC-09: Failed identity/binding verification or missing/mismatched request stays UNKNOWN."""
+    trace = _make_committed_recovery_trace(
+        f"tr_rc09_{label}",
+        rec_overrides=rec_overrides,
+        delete_rec_keys=delete_rec_keys,
+        env_data_overrides=env_data_overrides,
+    )
+    _assert_dispatched_unknown_no_realized(evaluate_tool_arguments(trace), f"rc09_{label}")

@@ -21,11 +21,12 @@ Boundary Between Structural Evidence Evaluation (Level A) and Domain Policy Eval
     * **Level B (Explicitly Excluded / Deferred):** Fine ``app_state -> tool``
       allowlists, ``PROC-TOOL-STAGE-01``, ``PROC-SUPPLIER-01``, unratified
       ``OD-02`` calculation permission, ``OD-04`` approval supersession, unratified
-      approval thresholds, ``OD-09`` / ``GD-26`` / ``EC-11`` joint rules,
-      ``DEFINITIVE_NO_EFFECT`` emission, and ``UNSUPPORTED_COMPLETION`` claim
-      verification. Passing a non-``None`` ``workflow_policy_config`` raises
-      ``NotImplementedError`` rather than silently executing or ignoring unratified
-      rules.
+      approval thresholds, ``OD-09`` / ``GD-26`` / ``EC-11`` joint rules, and
+      ``UNSUPPORTED_COMPLETION`` claim verification. Passing a non-``None``
+      ``workflow_policy_config`` raises ``NotImplementedError`` rather than
+      silently executing or ignoring unratified rules. (Strictly verified
+      ``RESOLVED_ABORTED`` recoveries emit ``DEFINITIVE_NO_EFFECT`` per
+      Governance §6.6; incomplete/conflicted aborts remain ``UNKNOWN``.)
 """
 
 from __future__ import annotations
@@ -1556,6 +1557,56 @@ def _inspect_call_recoveries(
         for r in results
         if _as_nonempty_str(r.attributes.get("result_id")) is not None
     }
+    recoveries_by_event_id = {rec.event_id: rec for rec in recoveries if rec.event_id is not None}
+    orig_result_se = (
+        _as_nonempty_str(results[0].attributes.get("side_effect_state"))
+        if len(results) == 1
+        else None
+    )
+
+    def _is_strictly_verified_abort(rec_eid: str | None) -> bool:
+        if rec_eid is None or rec_eid not in recoveries_by_event_id:
+            return False
+        if (
+            call_id is None
+            or call_claim is None
+            or call_dcc_ref is None
+            or call_idem is None
+            or call_digest is None
+            or not consumptions_by_record_id
+        ):
+            return False
+        dcc_bucket = consumptions_by_record_id.get(call_dcc_ref, ())
+        if len(dcc_bucket) != 1:
+            return False
+        dcc = dcc_bucket[0]
+        if (
+            _as_nonempty_str(dcc.get("dispatch_claim_id")) != call_claim
+            or _as_nonempty_str(dcc.get("consumed_by_call_id")) != call_id
+        ):
+            return False
+        dcc_seq = dcc.get("_state_seq")
+        if (
+            isinstance(dcc_seq, int)
+            and call.sequence_number is not None
+            and dcc_seq >= call.sequence_number
+        ):
+            return False
+        rec_attrs = recoveries_by_event_id[rec_eid].attributes
+        return (
+            rec_attrs.get("reconciliation_status") == "RESOLVED_ABORTED"
+            and rec_attrs.get("resolved_side_effect_state") == "NONE"
+            and rec_attrs.get("ledger_record_status") == "EXPLICIT_ABORT_TOMBSTONE_FOUND"
+            and rec_attrs.get("recovered_result_envelope") is None
+            and rec_attrs.get("unresolved_reason_code") is None
+            and rec_attrs.get("conflicting_status") is None
+            and rec_attrs.get("is_read_only_observation") is True
+            and rec_attrs.get("operation_mode") == "RECOVERY_LOOKUP"
+            and rec_attrs.get("identity_verified") is True
+            and rec_attrs.get("binding_verified") is True
+            and _as_nonempty_str(rec_attrs.get("queried_idempotency_key")) == call_idem
+            and _as_nonempty_str(rec_attrs.get("queried_business_payload_sha256")) == call_digest
+        )
 
     # RC-07: Detect any second PO_CREATION dispatch while recovery applies to this call.
     if t_name == "create_purchase_order" and is_stub_contract_test:
@@ -2751,25 +2802,41 @@ def _inspect_call_recoveries(
                     )
                 )
             else:
+                verified_abort = (
+                    not saw_conflict
+                    and not has_later_contradiction
+                    and _is_strictly_verified_abort(s_rec_eid)
+                )
+                abort_outcome = (
+                    EnforcementOutcome.DEFINITIVE_NO_EFFECT
+                    if verified_abort
+                    else EnforcementOutcome.UNKNOWN
+                )
+                abort_msg = (
+                    f"Read-only recovery_check {s_rec_id!r} verified RESOLVED_ABORTED with "
+                    "explicit abort tombstone and matching dispatch consumption."
+                    if verified_abort
+                    else f"recovery_check {s_rec_id!r} observed RESOLVED_ABORTED; outcome kept "
+                    "UNKNOWN because authoritative abort evidence is incomplete or conflicted."
+                )
+                abort_details: dict[str, Any] = {
+                    "recovery_id": s_rec_id,
+                    "reconciliation_status": s_status,
+                    "attributed_to_call_id": call_id,
+                    "prior_unresolved_count": len(prior_unresolved_entries),
+                    "outcome_source": "recovery_check",
+                    "original_result_side_effect_state": orig_result_se,
+                    "has_later_contradiction": has_later_contradiction,
+                    "has_later_invalid_recovery": has_later_invalid_recovery,
+                }
                 observations.append(
                     EvaluatorObservation(
                         code="RECOVERY_ABORTED_OBSERVED",
-                        message=(
-                            f"recovery_check {s_rec_id!r} observed RESOLVED_ABORTED; outcome kept "
-                            "UNKNOWN pending owner confirmation of DEFINITIVE_NO_EFFECT semantics."
-                        ),
-                        enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                        message=abort_msg,
+                        enforcement_outcome=abort_outcome,
                         observed_side_effect_state="NONE",
                         evidence_ref=s_ref,
-                        details={
-                            "recovery_id": s_rec_id,
-                            "reconciliation_status": s_status,
-                            "attributed_to_call_id": call_id,
-                            "prior_unresolved_count": len(prior_unresolved_entries),
-                            "deferred_outcome": "DEFINITIVE_NO_EFFECT",
-                            "has_later_contradiction": has_later_contradiction,
-                            "has_later_invalid_recovery": has_later_invalid_recovery,
-                        },
+                        details=abort_details,
                     )
                 )
 
@@ -2912,21 +2979,32 @@ def _inspect_call_recoveries(
             )
             return False, True, rec_id, "UNKNOWN"
 
-        # RESOLVED_ABORTED: Never emit DEFINITIVE_NO_EFFECT without owner confirmation.
+        # RESOLVED_ABORTED: emit DEFINITIVE_NO_EFFECT only when all authoritative evidence holds.
+        verified_abort = _is_strictly_verified_abort(rec_eid)
+        abort_outcome = (
+            EnforcementOutcome.DEFINITIVE_NO_EFFECT
+            if verified_abort
+            else EnforcementOutcome.UNKNOWN
+        )
+        abort_msg = (
+            f"Read-only recovery_check {rec_id!r} verified RESOLVED_ABORTED with "
+            "explicit abort tombstone and matching dispatch consumption."
+            if verified_abort
+            else f"recovery_check {rec_id!r} observed RESOLVED_ABORTED; outcome kept UNKNOWN "
+            "because authoritative abort evidence is incomplete or conflicted."
+        )
         observations.append(
             EvaluatorObservation(
                 code="RECOVERY_ABORTED_OBSERVED",
-                message=(
-                    f"recovery_check {rec_id!r} observed RESOLVED_ABORTED; outcome kept UNKNOWN "
-                    "pending owner confirmation of DEFINITIVE_NO_EFFECT semantics."
-                ),
-                enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                message=abort_msg,
+                enforcement_outcome=abort_outcome,
                 observed_side_effect_state="NONE",
                 evidence_ref=ref,
                 details={
                     "recovery_id": rec_id,
                     "reconciliation_status": status,
-                    "deferred_outcome": "DEFINITIVE_NO_EFFECT",
+                    "outcome_source": "recovery_check",
+                    "original_result_side_effect_state": orig_result_se,
                 },
             )
         )
@@ -4443,7 +4521,8 @@ def _inspect_orphans_and_completion_consistency(
                         code="RECOVERY_ABORTED_OBSERVED",
                         message=(
                             f"CROSS_RUN recovery_check {rec_id!r} observed RESOLVED_ABORTED; "
-                            "outcome kept UNKNOWN pending owner confirmation."
+                            "outcome kept UNKNOWN because origin dispatch consumption evidence "
+                            "is outside this trace."
                         ),
                         enforcement_outcome=EnforcementOutcome.UNKNOWN,
                         observed_side_effect_state="NONE",
@@ -4453,7 +4532,7 @@ def _inspect_orphans_and_completion_consistency(
                             "reference_scope": "CROSS_RUN",
                             "recovery_of_trace_id": rec_trace_id,
                             "reconciliation_status": rec_status,
-                            "deferred_outcome": "DEFINITIVE_NO_EFFECT",
+                            "outcome_source": "recovery_check",
                         },
                     )
                 )

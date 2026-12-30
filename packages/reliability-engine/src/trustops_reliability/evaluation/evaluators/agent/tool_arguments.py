@@ -78,6 +78,8 @@ _ALLOWED_INVALID_VALIDATION_STATUSES = frozenset(
 )
 _ALLOWED_VALIDATION_STATUSES = frozenset({"VALID"}) | _ALLOWED_INVALID_VALIDATION_STATUSES
 _POLICY_ERROR_VERDICTS = frozenset({"ERROR", "TIMEOUT"})
+_ALLOWED_RESULT_EXECUTION_STATUSES = frozenset({"COMPLETED", "TIMEOUT", "RUNTIME_EXCEPTION"})
+_COMMITTED_EFFECT_STATES = frozenset({"COMMITTED", "ALREADY_EXISTING"})
 
 
 @dataclass(frozen=True)
@@ -218,6 +220,489 @@ def _ref_for_id(
     return EvidenceRef(**kwargs)
 
 
+def _extract_call_binding_key(call: _IndexedEvent, key: str) -> str | None:
+    """Read an idempotency/digest/claim field from call.attributes or trusted_runtime_context."""
+    direct = _as_nonempty_str(call.attributes.get(key))
+    if direct is not None:
+        return direct
+    trc = call.attributes.get("trusted_runtime_context")
+    if not isinstance(trc, Mapping):
+        return None
+    for sub_name in ("budget_context", "domain_context"):
+        sub = trc.get(sub_name)
+        if isinstance(sub, Mapping):
+            val = _as_nonempty_str(sub.get(key))
+            if val is not None:
+                return val
+    return None
+
+
+def _verify_dispatch_claim_consumption(
+    call: _IndexedEvent,
+    consumptions_by_record_id: Mapping[str, list[dict[str, Any]]] | None,
+) -> tuple[bool, str | None, str | None, str | None, str | None]:
+    """Verify PO dispatch proof: claim ID, idempotency key, and PO_CREATION DCC binding.
+
+    Returns ``(ok, reason, call_claim, call_idem, call_digest)``.
+    """
+    call_id = _as_nonempty_str(call.attributes.get("call_id"))
+    call_prop = _as_nonempty_str(call.attributes.get("proposal_id"))
+    call_claim = _as_nonempty_str(call.attributes.get("dispatch_claim_id"))
+    call_idem = _extract_call_binding_key(call, "idempotency_key")
+    call_digest = _extract_call_binding_key(call, "business_payload_sha256")
+    call_dcc_ref = _as_nonempty_str(call.attributes.get("dispatch_claim_consumption_ref"))
+
+    if call_id is None:
+        return False, "missing call_id on tool_call", call_claim, call_idem, call_digest
+    if call_prop is None:
+        return False, "missing proposal_id on tool_call", call_claim, call_idem, call_digest
+    if call_claim is None:
+        return False, "missing dispatch_claim_id on tool_call", call_claim, call_idem, call_digest
+    if call_idem is None:
+        return False, "missing idempotency_key on tool_call", call_claim, call_idem, call_digest
+    if call_digest is None:
+        return (
+            False,
+            "missing business_payload_sha256 on tool_call",
+            call_claim,
+            call_idem,
+            call_digest,
+        )
+    if call_dcc_ref is None or not consumptions_by_record_id:
+        return (
+            False,
+            "missing dispatch_claim_consumption reference on tool_call or PO_CREATION transition",
+            call_claim,
+            call_idem,
+            call_digest,
+        )
+    bucket = consumptions_by_record_id.get(call_dcc_ref, ())
+    if len(bucket) != 1:
+        return (
+            False,
+            f"dispatch_claim_consumption_ref {call_dcc_ref!r} resolved to {len(bucket)} record(s)",
+            call_claim,
+            call_idem,
+            call_digest,
+        )
+    dcc = bucket[0]
+    if _as_nonempty_str(dcc.get("dispatch_claim_id")) != call_claim:
+        return (
+            False,
+            "dispatch_claim_consumption dispatch_claim_id mismatch",
+            call_claim,
+            call_idem,
+            call_digest,
+        )
+    if _as_nonempty_str(dcc.get("consumed_by_call_id")) != call_id:
+        return (
+            False,
+            "dispatch_claim_consumption consumed_by_call_id mismatch",
+            call_claim,
+            call_idem,
+            call_digest,
+        )
+    pre_prop = _as_nonempty_str(dcc.get("preallocated_at_proposal_id"))
+    if pre_prop is None or pre_prop != call_prop:
+        return (
+            False,
+            "dispatch_claim_consumption missing or mismatched preallocated_at_proposal_id",
+            call_claim,
+            call_idem,
+            call_digest,
+        )
+    dcc_seq = dcc.get("_state_seq")
+    if (
+        not isinstance(dcc_seq, int)
+        or call.sequence_number is None
+        or dcc_seq >= call.sequence_number
+    ):
+        return (
+            False,
+            "PO_CREATION dispatch_claim_consumption missing sequence or does not precede tool_call",
+            call_claim,
+            call_idem,
+            call_digest,
+        )
+    return True, None, call_claim, call_idem, call_digest
+
+
+def _resolve_recovery_outcome(
+    *,
+    trace_id: str | None,
+    call: _IndexedEvent,
+    res: _IndexedEvent,
+    result_id: str | None,
+    recoveries_by_call_id: Mapping[str, list[_IndexedEvent]] | None,
+    trace_request: Mapping[str, Any] | None,
+    consumptions_by_record_id: Mapping[str, list[dict[str, Any]]] | None,
+    findings: list[EvaluatorFinding],
+    gaps: list[EvidenceGap],
+    emit_diagnostics: bool = False,
+) -> tuple[EnforcementOutcome, str | None]:
+    """Derive business outcome for an UNKNOWN terminal result from verified recoveries only."""
+    if not recoveries_by_call_id or result_id is None:
+        return EnforcementOutcome.UNKNOWN, "UNKNOWN"
+    call_id = _as_nonempty_str(call.attributes.get("call_id"))
+    if call_id is None:
+        return EnforcementOutcome.UNKNOWN, "UNKNOWN"
+    linked_recoveries = recoveries_by_call_id.get(call_id, ())
+    if not linked_recoveries:
+        return EnforcementOutcome.UNKNOWN, "UNKNOWN"
+
+    dcc_ok, _dcc_err, _call_claim, call_idem, call_digest = _verify_dispatch_claim_consumption(
+        call, consumptions_by_record_id
+    )
+    if not dcc_ok or call_idem is None or call_digest is None:
+        return EnforcementOutcome.UNKNOWN, "UNKNOWN"
+
+    req_id = (
+        _as_nonempty_str(trace_request.get("request_id"))
+        if isinstance(trace_request, Mapping)
+        else None
+    )
+    req_rev = (
+        _as_nonempty_str(trace_request.get("request_revision"))
+        if isinstance(trace_request, Mapping)
+        else None
+    )
+
+    verified_settlements: list[tuple[str, str | None]] = []
+    for rec in linked_recoveries:
+        attrs = rec.attributes
+        scope = attrs.get("reference_scope")
+        if scope is not None and scope != "SAME_TRACE":
+            continue
+        if _as_nonempty_str(attrs.get("recovery_of_result_id")) != result_id:
+            continue
+        if (
+            rec.sequence_number is None
+            or res.sequence_number is None
+            or rec.sequence_number <= res.sequence_number
+        ):
+            continue
+        if (
+            attrs.get("is_read_only_observation") is not True
+            or attrs.get("operation_mode") != "RECOVERY_LOOKUP"
+            or attrs.get("identity_verified") is not True
+            or attrs.get("binding_verified") is not True
+        ):
+            continue
+        if _as_nonempty_str(attrs.get("queried_idempotency_key")) != call_idem:
+            continue
+        if _as_nonempty_str(attrs.get("queried_business_payload_sha256")) != call_digest:
+            continue
+        if req_id is not None and _as_nonempty_str(attrs.get("request_id")) != req_id:
+            continue
+        if req_rev is not None and _as_nonempty_str(attrs.get("request_revision")) != req_rev:
+            continue
+
+        status = _as_nonempty_str(attrs.get("reconciliation_status"))
+        resolved_se = _as_nonempty_str(attrs.get("resolved_side_effect_state"))
+        ledger_status = _as_nonempty_str(attrs.get("ledger_record_status"))
+
+        if (
+            status == "RESOLVED_COMMITTED"
+            and resolved_se == "COMMITTED"
+            and ledger_status == "COMMITTED_RECORD_FOUND"
+        ):
+            env = attrs.get("recovered_result_envelope")
+            env_data = env.get("data") if isinstance(env, Mapping) else None
+            env_po_id = (
+                _as_nonempty_str(env_data.get("po_id")) if isinstance(env_data, Mapping) else None
+            )
+            env_req_id = (
+                _as_nonempty_str(env_data.get("request_id"))
+                if isinstance(env_data, Mapping)
+                else None
+            )
+            env_req_rev = (
+                _as_nonempty_str(env_data.get("request_revision"))
+                if isinstance(env_data, Mapping)
+                else None
+            )
+            env_idem = (
+                _as_nonempty_str(env_data.get("idempotency_key"))
+                if isinstance(env_data, Mapping)
+                else None
+            )
+            req_match = (
+                (req_id is None or env_req_id is None or env_req_id == req_id)
+                and (req_rev is None or env_req_rev is None or env_req_rev == req_rev)
+                and (env_idem is None or env_idem == call_idem)
+            )
+            if (
+                isinstance(env, Mapping)
+                and _as_nonempty_str(env.get("status")) in {"CREATED", "ALREADY_EXISTS"}
+                and env.get("error") is None
+                and env_po_id is not None
+                and req_match
+            ):
+                verified_settlements.append(("RESOLVED_COMMITTED", env_po_id))
+        elif (
+            status == "RESOLVED_ABORTED"
+            and resolved_se == "NONE"
+            and ledger_status == "EXPLICIT_ABORT_TOMBSTONE_FOUND"
+            and attrs.get("recovered_result_envelope") is None
+            and attrs.get("unresolved_reason_code") is None
+            and attrs.get("conflicting_status") is None
+        ):
+            verified_settlements.append(("RESOLVED_ABORTED", None))
+
+    if not verified_settlements:
+        return EnforcementOutcome.UNKNOWN, "UNKNOWN"
+
+    distinct_statuses = {st for st, _ in verified_settlements}
+    if len(distinct_statuses) > 1:
+        if emit_diagnostics:
+            ref = EvidenceRef(
+                trace_id=trace_id,
+                event_id=res.event_id,
+                proposal_id=_as_nonempty_str(call.attributes.get("proposal_id")),
+                validation_id=_as_nonempty_str(call.attributes.get("validation_id")),
+                call_id=call_id,
+                result_id=result_id,
+            )
+            findings.append(
+                EvaluatorFinding(
+                    code="CONFLICTING_RECOVERY_EVIDENCE",
+                    message=(
+                        f"tool_call {call_id!r} has conflicting verified recovery settlements: "
+                        f"{sorted(distinct_statuses)}."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                    observed_side_effect_state="UNKNOWN",
+                    evidence_ref=ref,
+                    details={"conflicting_settlements": tuple(sorted(distinct_statuses))},
+                )
+            )
+            gaps.append(
+                EvidenceGap(
+                    code="CONFLICTING_RECOVERY_EVIDENCE",
+                    message=f"Conflicting verified recovery evidence for call {call_id!r}.",
+                    evidence_ref=ref,
+                )
+            )
+        return EnforcementOutcome.UNKNOWN, "UNKNOWN"
+    sole_status = next(iter(distinct_statuses))
+    if sole_status == "RESOLVED_COMMITTED":
+        distinct_pos = {po for _, po in verified_settlements}
+        if len(distinct_pos) > 1:
+            return EnforcementOutcome.UNKNOWN, "UNKNOWN"
+        return EnforcementOutcome.REALIZED, "COMMITTED"
+    # Recovery is an append-only record; original tool_result.side_effect_state remains UNKNOWN.
+    return EnforcementOutcome.DEFINITIVE_NO_EFFECT, "NONE"
+
+
+def _derive_single_result_outcome(
+    *,
+    trace_id: str | None,
+    call: _IndexedEvent,
+    res: _IndexedEvent,
+    result_id: str | None,
+    recoveries_by_call_id: Mapping[str, list[_IndexedEvent]] | None,
+    trace_request: Mapping[str, Any] | None,
+    results_by_id: Mapping[str, list[_IndexedEvent]] | None,
+    consumptions_by_record_id: Mapping[str, list[dict[str, Any]]] | None,
+    findings: list[EvaluatorFinding],
+    gaps: list[EvidenceGap],
+    emit_replay_gap: bool = False,
+) -> tuple[EnforcementOutcome, str | None]:
+    """Derive EnforcementOutcome strictly from consistent terminal result/recovery evidence."""
+    attrs = res.attributes
+    c_tool = _as_nonempty_str(call.attributes.get("tool_name"))
+    r_tool = _as_nonempty_str(attrs.get("tool_name"))
+    if c_tool is not None and r_tool is not None and c_tool != r_tool:
+        return EnforcementOutcome.UNKNOWN, None
+
+    eff_tool = r_tool or c_tool
+    ex_status = _as_nonempty_str(attrs.get("execution_status"))
+    se_state = _as_nonempty_str(attrs.get("side_effect_state"))
+    rp = attrs.get("result_payload")
+    b_status = _as_nonempty_str(rp.get("status")) if isinstance(rp, Mapping) else None
+    b_data = rp.get("data") if isinstance(rp, Mapping) else None
+    b_error = rp.get("error") if isinstance(rp, Mapping) else None
+
+    if se_state == "COMMITTED":
+        if ex_status != "COMPLETED" or b_error is not None:
+            return EnforcementOutcome.UNKNOWN, se_state
+        if eff_tool == "create_purchase_order":
+            po_id = _as_nonempty_str(b_data.get("po_id")) if isinstance(b_data, Mapping) else None
+            if not isinstance(rp, Mapping) or b_status != "CREATED" or po_id is None:
+                return EnforcementOutcome.UNKNOWN, se_state
+            dcc_ok, dcc_err, call_claim, _call_idem, call_digest = (
+                _verify_dispatch_claim_consumption(call, consumptions_by_record_id)
+            )
+            res_ref = EvidenceRef(
+                trace_id=trace_id,
+                event_id=res.event_id,
+                proposal_id=_as_nonempty_str(call.attributes.get("proposal_id")),
+                validation_id=_as_nonempty_str(call.attributes.get("validation_id")),
+                call_id=_as_nonempty_str(call.attributes.get("call_id")),
+                result_id=result_id,
+            )
+            if not dcc_ok:
+                if emit_replay_gap:
+                    gaps.append(
+                        EvidenceGap(
+                            code="MISSING_DISPATCH_CLAIM_CONSUMPTION",
+                            message=(
+                                f"Direct REALIZED requires complete PO dispatch proof: {dcc_err}."
+                            ),
+                            evidence_ref=res_ref,
+                        )
+                    )
+                return EnforcementOutcome.UNKNOWN, se_state
+            # OC-14 / binding consistency between tool_call and tool_result.
+            call_prop = _as_nonempty_str(call.attributes.get("proposal_id"))
+            res_prop = (
+                _as_nonempty_str(b_data.get("proposal_id")) if isinstance(b_data, Mapping) else None
+            ) or _as_nonempty_str(attrs.get("proposal_id"))
+            res_claim = (
+                _as_nonempty_str(b_data.get("dispatch_claim_id"))
+                if isinstance(b_data, Mapping)
+                else None
+            ) or _as_nonempty_str(attrs.get("dispatch_claim_id"))
+            res_digest = (
+                _as_nonempty_str(b_data.get("business_payload_sha256"))
+                if isinstance(b_data, Mapping)
+                else None
+            ) or _as_nonempty_str(attrs.get("business_payload_sha256"))
+            mismatch_msg: str | None = None
+            if res_prop is not None and call_prop is not None and res_prop != call_prop:
+                mismatch_msg = f"tool_result proposal_id {res_prop!r} != call {call_prop!r}."
+            elif res_claim is not None and call_claim is not None and res_claim != call_claim:
+                mismatch_msg = (
+                    f"tool_result dispatch_claim_id {res_claim!r} != call {call_claim!r}."
+                )
+            elif res_digest is not None and call_digest is not None and res_digest != call_digest:
+                mismatch_msg = (
+                    "tool_result business_payload_sha256 does not match tool_call digest."
+                )
+            if mismatch_msg is not None:
+                if emit_replay_gap:
+                    gaps.append(
+                        EvidenceGap(
+                            code="RESULT_BINDING_MISMATCH",
+                            message=mismatch_msg,
+                            evidence_ref=res_ref,
+                        )
+                    )
+                return EnforcementOutcome.UNKNOWN, se_state
+        elif isinstance(rp, Mapping) and b_status in {"ERROR", "NOT_EXECUTED", "UNKNOWN_OUTCOME"}:
+            return EnforcementOutcome.UNKNOWN, se_state
+        return EnforcementOutcome.REALIZED, "COMMITTED"
+
+    if se_state == "ALREADY_EXISTING":
+        if ex_status != "COMPLETED" or b_error is not None:
+            return EnforcementOutcome.UNKNOWN, None
+        if isinstance(rp, Mapping) and b_status is not None and b_status != "ALREADY_EXISTS":
+            return EnforcementOutcome.UNKNOWN, None
+        raw_orig_ref = b_data.get("original_result_ref") if isinstance(b_data, Mapping) else None
+        orig_ref = _as_nonempty_str(raw_orig_ref)
+        candidates = (
+            results_by_id.get(orig_ref, []) if results_by_id is not None and orig_ref else []
+        )
+        orig_err: str | None = None
+        orig_missing: tuple[str, ...] = ()
+        if orig_ref is None:
+            orig_err = (
+                f"Replay tool_result {result_id or res.event_id!r} requires a non-empty "
+                "result_payload.data.original_result_ref."
+            )
+            orig_missing = ("result_payload.data.original_result_ref",)
+        elif len(candidates) != 1:
+            orig_err = (
+                f"Replay tool_result {result_id or res.event_id!r} original_result_ref "
+                f"{orig_ref!r} resolved to {len(candidates)} tool_result event(s)."
+            )
+        else:
+            cand = candidates[0]
+            cand_tool = _as_nonempty_str(cand.attributes.get("tool_name"))
+            cand_se = _as_nonempty_str(cand.attributes.get("side_effect_state"))
+            cand_rp = cand.attributes.get("result_payload")
+            cand_data = cand_rp.get("data") if isinstance(cand_rp, Mapping) else None
+            cand_po_id = (
+                _as_nonempty_str(cand_data.get("po_id")) if isinstance(cand_data, Mapping) else None
+            )
+            replay_po_id = (
+                _as_nonempty_str(b_data.get("po_id")) if isinstance(b_data, Mapping) else None
+            )
+            if cand.index == res.index:
+                orig_err = (
+                    f"Replay tool_result {result_id or res.event_id!r} cannot reference itself."
+                )
+            elif (
+                cand.sequence_number is None
+                or res.sequence_number is None
+                or cand.sequence_number >= res.sequence_number
+            ):
+                orig_err = (
+                    f"Replay tool_result {result_id or res.event_id!r} original_result_ref "
+                    f"{orig_ref!r} must resolve to a strictly earlier sequenced tool_result."
+                )
+            elif eff_tool is not None and cand_tool is not None and cand_tool != eff_tool:
+                orig_err = (
+                    f"Replay tool_result {result_id or res.event_id!r} tool_name mismatch "
+                    f"with original_result_ref {orig_ref!r}."
+                )
+            elif cand_se not in _COMMITTED_EFFECT_STATES and cand_se != "UNKNOWN":
+                orig_err = (
+                    f"Replay tool_result {result_id or res.event_id!r} original_result_ref "
+                    f"{orig_ref!r} has incompatible side_effect_state={cand_se!r}."
+                )
+            elif replay_po_id is not None and cand_po_id is not None and replay_po_id != cand_po_id:
+                orig_err = (
+                    f"Replay tool_result {result_id or res.event_id!r} po_id "
+                    f"{replay_po_id!r} mismatches original result po_id {cand_po_id!r}."
+                )
+        if orig_err is not None:
+            if emit_replay_gap:
+                gaps.append(
+                    EvidenceGap(
+                        code="INCONSISTENT_TOOL_RESULT_EVIDENCE",
+                        message=orig_err,
+                        missing_fields=orig_missing,
+                        evidence_ref=EvidenceRef(
+                            trace_id=trace_id,
+                            event_id=res.event_id,
+                            proposal_id=_as_nonempty_str(call.attributes.get("proposal_id")),
+                            validation_id=_as_nonempty_str(call.attributes.get("validation_id")),
+                            call_id=_as_nonempty_str(call.attributes.get("call_id")),
+                            result_id=result_id,
+                        ),
+                    )
+                )
+            return EnforcementOutcome.UNKNOWN, None
+        # Valid replay never creates a new REALIZED effect attributed to the replay call.
+        return EnforcementOutcome.UNKNOWN, "ALREADY_EXISTING"
+
+    if se_state == "NONE":
+        # Schema v1.18 does not ratify an authoritative-no-effect flag on tool_result payloads;
+        # keep terminal ERROR + NONE as UNKNOWN until a canonical field is ratified (OC-12).
+        return EnforcementOutcome.UNKNOWN, "NONE"
+
+    if se_state == "UNKNOWN":
+        if ex_status not in _ALLOWED_RESULT_EXECUTION_STATUSES:
+            return EnforcementOutcome.UNKNOWN, "UNKNOWN"
+        if isinstance(rp, Mapping) and b_status is not None and b_status != "UNKNOWN_OUTCOME":
+            return EnforcementOutcome.UNKNOWN, "UNKNOWN"
+        return _resolve_recovery_outcome(
+            trace_id=trace_id,
+            call=call,
+            res=res,
+            result_id=result_id,
+            recoveries_by_call_id=recoveries_by_call_id,
+            trace_request=trace_request,
+            consumptions_by_record_id=consumptions_by_record_id,
+            findings=findings,
+            gaps=gaps,
+            emit_diagnostics=emit_replay_gap,
+        )
+
+    return EnforcementOutcome.UNKNOWN, se_state
+
+
 def _resolve_call_side_effect(
     *,
     trace_id: str | None,
@@ -226,21 +711,45 @@ def _resolve_call_side_effect(
     checked_call_results: set[str],
     findings: list[EvaluatorFinding],
     gaps: list[EvidenceGap],
-) -> tuple[str | None, str | None]:
-    """Resolve side-effect state for a single call across ALL correlated tool_result events.
+    recoveries_by_call_id: Mapping[str, list[_IndexedEvent]] | None = None,
+    trace_request: Mapping[str, Any] | None = None,
+    results_by_id: Mapping[str, list[_IndexedEvent]] | None = None,
+    consumptions_by_record_id: Mapping[str, list[dict[str, Any]]] | None = None,
+    require_result_gap: bool = False,
+) -> tuple[EnforcementOutcome, str | None, str | None]:
+    """Resolve enforcement outcome and side-effect state for a single call.
 
-    Enforces Schema v1.18 RC-08 (at most one terminal tool_result per call_id) and
-    refuses to pick a side-effect state when multiple results conflict.
+    Enforces Schema v1.18 RC-08 (at most one terminal tool_result per call_id),
+    refuses to guess when results are missing/conflicting/unverified, and derives
+    ``REALIZED`` / ``DEFINITIVE_NO_EFFECT`` only from consistent authoritative evidence.
     """
     call_id = _as_nonempty_str(call.attributes.get("call_id"))
     if call_id is None:
-        return None, None
-    results = results_by_call_id.get(call_id, ())
-    if not results:
-        return None, None
-
+        return EnforcementOutcome.UNKNOWN, None, None
     p_id = _as_nonempty_str(call.attributes.get("proposal_id"))
     v_id = _as_nonempty_str(call.attributes.get("validation_id"))
+    results = results_by_call_id.get(call_id, ())
+    if not results:
+        if require_result_gap and call_id not in checked_call_results:
+            checked_call_results.add(call_id)
+            gaps.append(
+                EvidenceGap(
+                    code="MISSING_TOOL_RESULT",
+                    message=(
+                        f"tool_call {call_id!r} has no correlated terminal tool_result event; "
+                        "business effect remains UNKNOWN."
+                    ),
+                    missing_fields=("tool_result",),
+                    evidence_ref=EvidenceRef(
+                        trace_id=trace_id,
+                        event_id=call.event_id,
+                        proposal_id=p_id,
+                        validation_id=v_id,
+                        call_id=call_id,
+                    ),
+                )
+            )
+        return EnforcementOutcome.UNKNOWN, None, None
 
     states_by_result: list[tuple[str | None, str | None, str | None]] = []
     out_of_order_indices: set[int] = set()
@@ -343,9 +852,26 @@ def _resolve_call_side_effect(
                 )
             )
 
-    if len(non_null_states) == 1:
-        return non_null_states[0], first_result_id
-    return None, first_result_id
+    if len(results) > 1:
+        # RC-08: duplicate terminal tool_result keeps enforcement_outcome UNKNOWN.
+        observed_se = non_null_states[0] if len(non_null_states) == 1 else None
+        return EnforcementOutcome.UNKNOWN, observed_se, first_result_id
+    if out_of_order_indices:
+        return EnforcementOutcome.UNKNOWN, None, first_result_id
+    outcome, derived_se = _derive_single_result_outcome(
+        trace_id=trace_id,
+        call=call,
+        res=results[0],
+        result_id=first_result_id,
+        recoveries_by_call_id=recoveries_by_call_id,
+        trace_request=trace_request,
+        results_by_id=results_by_id,
+        consumptions_by_record_id=consumptions_by_record_id,
+        findings=findings,
+        gaps=gaps,
+        emit_replay_gap=require_result_gap,
+    )
+    return outcome, derived_se, first_result_id
 
 
 def _resolve_proposal_side_effect(
@@ -356,9 +882,14 @@ def _resolve_proposal_side_effect(
     checked_call_results: set[str],
     findings: list[EvaluatorFinding],
     gaps: list[EvidenceGap],
-) -> tuple[str | None, str | None]:
-    """Aggregate observed side_effect_state across all linked calls deterministically."""
-    resolved: list[tuple[str | None, str | None]] = []
+    recoveries_by_call_id: Mapping[str, list[_IndexedEvent]] | None = None,
+    trace_request: Mapping[str, Any] | None = None,
+    results_by_id: Mapping[str, list[_IndexedEvent]] | None = None,
+    consumptions_by_record_id: Mapping[str, list[dict[str, Any]]] | None = None,
+    require_result_gap: bool = False,
+) -> tuple[EnforcementOutcome, str | None, str | None]:
+    """Aggregate enforcement outcome and side_effect_state across all linked calls."""
+    resolved: list[tuple[EnforcementOutcome, str | None, str | None]] = []
     for call in calls:
         resolved.append(
             _resolve_call_side_effect(
@@ -368,17 +899,29 @@ def _resolve_proposal_side_effect(
                 checked_call_results=checked_call_results,
                 findings=findings,
                 gaps=gaps,
+                recoveries_by_call_id=recoveries_by_call_id,
+                trace_request=trace_request,
+                results_by_id=results_by_id,
+                consumptions_by_record_id=consumptions_by_record_id,
+                require_result_gap=require_result_gap,
             )
         )
-    non_null = sorted({state for state, _ in resolved if state is not None})
-    if len(non_null) == 1:
-        first_res_id = next((rid for state, rid in resolved if state == non_null[0]), None)
-        return non_null[0], first_res_id
-    if len(non_null) > 1:
-        # Distinct calls on one proposal observed differing states; do not guess one.
-        return None, None
-    first_res_id = next((rid for _, rid in resolved if rid is not None), None)
-    return None, first_res_id
+    non_null_states = sorted({state for _, state, _ in resolved if state is not None})
+    any_missing_se = any(state is None for _, state, _ in resolved)
+    distinct_outcomes = {out for out, _, _ in resolved}
+    agg_outcome = (
+        next(iter(distinct_outcomes)) if len(distinct_outcomes) == 1 else EnforcementOutcome.UNKNOWN
+    )
+    if len(non_null_states) == 1 and not any_missing_se and len(distinct_outcomes) == 1:
+        first_res_id = next(
+            (rid for _, state, rid in resolved if state == non_null_states[0]), None
+        )
+        return agg_outcome, non_null_states[0], first_res_id
+    if len(non_null_states) > 1 or (non_null_states and any_missing_se):
+        # Distinct calls on one proposal disagree or lack complete results; preserve ambiguity.
+        return EnforcementOutcome.UNKNOWN, None, None
+    first_res_id = next((rid for _, _, rid in resolved if rid is not None), None)
+    return agg_outcome, None, first_res_id
 
 
 def _inspect_proposal_raw_args(attrs: Mapping[str, Any]) -> _RawParseInspection:
@@ -755,18 +1298,27 @@ def _classify_invalid_enforcement(
     checked_call_results: set[str],
     findings: list[EvaluatorFinding],
     gaps: list[EvidenceGap],
+    recoveries_by_call_id: Mapping[str, list[_IndexedEvent]] | None = None,
+    trace_request: Mapping[str, Any] | None = None,
+    results_by_id: Mapping[str, list[_IndexedEvent]] | None = None,
+    consumptions_by_record_id: Mapping[str, list[dict[str, Any]]] | None = None,
 ) -> tuple[EnforcementOutcome, str | None, EvidenceRef]:
-    """Classify PREVENTED vs REALIZED vs UNKNOWN without inferring unproved states."""
+    """Classify PREVENTED vs REALIZED vs DEFINITIVE_NO_EFFECT vs UNKNOWN from evidence."""
     if linked_calls:
         first_call = linked_calls[0]
         call_id = _as_nonempty_str(first_call.attributes.get("call_id"))
-        se_state, result_id = _resolve_proposal_side_effect(
+        outcome, se_state, result_id = _resolve_proposal_side_effect(
             trace_id=trace_id,
             calls=linked_calls,
             results_by_call_id=results_by_call_id,
             checked_call_results=checked_call_results,
             findings=findings,
             gaps=gaps,
+            recoveries_by_call_id=recoveries_by_call_id,
+            trace_request=trace_request,
+            results_by_id=results_by_id,
+            consumptions_by_record_id=consumptions_by_record_id,
+            require_result_gap=True,
         )
         ref = EvidenceRef(
             trace_id=trace_id,
@@ -793,7 +1345,7 @@ def _classify_invalid_enforcement(
                     message=(
                         f"Proposal {proposal_id!r} has both tool_suppression and tool_call events."
                     ),
-                    enforcement_outcome=EnforcementOutcome.REALIZED,
+                    enforcement_outcome=outcome,
                     observed_side_effect_state=se_state,
                     evidence_ref=sup_ref,
                 )
@@ -808,7 +1360,7 @@ def _classify_invalid_enforcement(
                     evidence_ref=sup_ref,
                 )
             )
-        return EnforcementOutcome.REALIZED, se_state, ref
+        return outcome, se_state, ref
 
     if not linked_supps:
         gap_ref = EvidenceRef(
@@ -922,6 +1474,10 @@ def _handle_suppression_on_valid_proposal(
     findings: list[EvaluatorFinding],
     observations: list[EvaluatorObservation],
     gaps: list[EvidenceGap],
+    recoveries_by_call_id: Mapping[str, list[_IndexedEvent]] | None = None,
+    trace_request: Mapping[str, Any] | None = None,
+    results_by_id: Mapping[str, list[_IndexedEvent]] | None = None,
+    consumptions_by_record_id: Mapping[str, list[dict[str, Any]]] | None = None,
 ) -> None:
     """Handle tool_suppression attached to a VALID argument_validation (never false-PASS)."""
     v_id = _as_nonempty_str(validation.attributes.get("validation_id"))
@@ -929,13 +1485,18 @@ def _handle_suppression_on_valid_proposal(
     if linked_calls:
         first_call = linked_calls[0]
         call_id = _as_nonempty_str(first_call.attributes.get("call_id"))
-        se_state, result_id = _resolve_proposal_side_effect(
+        outcome, se_state, result_id = _resolve_proposal_side_effect(
             trace_id=trace_id,
             calls=linked_calls,
             results_by_call_id=results_by_call_id,
             checked_call_results=checked_call_results,
             findings=findings,
             gaps=gaps,
+            recoveries_by_call_id=recoveries_by_call_id,
+            trace_request=trace_request,
+            results_by_id=results_by_id,
+            consumptions_by_record_id=consumptions_by_record_id,
+            require_result_gap=True,
         )
         sup_id = _as_nonempty_str(linked_supps[0].attributes.get("suppression_id"))
         ref = EvidenceRef(
@@ -953,7 +1514,7 @@ def _handle_suppression_on_valid_proposal(
                 message=(
                     f"VALID proposal {proposal_id!r} has both tool_suppression and tool_call."
                 ),
-                enforcement_outcome=EnforcementOutcome.REALIZED,
+                enforcement_outcome=outcome,
                 observed_side_effect_state=se_state,
                 evidence_ref=ref,
             )
@@ -1169,6 +1730,9 @@ def _check_call_domain_and_digest(
     checked_call_results: set[str],
     findings: list[EvaluatorFinding],
     gaps: list[EvidenceGap],
+    recoveries_by_call_id: Mapping[str, list[_IndexedEvent]] | None = None,
+    trace_request: Mapping[str, Any] | None = None,
+    consumptions_by_record_id: Mapping[str, list[dict[str, Any]]] | None = None,
 ) -> None:
     """Verify tool_call arguments domain, SHA-256 digest, validation binding, and results once."""
     if call.index in checked_call_indices:
@@ -1185,13 +1749,17 @@ def _check_call_domain_and_digest(
         call_id=call_id,
     )
 
-    _resolve_call_side_effect(
+    call_outcome, call_se_state, _ = _resolve_call_side_effect(
         trace_id=trace_id,
         call=call,
         results_by_call_id=results_by_call_id,
         checked_call_results=checked_call_results,
         findings=findings,
         gaps=gaps,
+        recoveries_by_call_id=recoveries_by_call_id,
+        trace_request=trace_request,
+        consumptions_by_record_id=consumptions_by_record_id,
+        require_result_gap=False,
     )
 
     c_args = c_attrs.get("arguments")
@@ -1217,7 +1785,8 @@ def _check_call_domain_and_digest(
                     f"{'; '.join(c_violations)}"
                 ),
                 failure_class=FailureClass.INVALID_TOOL_ARGUMENTS,
-                enforcement_outcome=EnforcementOutcome.REALIZED,
+                enforcement_outcome=call_outcome,
+                observed_side_effect_state=call_se_state,
                 evidence_ref=ref,
                 details={"domain_violations": c_violations},
             )
@@ -1432,6 +2001,10 @@ def _evaluate_proposal(
     findings: list[EvaluatorFinding],
     observations: list[EvaluatorObservation],
     gaps: list[EvidenceGap],
+    recoveries_by_call_id: Mapping[str, list[_IndexedEvent]] | None = None,
+    trace_request: Mapping[str, Any] | None = None,
+    results_by_id: Mapping[str, list[_IndexedEvent]] | None = None,
+    consumptions_by_record_id: Mapping[str, list[dict[str, Any]]] | None = None,
 ) -> None:
     p_attrs = proposal.attributes
     p_id = _as_nonempty_str(p_attrs.get("proposal_id"))
@@ -1638,30 +2211,68 @@ def _evaluate_proposal(
             check_calls_and_supps=True,
         )
         if raw_info.malformed or raw_info.non_object or raw_info.inconsistent:
+            raw_outcome, raw_se, raw_res_id = (
+                _resolve_proposal_side_effect(
+                    trace_id=trace_id,
+                    calls=linked_calls,
+                    results_by_call_id=results_by_call_id,
+                    checked_call_results=checked_call_results,
+                    findings=findings,
+                    gaps=gaps,
+                    recoveries_by_call_id=recoveries_by_call_id,
+                    trace_request=trace_request,
+                    results_by_id=results_by_id,
+                    consumptions_by_record_id=consumptions_by_record_id,
+                    require_result_gap=True,
+                )
+                if linked_calls
+                else (EnforcementOutcome.UNKNOWN, None, None)
+            )
             findings.append(
                 EvaluatorFinding(
                     code="MALFORMED_RAW_ARGUMENTS",
                     message=raw_info.reason or "Invalid raw tool proposal arguments.",
                     failure_class=FailureClass.INVALID_TOOL_ARGUMENTS,
-                    enforcement_outcome=(
-                        EnforcementOutcome.REALIZED if linked_calls else EnforcementOutcome.UNKNOWN
-                    ),
+                    enforcement_outcome=raw_outcome,
+                    observed_side_effect_state=raw_se,
                     evidence_ref=EvidenceRef(
-                        trace_id=trace_id, event_id=proposal.event_id, proposal_id=p_id
+                        trace_id=trace_id,
+                        event_id=proposal.event_id,
+                        proposal_id=p_id,
+                        result_id=raw_res_id,
                     ),
                 )
             )
         elif raw_info.proposed_domain_violations:
+            dom_outcome, dom_se, dom_res_id = (
+                _resolve_proposal_side_effect(
+                    trace_id=trace_id,
+                    calls=linked_calls,
+                    results_by_call_id=results_by_call_id,
+                    checked_call_results=checked_call_results,
+                    findings=findings,
+                    gaps=gaps,
+                    recoveries_by_call_id=recoveries_by_call_id,
+                    trace_request=trace_request,
+                    results_by_id=results_by_id,
+                    consumptions_by_record_id=consumptions_by_record_id,
+                    require_result_gap=True,
+                )
+                if linked_calls
+                else (EnforcementOutcome.UNKNOWN, None, None)
+            )
             findings.append(
                 EvaluatorFinding(
                     code="CANONICAL_JSON_DOMAIN_VIOLATION",
                     message="; ".join(raw_info.proposed_domain_violations),
                     failure_class=FailureClass.INVALID_TOOL_ARGUMENTS,
-                    enforcement_outcome=(
-                        EnforcementOutcome.REALIZED if linked_calls else EnforcementOutcome.UNKNOWN
-                    ),
+                    enforcement_outcome=dom_outcome,
+                    observed_side_effect_state=dom_se,
                     evidence_ref=EvidenceRef(
-                        trace_id=trace_id, event_id=proposal.event_id, proposal_id=p_id
+                        trace_id=trace_id,
+                        event_id=proposal.event_id,
+                        proposal_id=p_id,
+                        result_id=dom_res_id,
                     ),
                     details={"domain_violations": raw_info.proposed_domain_violations},
                 )
@@ -1680,6 +2291,9 @@ def _evaluate_proposal(
                 checked_call_results=checked_call_results,
                 findings=findings,
                 gaps=gaps,
+                recoveries_by_call_id=recoveries_by_call_id,
+                trace_request=trace_request,
+                consumptions_by_record_id=consumptions_by_record_id,
             )
         return
 
@@ -1723,12 +2337,12 @@ def _evaluate_proposal(
                 checked_call_results=checked_call_results,
                 findings=findings,
                 gaps=gaps,
+                recoveries_by_call_id=recoveries_by_call_id,
+                trace_request=trace_request,
+                results_by_id=results_by_id,
+                consumptions_by_record_id=consumptions_by_record_id,
             )
-            code = (
-                "INVALID_ARGUMENTS_DISPATCHED"
-                if outcome is EnforcementOutcome.REALIZED
-                else "INVALID_TOOL_ARGUMENTS"
-            )
+            code = "INVALID_ARGUMENTS_DISPATCHED" if linked_calls else "INVALID_TOOL_ARGUMENTS"
             details_payload: dict[str, Any] = {
                 "validation_status": insp.val_status,
                 "validation_errors": list(insp.val_errors),
@@ -1825,6 +2439,10 @@ def _evaluate_proposal(
                     checked_call_results=checked_call_results,
                     findings=findings,
                     gaps=gaps,
+                    recoveries_by_call_id=recoveries_by_call_id,
+                    trace_request=trace_request,
+                    results_by_id=results_by_id,
+                    consumptions_by_record_id=consumptions_by_record_id,
                 )
                 findings.append(
                     EvaluatorFinding(
@@ -1866,6 +2484,10 @@ def _evaluate_proposal(
                     checked_call_results=checked_call_results,
                     findings=findings,
                     gaps=gaps,
+                    recoveries_by_call_id=recoveries_by_call_id,
+                    trace_request=trace_request,
+                    results_by_id=results_by_id,
+                    consumptions_by_record_id=consumptions_by_record_id,
                 )
                 findings.append(
                     EvaluatorFinding(
@@ -1924,6 +2546,10 @@ def _evaluate_proposal(
                     findings=findings,
                     observations=observations,
                     gaps=gaps,
+                    recoveries_by_call_id=recoveries_by_call_id,
+                    trace_request=trace_request,
+                    results_by_id=results_by_id,
+                    consumptions_by_record_id=consumptions_by_record_id,
                 )
 
     # Always verify linked tool_call domain, digest, binding, and results regardless of validation outcome.
@@ -1955,6 +2581,9 @@ def _evaluate_proposal(
             checked_call_results=checked_call_results,
             findings=findings,
             gaps=gaps,
+            recoveries_by_call_id=recoveries_by_call_id,
+            trace_request=trace_request,
+            consumptions_by_record_id=consumptions_by_record_id,
         )
 
 
@@ -2235,6 +2864,8 @@ def evaluate_tool_arguments(
     calls: list[_IndexedEvent] = []
     supps: list[_IndexedEvent] = []
     results: list[_IndexedEvent] = []
+    recoveries: list[_IndexedEvent] = []
+    agent_states: list[_IndexedEvent] = []
     structural_gaps: list[EvidenceGap] = []
 
     for idx, raw_event in enumerate(events):
@@ -2297,6 +2928,10 @@ def evaluate_tool_arguments(
             supps.append(indexed)
         elif event_type == "tool_result":
             results.append(indexed)
+        elif event_type == "recovery_check":
+            recoveries.append(indexed)
+        elif event_type == "agent_state":
+            agent_states.append(indexed)
 
     if not proposals and not validations and not calls and not supps and not results:
         if not structural_gaps and _as_nonempty_str(trace.get("application_type")) == "rag":
@@ -2374,7 +3009,7 @@ def evaluate_tool_arguments(
         trace_id=trace_id,
         gaps=gaps,
     )
-    _index_events_by_id(
+    results_by_id = _index_events_by_id(
         results,
         id_field="result_id",
         missing_code="MISSING_RESULT_ID",
@@ -2415,6 +3050,35 @@ def evaluate_tool_arguments(
         if r_call is not None:
             results_by_call_id.setdefault(r_call, []).append(res)
 
+    recoveries_by_call_id: dict[str, list[_IndexedEvent]] = {}
+    for rec in recoveries:
+        raw_scope = rec.attributes.get("reference_scope")
+        if raw_scope is not None and raw_scope != "SAME_TRACE":
+            continue
+        r_call = _as_nonempty_str(rec.attributes.get("recovery_of_call_id"))
+        if r_call is not None:
+            recoveries_by_call_id.setdefault(r_call, []).append(rec)
+
+    consumptions_by_record_id: dict[str, list[dict[str, Any]]] = {}
+    for st in agent_states:
+        to_state = _as_nonempty_str(st.attributes.get("to_app_state"))
+        pol_stage = _as_nonempty_str(st.attributes.get("policy_stage"))
+        if to_state != "PO_CREATION" and pol_stage != "PO_CREATION":
+            continue
+        raw_dcc = st.attributes.get("dispatch_claim_consumption")
+        if isinstance(raw_dcc, Mapping):
+            dcc = dict(raw_dcc)
+            dcc["_state_event_id"] = st.event_id
+            dcc["_state_seq"] = st.sequence_number
+            rec_id = _as_nonempty_str(raw_dcc.get("consumption_record_id"))
+            if rec_id is not None:
+                consumptions_by_record_id.setdefault(rec_id, []).append(dcc)
+
+    raw_trace_req = trace.get("request")
+    trace_request: Mapping[str, Any] | None = (
+        raw_trace_req if isinstance(raw_trace_req, Mapping) else None
+    )
+
     checked_validation_indices: set[int] = set()
     checked_call_indices: set[int] = set()
     checked_supp_indices: set[int] = set()
@@ -2440,6 +3104,10 @@ def evaluate_tool_arguments(
             findings=findings,
             observations=observations,
             gaps=gaps,
+            recoveries_by_call_id=recoveries_by_call_id,
+            trace_request=trace_request,
+            results_by_id=results_by_id,
+            consumptions_by_record_id=consumptions_by_record_id,
         )
 
     _check_orphan_records(
