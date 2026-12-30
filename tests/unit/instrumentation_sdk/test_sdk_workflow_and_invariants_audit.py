@@ -683,7 +683,7 @@ def test_procurement_paired_retrieval_auto_ledger_sync_span_and_filter_pass_l2()
         authorization_check_id="chk_audit_1",
         tool_name="create_purchase_order",
         arguments=po_args,
-        execution_status="CREATED",
+        execution_status="COMPLETED",
         side_effect_state="COMMITTED",
         result_id="res_po_1",
         result_payload={"status": "CREATED", "data": {"po_id": "PO-AUDIT-1"}, "error": None},

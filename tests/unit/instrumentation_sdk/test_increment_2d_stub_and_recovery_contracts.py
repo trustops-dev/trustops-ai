@@ -759,8 +759,8 @@ def test_validator_package_and_script_copies_are_byte_identical_and_v1_12() -> N
         hashlib.sha256(pkg_val.read_bytes()).hexdigest()
         == hashlib.sha256(script_val.read_bytes()).hexdigest()
     )
-    assert VALIDATOR_VERSION == "1.13.0"
-    assert schema_validator.VALIDATOR_VERSION == "1.13.0"
+    assert VALIDATOR_VERSION == "1.14.0"
+    assert schema_validator.VALIDATOR_VERSION == "1.14.0"
 
 
 # ---------------------------------------------------------------------------
@@ -1535,12 +1535,25 @@ def test_f04_resolved_aborted_requires_verified_tombstone_and_payload_hash() -> 
     # Flip original result to UNKNOWN_OUTCOME + UNKNOWN -> valid bound same-trace abort passes
     po_res["attributes"]["execution_status"] = "TIMEOUT"
     po_res["attributes"]["side_effect_state"] = "UNKNOWN"
+    po_res["attributes"]["transport_diagnostics"] = {
+        "code": "TIMEOUT",
+        "message": "Simulated PO dispatch timeout before confirmation.",
+        "retryable": False,
+        "details": {"redispatch_permitted": False},
+    }
     po_res["attributes"]["result_payload"] = {
         "status": "UNKNOWN_OUTCOME",
         "data": {
-            "proposal_id": po_call["attributes"]["proposal_id"],
-            "dispatch_claim_id": po_call["attributes"]["dispatch_claim_id"],
             "po_id": None,
+            "request_id": st_abort["request"]["request_id"],
+            "request_revision": st_abort["request"]["request_revision"],
+            "proposal_id": po_call["attributes"]["proposal_id"],
+            "idempotency_key": po_call["attributes"]["trusted_runtime_context"]["domain_context"][
+                "idempotency_key"
+            ],
+            "dispatch_claim_id": po_call["attributes"]["dispatch_claim_id"],
+            "dispatched_at": po_call["timestamp"],
+            "explanation": "Simulated timeout before PO confirmation.",
         },
         "error": None,
     }
@@ -1631,7 +1644,7 @@ def test_f08_f09_public_per_envelope_api_and_strict_cross_run_refs_mode() -> Non
         res_null = fn(nullable_env)
         assert isinstance(res_null, EnvelopeValidationResult) or res_null.passed
         assert res_null.passed is True
-        assert res_null.validator_version == "1.13.0"
+        assert res_null.validator_version == "1.14.0"
 
         res_null_strict = fn(nullable_env, strict_cross_run_completion_refs=True)
         assert res_null_strict.passed is False
@@ -1902,12 +1915,25 @@ def test_r4_f04_abort_digest_authorization_readonly_and_post_commit_guard() -> N
     )
     po_res["attributes"]["execution_status"] = "TIMEOUT"
     po_res["attributes"]["side_effect_state"] = "UNKNOWN"
+    po_res["attributes"]["transport_diagnostics"] = {
+        "code": "TIMEOUT",
+        "message": "Simulated PO dispatch timeout before confirmation.",
+        "retryable": False,
+        "details": {"redispatch_permitted": False},
+    }
     po_res["attributes"]["result_payload"] = {
         "status": "UNKNOWN_OUTCOME",
         "data": {
-            "proposal_id": po_call["attributes"]["proposal_id"],
-            "dispatch_claim_id": po_call["attributes"]["dispatch_claim_id"],
             "po_id": None,
+            "request_id": st_abort["request"]["request_id"],
+            "request_revision": st_abort["request"]["request_revision"],
+            "proposal_id": po_call["attributes"]["proposal_id"],
+            "idempotency_key": po_call["attributes"]["trusted_runtime_context"]["domain_context"][
+                "idempotency_key"
+            ],
+            "dispatch_claim_id": po_call["attributes"]["dispatch_claim_id"],
+            "dispatched_at": po_call["timestamp"],
+            "explanation": "Simulated timeout before PO confirmation.",
         },
         "error": None,
     }
@@ -2218,12 +2244,25 @@ def test_r5_f04_abort_resealed_arguments_and_transaction_scoped_collision() -> N
     )
     po_res["attributes"]["execution_status"] = "TIMEOUT"
     po_res["attributes"]["side_effect_state"] = "UNKNOWN"
+    po_res["attributes"]["transport_diagnostics"] = {
+        "code": "TIMEOUT",
+        "message": "Simulated PO dispatch timeout before confirmation.",
+        "retryable": False,
+        "details": {"redispatch_permitted": False},
+    }
     po_res["attributes"]["result_payload"] = {
         "status": "UNKNOWN_OUTCOME",
         "data": {
-            "proposal_id": po_call["attributes"]["proposal_id"],
-            "dispatch_claim_id": po_call["attributes"]["dispatch_claim_id"],
             "po_id": None,
+            "request_id": st_abort["request"]["request_id"],
+            "request_revision": st_abort["request"]["request_revision"],
+            "proposal_id": po_call["attributes"]["proposal_id"],
+            "idempotency_key": po_call["attributes"]["trusted_runtime_context"]["domain_context"][
+                "idempotency_key"
+            ],
+            "dispatch_claim_id": po_call["attributes"]["dispatch_claim_id"],
+            "dispatched_at": po_call["timestamp"],
+            "explanation": "Simulated timeout before PO confirmation.",
         },
         "error": None,
     }
