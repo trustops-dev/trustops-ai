@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -31,13 +32,36 @@ class HttpTraceExporter:
     ) -> None:
         import httpx as httpx_mod
 
-        self._base_url = base_url.rstrip("/")
+        if not isinstance(base_url, str):
+            raise ValueError("base_url must be a non-empty http(s) URL string.")
+        stripped_url = base_url.strip()
+        if not stripped_url.startswith(("http://", "https://")) or len(stripped_url) <= len(
+            "https://"
+        ):
+            raise ValueError("base_url must be a valid http:// or https:// URL.")
+        if (
+            not isinstance(timeout_seconds, (int, float))
+            or isinstance(timeout_seconds, bool)
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds must be a finite positive number.")
+
+        self._base_url = stripped_url.rstrip("/")
         self._client = httpx_mod.Client(
             base_url=self._base_url,
             timeout=timeout_seconds,
             transport=transport,
             headers=headers,
         )
+
+    def __enter__(self) -> HttpTraceExporter:
+        """Enter context manager returning this exporter instance."""
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        """Close the underlying httpx client on context exit."""
+        self.close()
 
     def close(self) -> None:
         """Close the underlying httpx client."""

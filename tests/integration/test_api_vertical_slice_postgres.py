@@ -1064,3 +1064,208 @@ def test_concurrent_trace_ingestion_identical_and_conflicting_postgres(
         ).scalar_one()
         assert t_count_c == 1
         assert ev_count_c == 2
+
+
+def test_api_postgres_v1_18_2_d1_d2_d3_structured_and_stub_roundtrip(
+    api_container: AppContainer,
+) -> None:
+    """Verify Tier 1 API + PostgreSQL 17 persistence & retrieval of v1.18.2 D1/D2/D3 traces (user_query=None)."""
+    from trustops_sdk import validate_trace_envelope
+
+    app = create_app(container=api_container)
+    with TestClient(app) as client:
+        reg_res = client.post(
+            "/v1/applications",
+            json={
+                "application_id": "procurement-agent",
+                "application_type": "agent",
+                "display_name": "Procurement Agent",
+                "owner_team": "apps",
+            },
+        )
+        assert reg_res.status_code == 201
+
+        req_dict, ma_d3 = ProcurementRuntimeEmitter.build_structured_input_request(
+            request_id="req-pg-d3-001",
+            request_revision="rev-1",
+            structured_input={
+                "item_description": "Office equipment",
+                "quantity": 1,
+                "total_amount": "6000.00",
+                "currency": "USD",
+                "supplier_id": "SUP-088",
+                "requester_ref": "synthetic-requester",
+            },
+            field_sources={
+                f: {
+                    "source_type": "SYNTHETIC_JSON_FILE",
+                    "source_ref": "fixture:approved-request.json",
+                    "source_field_path": f"/{f}",
+                }
+                for f in ("item_description", "quantity", "total_amount", "currency", "supplier_id")
+            },
+            admitted_raw_values={"total_amount": "6000.0"},
+        )
+        cfg = SdkConfig(
+            api_base_url="http://localhost:8000",
+            application_id="procurement-agent",
+            application_type="agent",
+            environment="test",
+            ingestion_mode="LIVE_RUNTIME",
+            versions={
+                "application_version": "0.1.0",
+                "agent_version": "proc-v0.1",
+                "policy_kb_version": "policy-kb-v1",
+                "policy_bundle_version": "policy-bundle-v1",
+            },
+        )
+        sdk_client = TrustOpsClient(cfg)
+        with sdk_client.start_trace(
+            request=req_dict,
+            metadata_availability=ma_d3,
+            execution_budget_telemetry={"fencing_token": None, "dispatch_claim_ledger": []},
+            trace_id="tr_pg_v1_18_2_d1_d2_d3",
+        ) as ctx:
+            emitter = ProcurementRuntimeEmitter(ctx)
+            emitter.mark_non_po_policy_check_unavailable()
+            emitter.record_state_transition(
+                from_state=None,
+                to_state="REQUEST_CAPTURED",
+                state_revision_id="srev_1",
+                policy_stage="PRE_APPROVAL",
+                transition_reason="request_admitted",
+            )
+            ref_payload = emitter.build_reference_only_policy_result_payload(
+                status="MATCHED",
+                policy_set_version="policy-kb-v1",
+                applicability="APPLICABLE",
+                policy_id="synthetic-policy",
+                evidence_ref="policy-fixture-v1",
+            )
+            emitter.record_tool_call_and_result(
+                call_id="call_pg_pol_01",
+                tool_name="search_policy",
+                authorization_check_id=None,
+                authorization_check_status="NOT_PERFORMED_READ_ONLY",
+                arguments={"request_id": "req-pg-d3-001"},
+                execution_status="COMPLETED",
+                side_effect_state="NONE",
+                result_payload=ref_payload,
+                linked_retrieval_id=None,
+                call_extra_attributes={
+                    "dispatch_claim_id": None,
+                    "dispatch_claim_consumption_ref": None,
+                    "trusted_runtime_context": {
+                        "budget_context": {
+                            "fencing_token": None,
+                            "operation_mode": "READ_ONLY_LOOKUP",
+                        }
+                    },
+                },
+            )
+            emitter.record_tool_call_and_result(
+                call_id="call_pg_reqapp_01",
+                tool_name="request_approval",
+                authorization_check_id=None,
+                authorization_check_status="NOT_PERFORMED_STUB_APPROVAL_SUBMISSION",
+                arguments={
+                    "request_id": "req-pg-d3-001",
+                    "justification": "Submit purchase request for manager approval.",
+                },
+                execution_status="COMPLETED",
+                side_effect_state="COMMITTED",
+                result_payload={
+                    "status": "PENDING",
+                    "data": {"approval_request_id": "areq_pg_01", "decision_status": "PENDING"},
+                    "error": None,
+                },
+                call_extra_attributes={
+                    "dispatch_claim_id": None,
+                    "dispatch_claim_consumption_ref": None,
+                    "retry_accounting": {"is_retry": False, "attempt_number": 1},
+                    "trusted_runtime_context": {
+                        "calculation_ref": "calc-1",
+                        "budget_context": {
+                            "fencing_token": None,
+                            "operation_mode": "CREATE_APPROVAL_REQUEST",
+                        },
+                    },
+                },
+            )
+            envelope = ctx.to_envelope(execution_status="WAITING_APPROVAL")
+
+        # Validate L2 locally first (passes default/strict; fails require_verified_policy_retrieval=True)
+        assert validate_trace_envelope(envelope, strict_cross_run_completion_refs=True).passed
+        assert (
+            validate_trace_envelope(
+                envelope,
+                strict_cross_run_completion_refs=True,
+                require_verified_policy_retrieval=True,
+            ).passed
+            is False
+        )
+
+        # Tier 1 POST /v1/traces -> 201 CREATED
+        post_res = client.post("/v1/traces", json=envelope)
+        assert post_res.status_code == 201, post_res.text
+        assert post_res.json()["status"] == "CREATED"
+
+        # Idempotent replay -> 200 OK
+        replay_res = client.post("/v1/traces", json=envelope)
+        assert replay_res.status_code == 200
+        assert replay_res.json()["status"] == "IDEMPOTENT_REPLAY_ACCEPTED"
+
+        # Conflicting replay -> 409 Conflict
+        mutated = copy.deepcopy(envelope)
+        mutated["metadata_availability"]["raw_user_query"]["reason"] = "Different reason"
+        conflict_res = client.post("/v1/traces", json=mutated)
+        assert conflict_res.status_code == 409
+        assert conflict_res.json()["code"] == "ERR_CONFLICTING_TRACE_REPLAY"
+
+        # Retrieve from PostgreSQL 17 and verify JSONB preservation of D1/D2/D3 fields
+        for projection in ("ui_detail", "inference_safe"):
+            get_res = client.get(f"/v1/traces/{envelope['trace_id']}?projection={projection}")
+            assert get_res.status_code == 200
+            body = get_res.json()
+            assert body["schema_version"] == "1.18.0-draft"
+            assert body["request"]["user_query"] is None
+            assert (
+                body["request"]["normalization_provenance"]["input_source_mode"]
+                == "STRUCTURED_APPLICATION_INPUT"
+            )
+            assert body["metadata_availability"]["raw_user_query"]["status"] == (
+                "NOT_APPLICABLE_STRUCTURED_INPUT"
+            )
+            assert body["metadata_availability"]["search_policy_full_content"]["status"] == (
+                "UNAVAILABLE_IN_STUB_CONTRACT_TEST"
+            )
+            pol_call = next(
+                ev
+                for ev in body["events"]
+                if ev["event_type"] == "tool_call"
+                and ev["attributes"]["tool_name"] == "search_policy"
+            )
+            assert pol_call["attributes"]["authorization_check_id"] is None
+            assert pol_call["attributes"]["authorization_check_status"] == "NOT_PERFORMED_READ_ONLY"
+            sub_call = next(
+                ev
+                for ev in body["events"]
+                if ev["event_type"] == "tool_call"
+                and ev["attributes"]["tool_name"] == "request_approval"
+            )
+            assert sub_call["attributes"]["authorization_check_id"] is None
+            assert (
+                sub_call["attributes"]["authorization_check_status"]
+                == "NOT_PERFORMED_STUB_APPROVAL_SUBMISSION"
+            )
+            pol_res = next(
+                ev
+                for ev in body["events"]
+                if ev["event_type"] == "tool_result"
+                and ev["attributes"]["tool_name"] == "search_policy"
+            )
+            assert pol_res["attributes"]["result_payload"]["status"] == "MATCHED"
+            assert (
+                pol_res["attributes"]["result_payload"]["data"]["result_detail_level"]
+                == "REFERENCE_ONLY"
+            )
