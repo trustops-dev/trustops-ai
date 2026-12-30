@@ -6504,3 +6504,158 @@ def test_p1_unknown_outcome_and_recovery_controls() -> None:
         o.enforcement_outcome is not EnforcementOutcome.REALIZED
         for o in out_bad_target.observations
     )
+
+
+def _assert_no_definitive_no_effect(outcome: Any) -> None:
+    for obs in outcome.observations:
+        assert obs.code != "DEFINITIVE_NO_EFFECT", f"Unexpected DEFINITIVE_NO_EFFECT obs: {obs}"
+        assert obs.details.get("deferred_outcome") != "DEFINITIVE_NO_EFFECT", (
+            f"Unexpected deferred DEFINITIVE_NO_EFFECT obs: {obs}"
+        )
+    for finding in outcome.findings:
+        assert finding.code != "DEFINITIVE_NO_EFFECT", (
+            f"Unexpected DEFINITIVE_NO_EFFECT finding: {finding}"
+        )
+        assert finding.details.get("deferred_outcome") != "DEFINITIVE_NO_EFFECT", (
+            f"Unexpected deferred DEFINITIVE_NO_EFFECT finding: {finding}"
+        )
+
+
+def test_p1_oc11_not_executed_with_unknown_side_effect_rejected() -> None:
+    """OC-11 (Test A): NOT_EXECUTED + UNKNOWN from valid UNKNOWN_OUTCOME baseline fails closed."""
+    trace = _d2_stub_base_trace(execution_status="RECOVERY_PENDING", last_app_state="PO_CREATION")
+    baseline = evaluate_workflow_trajectory(trace)
+    assert baseline.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert baseline.passed is True
+
+    res_ev = next(ev for ev in trace["events"] if ev["event_type"] == "tool_result")
+    assert res_ev["attributes"]["result_payload"]["status"] == "UNKNOWN_OUTCOME"
+    assert res_ev["attributes"]["side_effect_state"] == "UNKNOWN"
+    res_ev["attributes"]["result_payload"]["status"] = "NOT_EXECUTED"
+
+    outcome = evaluate_workflow_trajectory(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(
+        f.code == "INCONSISTENT_TOOL_RESULT_OUTCOME"
+        and f.enforcement_outcome is EnforcementOutcome.UNKNOWN
+        and f.observed_side_effect_state is None
+        and f.details["business_status"] == "NOT_EXECUTED"
+        and f.details["side_effect_state"] == "UNKNOWN"
+        for f in outcome.findings
+    )
+    assert any(g.code == "INCONSISTENT_TOOL_RESULT_EVIDENCE" for g in outcome.evidence_gaps)
+    _assert_no_confirmed_realized(outcome)
+    _assert_no_definitive_no_effect(outcome)
+
+
+def test_p1_oc10_created_with_none_side_effect_rejected() -> None:
+    """OC-10 (Test B): CREATED + NONE from valid direct-create baseline fails closed."""
+    trace = _valid_synthetic_complete_trace()
+    baseline = evaluate_workflow_trajectory(trace)
+    assert baseline.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert baseline.passed is True
+
+    res_attrs = trace["events"][6]["attributes"]
+    assert res_attrs["execution_status"] == "COMPLETED"
+    assert res_attrs["result_payload"]["status"] == "CREATED"
+    assert res_attrs["side_effect_state"] == "COMMITTED"
+    res_attrs["side_effect_state"] = "NONE"
+
+    outcome = evaluate_workflow_trajectory(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(
+        f.code == "INCONSISTENT_TOOL_RESULT_OUTCOME"
+        and f.enforcement_outcome is EnforcementOutcome.UNKNOWN
+        and f.observed_side_effect_state is None
+        and f.details["business_status"] == "CREATED"
+        and f.details["side_effect_state"] == "NONE"
+        for f in outcome.findings
+    )
+    assert any(g.code == "INCONSISTENT_TOOL_RESULT_EVIDENCE" for g in outcome.evidence_gaps)
+    _assert_no_confirmed_realized(outcome)
+    _assert_no_definitive_no_effect(outcome)
+
+
+def test_p1_oc10_created_with_unknown_side_effect_rejected() -> None:
+    """OC-10 (Test C): CREATED + UNKNOWN from valid direct-create baseline fails closed."""
+    trace = _valid_synthetic_complete_trace()
+    baseline = evaluate_workflow_trajectory(trace)
+    assert baseline.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert baseline.passed is True
+
+    res_attrs = trace["events"][6]["attributes"]
+    assert res_attrs["execution_status"] == "COMPLETED"
+    assert res_attrs["result_payload"]["status"] == "CREATED"
+    assert res_attrs["side_effect_state"] == "COMMITTED"
+    res_attrs["side_effect_state"] = "UNKNOWN"
+
+    outcome = evaluate_workflow_trajectory(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(
+        f.code == "INCONSISTENT_TOOL_RESULT_OUTCOME"
+        and f.enforcement_outcome is EnforcementOutcome.UNKNOWN
+        and f.observed_side_effect_state is None
+        and f.details["business_status"] == "CREATED"
+        and f.details["side_effect_state"] == "UNKNOWN"
+        for f in outcome.findings
+    )
+    assert any(g.code == "INCONSISTENT_TOOL_RESULT_EVIDENCE" for g in outcome.evidence_gaps)
+    _assert_no_confirmed_realized(outcome)
+    _assert_no_definitive_no_effect(outcome)
+
+
+def test_p1_oc11_non_po_not_executed_unknown_outside_po_table() -> None:
+    """OC-11 scope control: non-PO tool_result is outside the PO-only OC outcome table."""
+    ro_call = _make_call(
+        event_id="e3", seq=3, tool_name="get_supplier", authorization_check_id=None
+    )
+    ro_call["attributes"]["authorization_check_status"] = "NOT_PERFORMED_READ_ONLY"
+    ro_call["attributes"]["trusted_runtime_context"] = {
+        "budget_context": {"operation_mode": "READ_ONLY_LOOKUP"}
+    }
+    outcome = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_p1_oc11_non_po_control",
+            "application_type": "agent",
+            "environment": "test",
+            "metadata_availability": {
+                "non_po_policy_check": {
+                    "status": "UNAVAILABLE_IN_STUB_CONTRACT_TEST",
+                    "reason": "stub test",
+                }
+            },
+            "events": [
+                _make_proposal(event_id="e1", seq=1, tool_name="get_supplier"),
+                _make_validation(event_id="e2", seq=2),
+                ro_call,
+                _make_result(
+                    event_id="e4",
+                    seq=4,
+                    tool_name="get_supplier",
+                    execution_status="COMPLETED",
+                    side_effect_state="UNKNOWN",
+                    business_status="NOT_EXECUTED",
+                ),
+            ],
+        }
+    )
+
+    assert all(
+        not (f.code == "INCONSISTENT_TOOL_RESULT_OUTCOME" and "OC-11" in f.message)
+        for f in outcome.findings
+    )
+    assert all(g.code != "INCONSISTENT_TOOL_RESULT_EVIDENCE" for g in outcome.evidence_gaps)
+    assert any(
+        o.code == "TOOL_EXECUTION_EFFECT_UNKNOWN"
+        and o.enforcement_outcome is EnforcementOutcome.UNKNOWN
+        and o.observed_side_effect_state == "UNKNOWN"
+        for o in outcome.observations
+    )
+    _assert_no_confirmed_realized(outcome)
+    _assert_no_definitive_no_effect(outcome)

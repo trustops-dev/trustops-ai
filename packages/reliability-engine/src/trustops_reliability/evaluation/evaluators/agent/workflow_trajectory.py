@@ -1427,6 +1427,11 @@ def _check_result_outcome_consistency(
         )
     if b_status == "ERROR" and t_name == "create_purchase_order" and ex_status == "TIMEOUT":
         inconsistency = "Dispatched PO timeout cannot report result_payload.status='ERROR'."
+    if t_name == "create_purchase_order" and b_status == "NOT_EXECUTED" and se_state == "UNKNOWN":
+        inconsistency = (
+            "result_payload.status='NOT_EXECUTED' is incompatible with "
+            "side_effect_state='UNKNOWN' (OC-11)."
+        )
     if se_state in _COMMITTED_EFFECT_STATES and inconsistency is None:
         if ex_status != "COMPLETED":
             inconsistency = (
