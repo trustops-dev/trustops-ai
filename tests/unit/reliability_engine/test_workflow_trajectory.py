@@ -228,9 +228,16 @@ def _make_result(
     execution_status: str = "COMPLETED",
     side_effect_state: str = "COMMITTED",
     business_status: str | None = "CREATED",
+    po_id: str | None = "PO-101",
+    original_result_ref: str | None = None,
 ) -> dict[str, Any]:
+    data: dict[str, Any] = {}
+    if tool_name == "create_purchase_order" and business_status == "CREATED" and po_id is not None:
+        data["po_id"] = po_id
+    if original_result_ref is not None:
+        data["original_result_ref"] = original_result_ref
     payload: dict[str, Any] | None = (
-        {"status": business_status, "data": {}, "error": None}
+        {"status": business_status, "data": data, "error": None}
         if business_status is not None
         else None
     )
@@ -1023,28 +1030,73 @@ def test_high1_contradictory_suppression_dispatch_and_confirmed_result_preserves
     side_effect_state: str, business_status: str
 ) -> None:
     """HIGH-1: Contradictory suppression + COMMITTED/ALREADY_EXISTING preserves state without RC-09."""
+    prior_events: list[dict[str, Any]] = []
+    offset = 0
+    orig_ref: str | None = None
+    if side_effect_state == "ALREADY_EXISTING":
+        prior_events = [
+            _make_proposal(event_id="e0_prop", seq=1, proposal_id="prop_orig"),
+            _make_validation(
+                event_id="e0_val",
+                seq=2,
+                validation_id="val_orig",
+                target_proposal_id="prop_orig",
+            ),
+            _make_policy_check(
+                event_id="e0_chk",
+                seq=3,
+                check_id="chk_orig",
+                target_proposal_id="prop_orig",
+                validation_id="val_orig",
+                action_verdict="ALLOW",
+            ),
+            _make_call(
+                event_id="e0_call",
+                seq=4,
+                call_id="call_orig",
+                proposal_id="prop_orig",
+                validation_id="val_orig",
+                authorization_check_id="chk_orig",
+            ),
+            _make_result(
+                event_id="e0_res",
+                seq=5,
+                result_id="res_orig",
+                call_id="call_orig",
+                execution_status="COMPLETED",
+                side_effect_state="COMMITTED",
+                business_status="CREATED",
+                po_id="PO-101",
+            ),
+        ]
+        offset = 5
+        orig_ref = "res_orig"
+
     trace = {
         "trace_id": f"tr_high1_{side_effect_state.lower()}",
         "application_type": "agent",
         "execution_status": "COMPLETED",
         "last_app_state": "COMPLETION",
         "events": [
-            _make_proposal(event_id="e1", seq=1),
-            _make_validation(event_id="e2", seq=2),
-            _make_policy_check(event_id="e3", seq=3, action_verdict="BLOCK"),
-            _make_suppression(event_id="e4", seq=4),
-            _make_call(event_id="e5", seq=5, authorization_check_id="chk_1"),
+            *prior_events,
+            _make_proposal(event_id="e1", seq=1 + offset),
+            _make_validation(event_id="e2", seq=2 + offset),
+            _make_policy_check(event_id="e3", seq=3 + offset, action_verdict="BLOCK"),
+            _make_suppression(event_id="e4", seq=4 + offset),
+            _make_call(event_id="e5", seq=5 + offset, authorization_check_id="chk_1"),
             _make_result(
                 event_id="e6",
-                seq=6,
+                seq=6 + offset,
                 result_id="res_confirmed",
                 execution_status="COMPLETED",
                 side_effect_state=side_effect_state,
                 business_status=business_status,
+                po_id="PO-101",
+                original_result_ref=orig_ref,
             ),
             _make_state(
                 event_id="e7",
-                seq=7,
+                seq=7 + offset,
                 state_revision_id="srev_comp",
                 from_state="PO_CREATION",
                 to_state="COMPLETION",
@@ -1063,7 +1115,13 @@ def test_high1_contradictory_suppression_dispatch_and_confirmed_result_preserves
     assert "AMBIGUOUS_SUPPRESSION_EVIDENCE" in gap_codes
     assert "CONTRADICTORY_BLOCK_AND_DISPATCH" in gap_codes
     assert all(
-        o.enforcement_outcome not in {EnforcementOutcome.PREVENTED, EnforcementOutcome.REALIZED}
+        not (
+            o.enforcement_outcome is EnforcementOutcome.PREVENTED
+            or (
+                o.enforcement_outcome is EnforcementOutcome.REALIZED
+                and o.evidence_ref.call_id == "call_1"
+            )
+        )
         for o in outcome.observations
     )
     assert all(o.code != "TOOL_EXECUTION_EFFECT_UNKNOWN" for o in outcome.observations)
@@ -2721,26 +2779,94 @@ def test_w9_strict_created_committed_and_already_exists_pairing(
     expect_ok: bool,
 ) -> None:
     """W9: Enforce exact 1:1 CREATED <-> COMMITTED and ALREADY_EXISTS <-> ALREADY_EXISTING."""
+    is_valid_replay = (
+        business_status == "ALREADY_EXISTS" and side_effect_state == "ALREADY_EXISTING"
+    )
+    prior_events: list[dict[str, Any]] = []
+    offset = 0
+    orig_ref: str | None = None
+    if is_valid_replay:
+        prior_events = [
+            _make_proposal(event_id="e0_prop", seq=1, proposal_id="prop_orig"),
+            _make_validation(
+                event_id="e0_val",
+                seq=2,
+                validation_id="val_orig",
+                target_proposal_id="prop_orig",
+            ),
+            _make_policy_check(
+                event_id="e0_chk",
+                seq=3,
+                check_id="chk_orig",
+                target_proposal_id="prop_orig",
+                validation_id="val_orig",
+                action_verdict="ALLOW",
+            ),
+            _make_call(
+                event_id="e0_call",
+                seq=4,
+                call_id="call_orig",
+                proposal_id="prop_orig",
+                validation_id="val_orig",
+                authorization_check_id="chk_orig",
+            ),
+            _make_result(
+                event_id="e0_res",
+                seq=5,
+                result_id="res_orig",
+                call_id="call_orig",
+                execution_status="COMPLETED",
+                side_effect_state="COMMITTED",
+                business_status="CREATED",
+                po_id="PO-101",
+            ),
+        ]
+        offset = 5
+        orig_ref = "res_orig"
+
     outcome = evaluate_workflow_trajectory(
         {
             "trace_id": f"tr_w9_{business_status}_{side_effect_state}",
             "application_type": "agent",
             "events": [
-                _make_proposal(event_id="e1", seq=1),
-                _make_validation(event_id="e2", seq=2),
-                _make_policy_check(event_id="e3", seq=3),
-                _make_call(event_id="e4", seq=4, authorization_check_id="chk_1"),
+                *prior_events,
+                _make_proposal(event_id="e1", seq=1 + offset),
+                _make_validation(event_id="e2", seq=2 + offset),
+                _make_policy_check(event_id="e3", seq=3 + offset),
+                _make_call(event_id="e4", seq=4 + offset, authorization_check_id="chk_1"),
                 _make_result(
                     event_id="e5",
-                    seq=5,
+                    seq=5 + offset,
                     execution_status="COMPLETED",
                     side_effect_state=side_effect_state,
                     business_status=business_status,
+                    po_id="PO-101",
+                    original_result_ref=orig_ref,
                 ),
             ],
         }
     )
-    if expect_ok:
+    if expect_ok and is_valid_replay:
+        assert outcome.execution_status is EvaluatorExecutionStatus.COMPLETED
+        assert outcome.passed is True
+        assert any(
+            o.code == "TOOL_EXECUTION_REPLAY_ALREADY_EXISTING"
+            and o.enforcement_outcome is EnforcementOutcome.UNKNOWN
+            and o.observed_side_effect_state == "ALREADY_EXISTING"
+            and o.evidence_ref.call_id == "call_1"
+            and o.details.get("original_result_ref") == "res_orig"
+            and o.details.get("attributed_to_call_id") == "call_orig"
+            for o in outcome.observations
+        )
+        assert all(
+            not (
+                o.code == "CONFIRMED_TOOL_SIDE_EFFECT"
+                and o.enforcement_outcome is EnforcementOutcome.REALIZED
+                and o.evidence_ref.call_id == "call_1"
+            )
+            for o in outcome.observations
+        )
+    elif expect_ok:
         assert outcome.execution_status is EvaluatorExecutionStatus.COMPLETED
         assert outcome.passed is True
         assert any(
@@ -5939,4 +6065,442 @@ def test_pass4_5_proven_later_contradiction_metadata() -> None:
         o.code != "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
         and o.enforcement_outcome is not EnforcementOutcome.REALIZED
         for o in out_po.observations
+    )
+
+
+# ---------------------------------------------------------------------------
+# PR #59 P1 Remediation — Direct confirmation, missing/contradictory evidence,
+# ALREADY_EXISTS replay semantics, and recovery guards
+# ---------------------------------------------------------------------------
+
+
+def _p1_replay_trace(
+    *,
+    original_result_ref: Any = "res_1",
+    replay_po_id: str | None = "PO-101",
+    include_original_ref_key: bool = True,
+    orig_result_override: dict[str, Any] | None = None,
+    replay_seq: int = 14,
+) -> dict[str, Any]:
+    """Build a valid synthetic trace with an original PO call/result followed by a replay."""
+    base = _valid_synthetic_complete_trace()
+    base["trace_id"] = "tr_p1_replay"
+    if orig_result_override is not None:
+        base["events"][6]["attributes"].update(orig_result_override)
+    # Remove final COMPLETION transition so we can append replay before completion.
+    completion_state = base["events"].pop()
+    dcc_replay = {
+        "consumption_record_id": "dcons_req_2",
+        "dispatch_claim_id": "dclaim_req_2",
+        "root_request_id": "req_1",
+        "request_revision": "rev_1",
+        "preallocated_at_proposal_id": "prop_2",
+        "bound_authorization_check_id": "chk_2",
+        "bound_action_verdict": "ALLOW",
+        "transition_state_event_id": "e12",
+        "resulting_state_revision_id": "srev_03",
+        "consumed_by_call_id": "call_2",
+        "consumption_status": "CONSUMED_SINGLE_USE_LOCKED",
+        "redispatch_or_reset_permitted": False,
+    }
+    replay_data: dict[str, Any] = {}
+    if replay_po_id is not None:
+        replay_data["po_id"] = replay_po_id
+    if include_original_ref_key:
+        replay_data["original_result_ref"] = original_result_ref
+    base["events"].extend(
+        [
+            _make_proposal(event_id="e9", seq=9, parent_event_id="e7", proposal_id="prop_2"),
+            _make_validation(
+                event_id="e10",
+                seq=10,
+                parent_event_id="e9",
+                validation_id="val_2",
+                target_proposal_id="prop_2",
+            ),
+            _make_policy_check(
+                event_id="e11",
+                seq=11,
+                parent_event_id="e10",
+                check_id="chk_2",
+                target_proposal_id="prop_2",
+                validation_id="val_2",
+            ),
+            _make_state(
+                event_id="e12",
+                seq=12,
+                parent_event_id="e11",
+                state_revision_id="srev_03",
+                from_state="PO_CREATION",
+                to_state="PO_CREATION",
+                policy_stage="PO_CREATION",
+                bound_auth_check_id="chk_2",
+                bound_dispatch_claim_id="dclaim_req_2",
+                dispatch_claim_consumption=dcc_replay,
+            ),
+            _make_call(
+                event_id="e13",
+                seq=13,
+                parent_event_id="e12",
+                call_id="call_2",
+                proposal_id="prop_2",
+                validation_id="val_2",
+                authorization_check_id="chk_2",
+                dispatch_claim_id="dclaim_req_2",
+                dispatch_claim_consumption_ref="dcons_req_2",
+            ),
+            {
+                "event_id": "e14",
+                "parent_event_id": "e13",
+                "sequence_number": replay_seq,
+                "event_type": "tool_result",
+                "attributes": {
+                    "result_id": "res_2",
+                    "call_id": "call_2",
+                    "tool_name": "create_purchase_order",
+                    "execution_status": "COMPLETED",
+                    "side_effect_state": "ALREADY_EXISTING",
+                    "result_payload": {
+                        "status": "ALREADY_EXISTS",
+                        "data": replay_data,
+                        "error": None,
+                    },
+                },
+            },
+            {
+                **completion_state,
+                "event_id": "e15",
+                "parent_event_id": "e14",
+                "sequence_number": 15,
+                "attributes": {
+                    **completion_state["attributes"],
+                    "state_revision_id": "srev_04",
+                },
+            },
+        ]
+    )
+    return base
+
+
+def _assert_no_confirmed_realized(outcome: Any, *, call_id: str | None = None) -> None:
+    for obs in outcome.observations:
+        if call_id is not None and obs.evidence_ref.call_id != call_id:
+            continue
+        assert not (
+            obs.code == "CONFIRMED_TOOL_SIDE_EFFECT"
+            and obs.enforcement_outcome is EnforcementOutcome.REALIZED
+        ), f"Unexpected CONFIRMED_TOOL_SIDE_EFFECT/REALIZED observation: {obs}"
+
+
+def test_p1_valid_created_committed_with_po_id_confirms_realized() -> None:
+    """P1 Control 1: Valid CREATED + COMMITTED with non-empty po_id confirms REALIZED."""
+    trace = _valid_synthetic_complete_trace()
+    assert trace["events"][6]["attributes"]["result_payload"]["data"]["po_id"] == "PO-101"
+
+    outcome = evaluate_workflow_trajectory(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert outcome.passed is True
+    assert outcome.findings == ()
+    assert outcome.evidence_gaps == ()
+    assert any(
+        o.code == "CONFIRMED_TOOL_SIDE_EFFECT"
+        and o.enforcement_outcome is EnforcementOutcome.REALIZED
+        and o.observed_side_effect_state == "COMMITTED"
+        and o.evidence_ref.call_id == "call_1"
+        and o.evidence_ref.result_id == "res_1"
+        for o in outcome.observations
+    )
+
+
+def test_p1_valid_already_exists_replay_resolves_original_without_new_realized() -> None:
+    """P1 Control 2: Valid ALREADY_EXISTS replay links original result without new REALIZED."""
+    trace = _p1_replay_trace(original_result_ref="res_1", replay_po_id="PO-101")
+
+    outcome = evaluate_workflow_trajectory(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert outcome.passed is True
+    assert outcome.findings == ()
+    assert outcome.evidence_gaps == ()
+    # Original call retains its single CONFIRMED_TOOL_SIDE_EFFECT/REALIZED observation.
+    assert (
+        sum(
+            1
+            for o in outcome.observations
+            if o.code == "CONFIRMED_TOOL_SIDE_EFFECT"
+            and o.enforcement_outcome is EnforcementOutcome.REALIZED
+            and o.evidence_ref.call_id == "call_1"
+        )
+        == 1
+    )
+    # Replay call emits replay observation attributed to call_1, never a new REALIZED purchase.
+    _assert_no_confirmed_realized(outcome, call_id="call_2")
+    assert any(
+        o.code == "TOOL_EXECUTION_REPLAY_ALREADY_EXISTING"
+        and o.enforcement_outcome is EnforcementOutcome.UNKNOWN
+        and o.observed_side_effect_state == "ALREADY_EXISTING"
+        and o.evidence_ref.call_id == "call_2"
+        and o.evidence_ref.result_id == "res_2"
+        and o.details.get("is_replay") is True
+        and o.details.get("original_result_ref") == "res_1"
+        and o.details.get("attributed_to_call_id") == "call_1"
+        for o in outcome.observations
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "kwargs", "expect_missing_ref"),
+    [
+        ("missing_key", {"include_original_ref_key": False}, True),
+        ("none_ref", {"original_result_ref": None}, True),
+        ("blank_ref", {"original_result_ref": "   "}, True),
+        ("non_str_ref", {"original_result_ref": 123}, True),
+        ("unresolved_ref", {"original_result_ref": "res_does_not_exist"}, False),
+        ("self_ref", {"original_result_ref": "res_2"}, False),
+        ("mismatched_po_id", {"original_result_ref": "res_1", "replay_po_id": "PO-999"}, False),
+        (
+            "invalid_original_target",
+            {
+                "original_result_ref": "res_1",
+                "orig_result_override": {
+                    "result_payload": {"status": "NOT_EXECUTED", "data": {}, "error": None}
+                },
+            },
+            False,
+        ),
+    ],
+)
+def test_p1_already_exists_replay_invalid_original_result_ref(
+    label: str,
+    kwargs: dict[str, Any],
+    expect_missing_ref: bool,
+) -> None:
+    """P1 Replay Guard: Missing/malformed/unresolved/invalid original_result_ref fails closed."""
+    trace = _p1_replay_trace(**kwargs)
+    trace["trace_id"] = f"tr_p1_bad_replay_{label}"
+
+    outcome = evaluate_workflow_trajectory(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    _assert_no_confirmed_realized(outcome, call_id="call_2")
+    matching_gaps = [
+        g
+        for g in outcome.evidence_gaps
+        if g.code == "INCONSISTENT_TOOL_RESULT_EVIDENCE" and g.evidence_ref.result_id == "res_2"
+    ]
+    assert matching_gaps, f"Expected INCONSISTENT_TOOL_RESULT_EVIDENCE for {label}"
+    if expect_missing_ref:
+        assert "result_payload.data.original_result_ref" in matching_gaps[0].missing_fields
+    assert any(
+        o.code == "TOOL_EXECUTION_OUTCOME_AMBIGUOUS"
+        and o.enforcement_outcome is EnforcementOutcome.UNKNOWN
+        and o.evidence_ref.call_id == "call_2"
+        for o in outcome.observations
+    )
+
+
+def test_p1_negative_mutation_a_not_executed_with_committed_rejected() -> None:
+    """P1 Control 3 (Mutation A): NOT_EXECUTED + COMMITTED emits inconsistency, no REALIZED."""
+    trace = _valid_synthetic_complete_trace()
+    trace["events"][6]["attributes"]["result_payload"]["status"] = "NOT_EXECUTED"
+
+    outcome = evaluate_workflow_trajectory(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(
+        f.code == "INCONSISTENT_TOOL_RESULT_OUTCOME"
+        and f.enforcement_outcome is EnforcementOutcome.UNKNOWN
+        and f.details["business_status"] == "NOT_EXECUTED"
+        and f.details["side_effect_state"] == "COMMITTED"
+        for f in outcome.findings
+    )
+    assert any(g.code == "INCONSISTENT_TOOL_RESULT_EVIDENCE" for g in outcome.evidence_gaps)
+    _assert_no_confirmed_realized(outcome)
+
+
+def test_p1_negative_mutation_b_missing_result_payload_rejected() -> None:
+    """P1 Control 4 (Mutation B): Missing result_payload emits evidence gap, no REALIZED."""
+    trace = _valid_synthetic_complete_trace()
+    del trace["events"][6]["attributes"]["result_payload"]
+
+    outcome = evaluate_workflow_trajectory(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(
+        g.code == "INCONSISTENT_TOOL_RESULT_EVIDENCE" and "result_payload" in g.missing_fields
+        for g in outcome.evidence_gaps
+    )
+    _assert_no_confirmed_realized(outcome)
+
+
+def test_p1_negative_mutation_c_missing_result_payload_status_rejected() -> None:
+    """P1 Control 5 (Mutation C): Missing result_payload.status emits evidence gap, no REALIZED."""
+    trace = _valid_synthetic_complete_trace()
+    del trace["events"][6]["attributes"]["result_payload"]["status"]
+
+    outcome = evaluate_workflow_trajectory(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(
+        g.code == "INCONSISTENT_TOOL_RESULT_EVIDENCE"
+        and "result_payload.status" in g.missing_fields
+        for g in outcome.evidence_gaps
+    )
+    _assert_no_confirmed_realized(outcome)
+
+
+def test_p1_negative_mutation_d_missing_execution_status_rejected() -> None:
+    """P1 Control 6 (Mutation D): Missing execution_status emits evidence gap, no REALIZED."""
+    trace = _valid_synthetic_complete_trace()
+    del trace["events"][6]["attributes"]["execution_status"]
+
+    outcome = evaluate_workflow_trajectory(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    assert any(
+        g.code == "INCONSISTENT_TOOL_RESULT_EVIDENCE" and "execution_status" in g.missing_fields
+        for g in outcome.evidence_gaps
+    )
+    _assert_no_confirmed_realized(outcome)
+
+
+@pytest.mark.parametrize(
+    ("label", "mutate_kind"),
+    [
+        ("missing_po_id", "missing_po_id"),
+        ("blank_po_id", "blank_po_id"),
+        ("non_null_error", "non_null_error"),
+        ("timeout_execution_status", "timeout_execution_status"),
+        ("invalid_execution_status", "invalid_execution_status"),
+    ],
+)
+def test_p1_created_committed_additional_guards(label: str, mutate_kind: str) -> None:
+    """P1 direct-create guards: require COMPLETED, null error, and non-empty po_id."""
+    trace = _valid_synthetic_complete_trace()
+    res_attrs = trace["events"][6]["attributes"]
+    if mutate_kind == "missing_po_id":
+        res_attrs["result_payload"]["data"] = {}
+    elif mutate_kind == "blank_po_id":
+        res_attrs["result_payload"]["data"] = {"po_id": "   "}
+    elif mutate_kind == "non_null_error":
+        res_attrs["result_payload"]["error"] = {"code": "ERR_PARTIAL", "message": "boom"}
+    elif mutate_kind == "timeout_execution_status":
+        res_attrs["execution_status"] = "TIMEOUT"
+    elif mutate_kind == "invalid_execution_status":
+        res_attrs["execution_status"] = "PARTIAL_OK"
+
+    outcome = evaluate_workflow_trajectory(trace)
+
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+    if mutate_kind in {"missing_po_id", "blank_po_id"}:
+        assert any(
+            g.code == "INCONSISTENT_TOOL_RESULT_EVIDENCE"
+            and "result_payload.data.po_id" in g.missing_fields
+            for g in outcome.evidence_gaps
+        )
+    else:
+        assert any(f.code == "INCONSISTENT_TOOL_RESULT_OUTCOME" for f in outcome.findings)
+        assert any(g.code == "INCONSISTENT_TOOL_RESULT_EVIDENCE" for g in outcome.evidence_gaps)
+    _assert_no_confirmed_realized(outcome)
+
+
+def test_p1_unknown_outcome_and_recovery_controls() -> None:
+    """P1 Controls 7 & 8: UNKNOWN remains uncertain; valid recovery confirms; invalid target fails."""
+    # 7a: Valid UNKNOWN_OUTCOME + UNKNOWN without recovery stays uncertain (no REALIZED).
+    t_unk = _d2_stub_base_trace(execution_status="RECOVERY_PENDING", last_app_state="PO_CREATION")
+    out_unk = evaluate_workflow_trajectory(t_unk)
+    assert out_unk.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert out_unk.passed is True
+    assert any(
+        o.code == "TOOL_EXECUTION_EFFECT_UNKNOWN"
+        and o.enforcement_outcome is EnforcementOutcome.UNKNOWN
+        and o.observed_side_effect_state == "UNKNOWN"
+        for o in out_unk.observations
+    )
+    _assert_no_confirmed_realized(out_unk)
+
+    # 7b: Valid STILL_UNRESOLVED keeps UNKNOWN and no positive confirmation.
+    t_still = _d2_stub_base_trace(execution_status="RECOVERY_PENDING", last_app_state="PO_CREATION")
+    t_still["events"].append(
+        _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_1",
+            session_id="rsess_1",
+            session_number=1,
+            attempt_number=1,
+            reconciliation_status="STILL_UNRESOLVED",
+            resolved_side_effect_state="UNKNOWN",
+            unresolved_reason_code="RETRY_PENDING",
+        )
+    )
+    out_still = evaluate_workflow_trajectory(t_still)
+    assert out_still.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert out_still.passed is True
+    assert all(
+        o.enforcement_outcome is not EnforcementOutcome.REALIZED for o in out_still.observations
+    )
+
+    # 8: Valid RESOLVED_COMMITTED recovery still confirms original effect.
+    t_rec = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    t_rec["events"].append(
+        _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_1",
+            session_id="rsess_1",
+            session_number=1,
+            attempt_number=1,
+            po_id="PO-101",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+    )
+    out_rec = evaluate_workflow_trajectory(t_rec)
+    assert out_rec.execution_status is EvaluatorExecutionStatus.COMPLETED
+    assert out_rec.passed is True
+    assert any(
+        o.code == "RECOVERY_CONFIRMED_COMMITTED_EFFECT"
+        and o.enforcement_outcome is EnforcementOutcome.REALIZED
+        and o.observed_side_effect_state == "COMMITTED"
+        for o in out_rec.observations
+    )
+
+    # Guard: Invalid result (NOT_EXECUTED + COMMITTED) with RESOLVED_COMMITTED recovery cannot confirm.
+    t_bad_target = _d2_stub_base_trace(execution_status="RECOVERED", last_app_state="COMPLETION")
+    res_ev = next(ev for ev in t_bad_target["events"] if ev["event_type"] == "tool_result")
+    res_ev["attributes"]["execution_status"] = "COMPLETED"
+    res_ev["attributes"]["side_effect_state"] = "COMMITTED"
+    res_ev["attributes"]["result_payload"] = {
+        "status": "NOT_EXECUTED",
+        "data": {},
+        "error": None,
+    }
+    t_bad_target["events"].append(
+        _d2_recovery(
+            event_id="e8",
+            seq=8,
+            recovery_id="rec_1",
+            session_id="rsess_1",
+            session_number=1,
+            attempt_number=1,
+            po_id="PO-101",
+            reconciliation_status="RESOLVED_COMMITTED",
+            resolved_side_effect_state="COMMITTED",
+        )
+    )
+    out_bad_target = evaluate_workflow_trajectory(t_bad_target)
+    assert out_bad_target.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out_bad_target.passed is False
+    assert any(f.code == "INCONSISTENT_TOOL_RESULT_OUTCOME" for f in out_bad_target.findings)
+    assert all(
+        o.enforcement_outcome is not EnforcementOutcome.REALIZED
+        for o in out_bad_target.observations
     )

@@ -77,6 +77,7 @@ _CANONICAL_APP_STATES = frozenset(
     }
 )
 _ALLOWED_SIDE_EFFECT_STATES = frozenset({"NONE", "COMMITTED", "ALREADY_EXISTING", "UNKNOWN"})
+_ALLOWED_RESULT_EXECUTION_STATUSES = frozenset({"COMPLETED", "TIMEOUT", "RUNTIME_EXCEPTION"})
 _COMMITTED_EFFECT_STATES = frozenset({"COMMITTED", "ALREADY_EXISTING"})
 _COMMITTED_BUSINESS_TO_EFFECT: dict[str, str] = {
     "CREATED": "COMMITTED",
@@ -1372,7 +1373,35 @@ def _check_result_outcome_consistency(
         return None, False
 
     b_data = rp.get("data") if isinstance(rp, Mapping) else None
+    is_po_or_committed = t_name == "create_purchase_order" or se_state in _COMMITTED_EFFECT_STATES
+    if is_po_or_committed:
+        missing_fields: list[str] = []
+        if not isinstance(rp, Mapping):
+            missing_fields.append("result_payload")
+        elif b_status is None:
+            missing_fields.append("result_payload.status")
+        if ex_status is None:
+            missing_fields.append("execution_status")
+        if missing_fields:
+            gaps.append(
+                EvidenceGap(
+                    code="INCONSISTENT_TOOL_RESULT_EVIDENCE",
+                    message=(
+                        f"tool_result {res_id or res.event_id!r} is missing required outcome "
+                        f"evidence field(s): {', '.join(missing_fields)}."
+                    ),
+                    missing_fields=tuple(missing_fields),
+                    evidence_ref=ref,
+                )
+            )
+            return None, False
+
     inconsistency: str | None = None
+    if is_po_or_committed and ex_status not in _ALLOWED_RESULT_EXECUTION_STATUSES:
+        inconsistency = (
+            f"Invalid tool_result execution_status {ex_status!r} "
+            "(expected 'COMPLETED', 'TIMEOUT', or 'RUNTIME_EXCEPTION')."
+        )
     if ex_status in {"TIMEOUT", "RUNTIME_EXCEPTION"} and se_state != "UNKNOWN":
         if t_name == "create_purchase_order" or b_status == "UNKNOWN_OUTCOME":
             inconsistency = (
@@ -1398,6 +1427,21 @@ def _check_result_outcome_consistency(
         )
     if b_status == "ERROR" and t_name == "create_purchase_order" and ex_status == "TIMEOUT":
         inconsistency = "Dispatched PO timeout cannot report result_payload.status='ERROR'."
+    if se_state in _COMMITTED_EFFECT_STATES and inconsistency is None:
+        if ex_status != "COMPLETED":
+            inconsistency = (
+                f"execution_status={ex_status!r} cannot support "
+                f"side_effect_state={se_state!r} (expected 'COMPLETED')."
+            )
+        elif isinstance(rp, Mapping) and "error" in rp and rp.get("error") is not None:
+            inconsistency = (
+                f"Non-null result_payload.error contradicts side_effect_state={se_state!r}."
+            )
+        elif expected_se is None:
+            inconsistency = (
+                f"result_payload.status={b_status!r} is incompatible with "
+                f"side_effect_state={se_state!r}."
+            )
 
     if call is not None:
         call_tool = _as_nonempty_str(call.attributes.get("tool_name"))
@@ -1430,6 +1474,25 @@ def _check_result_outcome_consistency(
             EvidenceGap(
                 code="INCONSISTENT_TOOL_RESULT_EVIDENCE",
                 message=inconsistency,
+                evidence_ref=ref,
+            )
+        )
+        return None, False
+
+    if (
+        t_name == "create_purchase_order"
+        and b_status == "CREATED"
+        and se_state == "COMMITTED"
+        and (not isinstance(b_data, Mapping) or _as_nonempty_str(b_data.get("po_id")) is None)
+    ):
+        gaps.append(
+            EvidenceGap(
+                code="INCONSISTENT_TOOL_RESULT_EVIDENCE",
+                message=(
+                    f"tool_result {res_id or res.event_id!r} reports CREATED/COMMITTED "
+                    "without a non-empty result_payload.data.po_id."
+                ),
+                missing_fields=("result_payload.data.po_id",),
                 evidence_ref=ref,
             )
         )
@@ -2876,6 +2939,7 @@ def _evaluate_call_lifecycle(
     proposal_id: str | None,
     results_by_call: Mapping[str, list[_IndexedEvent]],
     recoveries_by_call: Mapping[str, list[_IndexedEvent]],
+    results_by_id: Mapping[str, list[_IndexedEvent]] | None = None,
     checked_result_indices: set[int],
     checked_recovery_indices: set[int],
     suppress_realized_for_contradiction: bool,
@@ -3117,7 +3181,201 @@ def _evaluate_call_lifecycle(
         result_id=res_id,
     )
 
-    if se_state in _COMMITTED_EFFECT_STATES:
+    if se_state == "ALREADY_EXISTING":
+        if linked_recoveries:
+            _inspect_call_recoveries(
+                trace=trace,
+                trace_id=trace_id,
+                call=call,
+                results=linked_results,
+                recoveries=linked_recoveries,
+                checked_recovery_indices=checked_recovery_indices,
+                suppress_realized_for_contradiction=suppress_realized_for_contradiction,
+                is_stub_contract_test=is_stub_contract_test,
+                recoveries_by_id=recoveries_by_id,
+                all_recovery_ids=all_recovery_ids,
+                all_po_calls_for_check=all_po_calls_for_check,
+                consumptions_by_record_id=consumptions_by_record_id,
+                findings=findings,
+                observations=observations,
+                gaps=gaps,
+            )
+        rp = single_res.attributes.get("result_payload")
+        b_data = rp.get("data") if isinstance(rp, Mapping) else None
+        raw_orig_ref = b_data.get("original_result_ref") if isinstance(b_data, Mapping) else None
+        orig_ref = _as_nonempty_str(raw_orig_ref)
+        replay_po_id = (
+            _as_nonempty_str(b_data.get("po_id")) if isinstance(b_data, Mapping) else None
+        )
+        orig_candidates = (
+            results_by_id.get(orig_ref, []) if results_by_id is not None and orig_ref else []
+        )
+        orig_err: str | None = None
+        orig_missing: tuple[str, ...] = ()
+        orig_ev: _IndexedEvent | None = None
+        orig_se: str | None = None
+        if orig_ref is None:
+            orig_err = (
+                f"Replay tool_result {res_id or single_res.event_id!r} (ALREADY_EXISTS/"
+                "ALREADY_EXISTING) requires a non-empty result_payload.data.original_result_ref."
+            )
+            orig_missing = ("result_payload.data.original_result_ref",)
+        elif len(orig_candidates) != 1:
+            orig_err = (
+                f"Replay tool_result {res_id or single_res.event_id!r} original_result_ref "
+                f"{orig_ref!r} resolved to {len(orig_candidates)} tool_result event(s); "
+                "expected exactly one earlier result."
+            )
+        else:
+            cand = orig_candidates[0]
+            cand_tool = _as_nonempty_str(cand.attributes.get("tool_name"))
+            cand_ex = _as_nonempty_str(cand.attributes.get("execution_status"))
+            cand_se = _as_nonempty_str(cand.attributes.get("side_effect_state"))
+            cand_rp = cand.attributes.get("result_payload")
+            cand_status = (
+                _as_nonempty_str(cand_rp.get("status")) if isinstance(cand_rp, Mapping) else None
+            )
+            cand_data = cand_rp.get("data") if isinstance(cand_rp, Mapping) else None
+            cand_error = cand_rp.get("error") if isinstance(cand_rp, Mapping) else None
+            cand_po_id = (
+                _as_nonempty_str(cand_data.get("po_id")) if isinstance(cand_data, Mapping) else None
+            )
+            cand_expected_se = (
+                _COMMITTED_BUSINESS_TO_EFFECT.get(cand_status) if cand_status is not None else None
+            )
+            cand_invalid_committed = cand_se in _COMMITTED_EFFECT_STATES and (
+                cand_ex != "COMPLETED"
+                or not isinstance(cand_rp, Mapping)
+                or cand_error is not None
+                or cand_expected_se != cand_se
+                or (
+                    cand_tool == "create_purchase_order"
+                    and cand_se == "COMMITTED"
+                    and cand_po_id is None
+                )
+            )
+            cand_invalid_unknown = cand_se == "UNKNOWN" and (
+                cand_ex not in _ALLOWED_RESULT_EXECUTION_STATUSES
+                or not isinstance(cand_rp, Mapping)
+                or cand_status != "UNKNOWN_OUTCOME"
+            )
+            if cand.index == single_res.index:
+                orig_err = (
+                    f"Replay tool_result {res_id or single_res.event_id!r} cannot reference "
+                    "itself as original_result_ref."
+                )
+            elif (
+                cand.sequence_number is None
+                or single_res.sequence_number is None
+                or cand.sequence_number >= single_res.sequence_number
+            ):
+                orig_err = (
+                    f"Replay tool_result {res_id or single_res.event_id!r} original_result_ref "
+                    f"{orig_ref!r} must resolve to a strictly earlier sequenced tool_result."
+                )
+            elif t_name is not None and cand_tool is not None and cand_tool != t_name:
+                orig_err = (
+                    f"Replay tool_result {res_id or single_res.event_id!r} tool_name {t_name!r} "
+                    f"mismatches original result tool_name {cand_tool!r}."
+                )
+            elif cand_se not in _COMMITTED_EFFECT_STATES and cand_se != "UNKNOWN":
+                orig_err = (
+                    f"Replay tool_result {res_id or single_res.event_id!r} original_result_ref "
+                    f"{orig_ref!r} has incompatible side_effect_state={cand_se!r}."
+                )
+            elif cand_invalid_committed or cand_invalid_unknown:
+                orig_err = (
+                    f"Replay tool_result {res_id or single_res.event_id!r} original_result_ref "
+                    f"{orig_ref!r} points to an inconsistent or incomplete tool_result."
+                )
+            elif replay_po_id is not None and cand_po_id is not None and replay_po_id != cand_po_id:
+                orig_err = (
+                    f"Replay tool_result {res_id or single_res.event_id!r} po_id "
+                    f"{replay_po_id!r} mismatches original result po_id {cand_po_id!r}."
+                )
+            else:
+                orig_ev = cand
+                orig_se = cand_se
+
+        if orig_err is not None or orig_ev is None:
+            gaps.append(
+                EvidenceGap(
+                    code="INCONSISTENT_TOOL_RESULT_EVIDENCE",
+                    message=orig_err
+                    or f"Invalid replay original_result_ref for {res_id or single_res.event_id!r}.",
+                    missing_fields=orig_missing,
+                    evidence_ref=res_ref,
+                )
+            )
+            observations.append(
+                EvaluatorObservation(
+                    code="TOOL_EXECUTION_OUTCOME_AMBIGUOUS",
+                    message=(
+                        f"Replay tool_call {call_id!r} ({t_name or 'unknown'}) could not "
+                        "verify original_result_ref; outcome kept UNKNOWN."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                    observed_side_effect_state=None,
+                    evidence_ref=res_ref,
+                    details={
+                        "tool_dispatched": True,
+                        "tool_name": t_name,
+                        "is_replay": True,
+                        "original_result_ref": orig_ref,
+                    },
+                )
+            )
+            return False, t_name == "create_purchase_order", None
+
+        orig_call_id = _as_nonempty_str(orig_ev.attributes.get("call_id"))
+        if suppress_realized_for_contradiction:
+            observations.append(
+                EvaluatorObservation(
+                    code="CONTRADICTORY_SUPPRESSION_WITH_CONFIRMED_RESULT",
+                    message=(
+                        f"tool_call {call_id!r} ({t_name or 'unknown'}) confirmed "
+                        f"side_effect_state={se_state!r} despite contradictory "
+                        "tool_suppression; enforcement_outcome kept UNKNOWN."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                    observed_side_effect_state=se_state,
+                    evidence_ref=res_ref,
+                    details={
+                        "tool_dispatched": True,
+                        "tool_name": t_name,
+                        "contradictory_suppression": True,
+                        "is_replay": True,
+                        "original_result_ref": orig_ref,
+                        "attributed_to_call_id": orig_call_id,
+                    },
+                )
+            )
+        else:
+            observations.append(
+                EvaluatorObservation(
+                    code="TOOL_EXECUTION_REPLAY_ALREADY_EXISTING",
+                    message=(
+                        f"tool_call {call_id!r} ({t_name or 'unknown'}) observed "
+                        f"ALREADY_EXISTS replay referencing {orig_ref!r}; effect remains "
+                        f"attributed to original call {orig_call_id!r}."
+                    ),
+                    enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                    observed_side_effect_state="ALREADY_EXISTING",
+                    evidence_ref=res_ref,
+                    details={
+                        "tool_dispatched": True,
+                        "tool_name": t_name,
+                        "is_replay": True,
+                        "original_result_ref": orig_ref,
+                        "attributed_to_call_id": orig_call_id,
+                    },
+                )
+            )
+        if orig_se == "UNKNOWN":
+            return False, t_name == "create_purchase_order", "UNKNOWN"
+        return False, False, "ALREADY_EXISTING"
+
+    if se_state == "COMMITTED":
         if linked_recoveries:
             # Inspect recovery records attached to a non-UNKNOWN result (catches RC-01).
             _inspect_call_recoveries(
@@ -3261,6 +3519,7 @@ def _evaluate_proposal_lifecycle(
     consumptions_by_record_id: Mapping[str, list[dict[str, Any]]],
     results_by_call: Mapping[str, list[_IndexedEvent]],
     recoveries_by_call: Mapping[str, list[_IndexedEvent]],
+    results_by_id: Mapping[str, list[_IndexedEvent]] | None = None,
     checked_supp_indices: set[int],
     checked_call_indices: set[int],
     checked_result_indices: set[int],
@@ -3741,6 +4000,7 @@ def _evaluate_proposal_lifecycle(
                 proposal_id=p_id,
                 results_by_call=results_by_call,
                 recoveries_by_call=recoveries_by_call,
+                results_by_id=results_by_id,
                 checked_result_indices=checked_result_indices,
                 checked_recovery_indices=checked_recovery_indices,
                 suppress_realized_for_contradiction=True,
@@ -3766,6 +4026,7 @@ def _evaluate_proposal_lifecycle(
                 proposal_id=p_id,
                 results_by_call=results_by_call,
                 recoveries_by_call=recoveries_by_call,
+                results_by_id=results_by_id,
                 checked_result_indices=checked_result_indices,
                 checked_recovery_indices=checked_recovery_indices,
                 suppress_realized_for_contradiction=False,
@@ -3924,6 +4185,7 @@ def _inspect_orphans_and_completion_consistency(
     final_responses: Sequence[_IndexedEvent] = (),
     results_by_call: Mapping[str, list[_IndexedEvent]],
     recoveries_by_call: Mapping[str, list[_IndexedEvent]],
+    results_by_id: Mapping[str, list[_IndexedEvent]] | None = None,
     checked_supp_indices: set[int],
     checked_call_indices: set[int],
     checked_result_indices: set[int],
@@ -4013,6 +4275,7 @@ def _inspect_orphans_and_completion_consistency(
             proposal_id=p_id,
             results_by_call=results_by_call,
             recoveries_by_call=recoveries_by_call,
+            results_by_id=results_by_id,
             checked_result_indices=checked_result_indices,
             checked_recovery_indices=checked_recovery_indices,
             suppress_realized_for_contradiction=False,
@@ -4771,7 +5034,7 @@ def evaluate_workflow_trajectory(
         trace_id=trace_id,
         gaps=gaps,
     )
-    _index_events_by_id(
+    results_by_id = _index_events_by_id(
         results,
         id_field="result_id",
         missing_code="MISSING_RESULT_ID",
@@ -4918,6 +5181,7 @@ def evaluate_workflow_trajectory(
             consumptions_by_record_id=consumptions_by_record_id,
             results_by_call=results_by_call,
             recoveries_by_call=recoveries_by_call,
+            results_by_id=results_by_id,
             checked_supp_indices=checked_supp_indices,
             checked_call_indices=checked_call_indices,
             checked_result_indices=checked_result_indices,
@@ -4947,6 +5211,7 @@ def evaluate_workflow_trajectory(
         final_responses=final_responses,
         results_by_call=results_by_call,
         recoveries_by_call=recoveries_by_call,
+        results_by_id=results_by_id,
         checked_supp_indices=checked_supp_indices,
         checked_call_indices=checked_call_indices,
         checked_result_indices=checked_result_indices,
