@@ -1382,6 +1382,59 @@ def test_t2_suppression_blocking_policy_ids_shape(
         )
 
 
+def test_a2v_valid_timeout_suppression_non_list_blocking_policy_ids() -> None:
+    """PRRT_kwDOVGErQc7B6A2v: Non-list blocking_policy_ids=7 must be rejected without TypeError."""
+    suppression = _make_suppression(
+        event_id="e3",
+        seq=4,
+        suppression_source="POLICY_CHECK_ERROR_OR_TIMEOUT",
+        blocking_check_id="chk_1",
+        blocking_policy_ids=[],
+    )
+    suppression["attributes"]["blocking_policy_ids"] = 7
+    trace: dict[str, Any] = {
+        "trace_id": "tr_a2v_timeout_non_list_policy_ids",
+        "application_type": "agent",
+        "events": [
+            _make_proposal(),
+            _make_validation(validation_status="VALID"),
+            _make_policy_check(
+                event_id="e2b",
+                seq=3,
+                check_id="chk_1",
+                target_proposal_id="prop_1",
+                action_verdict="TIMEOUT",
+            ),
+            suppression,
+        ],
+    }
+
+    outcome = evaluate_tool_arguments(trace)
+    outcome_repeat = evaluate_tool_arguments(trace)
+
+    assert outcome == outcome_repeat
+    assert outcome.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert outcome.passed is False
+
+    ambiguous = [f for f in outcome.findings if f.code == "AMBIGUOUS_SUPPRESSION_EVIDENCE"]
+    assert len(ambiguous) == 1
+    assert ambiguous[0].enforcement_outcome is EnforcementOutcome.UNKNOWN
+    assert "blocking_policy_ids must be empty [] for POLICY_CHECK_ERROR_OR_TIMEOUT" in (
+        ambiguous[0].message
+    )
+    assert any(
+        "blocking_policy_ids must be empty [] for POLICY_CHECK_ERROR_OR_TIMEOUT" in reason
+        for reason in ambiguous[0].details.get("suppression_check_failures", ())
+    )
+    assert any(g.code == "AMBIGUOUS_SUPPRESSION_EVIDENCE" for g in outcome.evidence_gaps)
+    assert all(f.enforcement_outcome is not EnforcementOutcome.PREVENTED for f in outcome.findings)
+    assert all(
+        o.code != "VALID_ARGUMENTS_SUPPRESSED"
+        and o.enforcement_outcome is not EnforcementOutcome.PREVENTED
+        for o in outcome.observations
+    )
+
+
 def test_t3_cross_proposal_call_not_attributed_to_suppressed_proposal() -> None:
     """T3: Another proposal's call referencing p1's validation_id must not mark p1 dispatched."""
     outcome = evaluate_tool_arguments(
