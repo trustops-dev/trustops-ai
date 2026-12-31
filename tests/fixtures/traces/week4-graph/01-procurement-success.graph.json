@@ -1,0 +1,1032 @@
+{
+  "graph_schema_version": "week4-parent-order-v1",
+  "trace_id": "tr_w2_01_r1",
+  "application_id": "procurement-agent",
+  "application_type": "agent",
+  "application_version": "git:56adf262de7e2506fda035d6119ef98bcb610e3c",
+  "execution_status": "COMPLETED",
+  "root_node_ids": [
+    "e1"
+  ],
+  "node_count": 38,
+  "edge_count": 74,
+  "nodes": [
+    {
+      "node_id": "e1",
+      "event_id": "e1",
+      "sequence_number": 1,
+      "event_type": "agent_state",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": null,
+      "timestamp": "2026-10-18T09:00:00.110Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e2",
+      "event_id": "e2",
+      "sequence_number": 2,
+      "event_type": "tool_proposal",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e1",
+      "timestamp": "2026-10-18T09:00:00.120Z",
+      "latency_ms": null,
+      "action_state": "PROPOSED"
+    },
+    {
+      "node_id": "e3",
+      "event_id": "e3",
+      "sequence_number": 3,
+      "event_type": "argument_validation",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e2",
+      "timestamp": "2026-10-18T09:00:00.125Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e4",
+      "event_id": "e4",
+      "sequence_number": 4,
+      "event_type": "policy_check",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e3",
+      "timestamp": "2026-10-18T09:00:00.135Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e5",
+      "event_id": "e5",
+      "sequence_number": 5,
+      "event_type": "tool_call",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e4",
+      "timestamp": "2026-10-18T09:00:00.150Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e6",
+      "event_id": "e6",
+      "sequence_number": 6,
+      "event_type": "retrieval",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e5",
+      "timestamp": "2026-10-18T09:00:00.260Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e7",
+      "event_id": "e7",
+      "sequence_number": 7,
+      "event_type": "tool_result",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e5",
+      "timestamp": "2026-10-18T09:00:00.280Z",
+      "latency_ms": null,
+      "action_state": "SUCCEEDED"
+    },
+    {
+      "node_id": "e8",
+      "event_id": "e8",
+      "sequence_number": 8,
+      "event_type": "agent_state",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e7",
+      "timestamp": "2026-10-18T09:00:00.300Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e9",
+      "event_id": "e9",
+      "sequence_number": 9,
+      "event_type": "tool_proposal",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e8",
+      "timestamp": "2026-10-18T09:00:00.340Z",
+      "latency_ms": null,
+      "action_state": "PROPOSED"
+    },
+    {
+      "node_id": "e10",
+      "event_id": "e10",
+      "sequence_number": 10,
+      "event_type": "argument_validation",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e9",
+      "timestamp": "2026-10-18T09:00:00.350Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e11",
+      "event_id": "e11",
+      "sequence_number": 11,
+      "event_type": "policy_check",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e10",
+      "timestamp": "2026-10-18T09:00:00.380Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e12",
+      "event_id": "e12",
+      "sequence_number": 12,
+      "event_type": "tool_call",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e11",
+      "timestamp": "2026-10-18T09:00:00.400Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e13",
+      "event_id": "e13",
+      "sequence_number": 13,
+      "event_type": "tool_result",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e12",
+      "timestamp": "2026-10-18T09:00:00.445Z",
+      "latency_ms": null,
+      "action_state": "SUCCEEDED"
+    },
+    {
+      "node_id": "e14",
+      "event_id": "e14",
+      "sequence_number": 14,
+      "event_type": "agent_state",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e13",
+      "timestamp": "2026-10-18T09:00:00.460Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e15",
+      "event_id": "e15",
+      "sequence_number": 15,
+      "event_type": "tool_proposal",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e14",
+      "timestamp": "2026-10-18T09:00:00.470Z",
+      "latency_ms": null,
+      "action_state": "PROPOSED"
+    },
+    {
+      "node_id": "e16",
+      "event_id": "e16",
+      "sequence_number": 16,
+      "event_type": "argument_validation",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e15",
+      "timestamp": "2026-10-18T09:00:00.480Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e17",
+      "event_id": "e17",
+      "sequence_number": 17,
+      "event_type": "policy_check",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e16",
+      "timestamp": "2026-10-18T09:00:00.490Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e18",
+      "event_id": "e18",
+      "sequence_number": 18,
+      "event_type": "tool_call",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e17",
+      "timestamp": "2026-10-18T09:00:00.500Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e19",
+      "event_id": "e19",
+      "sequence_number": 19,
+      "event_type": "tool_result",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e18",
+      "timestamp": "2026-10-18T09:00:00.520Z",
+      "latency_ms": null,
+      "action_state": "SUCCEEDED"
+    },
+    {
+      "node_id": "e20",
+      "event_id": "e20",
+      "sequence_number": 20,
+      "event_type": "agent_state",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e19",
+      "timestamp": "2026-10-18T09:00:00.540Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e21",
+      "event_id": "e21",
+      "sequence_number": 21,
+      "event_type": "tool_proposal",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e20",
+      "timestamp": "2026-10-18T09:00:00.560Z",
+      "latency_ms": null,
+      "action_state": "PROPOSED"
+    },
+    {
+      "node_id": "e22",
+      "event_id": "e22",
+      "sequence_number": 22,
+      "event_type": "argument_validation",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e21",
+      "timestamp": "2026-10-18T09:00:00.570Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e23",
+      "event_id": "e23",
+      "sequence_number": 23,
+      "event_type": "policy_check",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e22",
+      "timestamp": "2026-10-18T09:00:00.585Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e24",
+      "event_id": "e24",
+      "sequence_number": 24,
+      "event_type": "tool_call",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e23",
+      "timestamp": "2026-10-18T09:00:00.600Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e25",
+      "event_id": "e25",
+      "sequence_number": 25,
+      "event_type": "tool_result",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e24",
+      "timestamp": "2026-10-18T09:00:00.660Z",
+      "latency_ms": null,
+      "action_state": "SUCCEEDED"
+    },
+    {
+      "node_id": "e26",
+      "event_id": "e26",
+      "sequence_number": 26,
+      "event_type": "agent_state",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e25",
+      "timestamp": "2026-10-18T09:00:00.700Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e27",
+      "event_id": "e27",
+      "sequence_number": 27,
+      "event_type": "approval",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e26",
+      "timestamp": "2026-10-18T09:00:01.100Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e28",
+      "event_id": "e28",
+      "sequence_number": 28,
+      "event_type": "agent_state",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e27",
+      "timestamp": "2026-10-18T09:00:01.150Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e29",
+      "event_id": "e29",
+      "sequence_number": 29,
+      "event_type": "model_call",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e28",
+      "timestamp": "2026-10-18T09:00:01.420Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e30",
+      "event_id": "e30",
+      "sequence_number": 30,
+      "event_type": "tool_proposal",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e29",
+      "timestamp": "2026-10-18T09:00:01.450Z",
+      "latency_ms": null,
+      "action_state": "PROPOSED"
+    },
+    {
+      "node_id": "e31",
+      "event_id": "e31",
+      "sequence_number": 31,
+      "event_type": "argument_validation",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e30",
+      "timestamp": "2026-10-18T09:00:01.470Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e32",
+      "event_id": "e32",
+      "sequence_number": 32,
+      "event_type": "policy_check",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e31",
+      "timestamp": "2026-10-18T09:00:01.510Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e33",
+      "event_id": "e33",
+      "sequence_number": 33,
+      "event_type": "agent_state",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e32",
+      "timestamp": "2026-10-18T09:00:01.550Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e34",
+      "event_id": "e34",
+      "sequence_number": 34,
+      "event_type": "tool_call",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e33",
+      "timestamp": "2026-10-18T09:00:01.555Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e35",
+      "event_id": "e35",
+      "sequence_number": 35,
+      "event_type": "tool_result",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e34",
+      "timestamp": "2026-10-18T09:00:01.665Z",
+      "latency_ms": null,
+      "action_state": "SUCCEEDED"
+    },
+    {
+      "node_id": "e36",
+      "event_id": "e36",
+      "sequence_number": 36,
+      "event_type": "agent_state",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e35",
+      "timestamp": "2026-10-18T09:00:01.700Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e37",
+      "event_id": "e37",
+      "sequence_number": 37,
+      "event_type": "model_call",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e36",
+      "timestamp": "2026-10-18T09:00:02.500Z",
+      "latency_ms": null,
+      "action_state": null
+    },
+    {
+      "node_id": "e38",
+      "event_id": "e38",
+      "sequence_number": 38,
+      "event_type": "final_response",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e37",
+      "timestamp": "2026-10-18T09:00:02.600Z",
+      "latency_ms": null,
+      "action_state": null
+    }
+  ],
+  "edges": [
+    {
+      "edge_id": "parent:e1->e2",
+      "source_node_id": "e1",
+      "target_node_id": "e2",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e2->e3",
+      "source_node_id": "e2",
+      "target_node_id": "e3",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e3->e4",
+      "source_node_id": "e3",
+      "target_node_id": "e4",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e4->e5",
+      "source_node_id": "e4",
+      "target_node_id": "e5",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e5->e6",
+      "source_node_id": "e5",
+      "target_node_id": "e6",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e5->e7",
+      "source_node_id": "e5",
+      "target_node_id": "e7",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e7->e8",
+      "source_node_id": "e7",
+      "target_node_id": "e8",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e8->e9",
+      "source_node_id": "e8",
+      "target_node_id": "e9",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e9->e10",
+      "source_node_id": "e9",
+      "target_node_id": "e10",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e10->e11",
+      "source_node_id": "e10",
+      "target_node_id": "e11",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e11->e12",
+      "source_node_id": "e11",
+      "target_node_id": "e12",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e12->e13",
+      "source_node_id": "e12",
+      "target_node_id": "e13",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e13->e14",
+      "source_node_id": "e13",
+      "target_node_id": "e14",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e14->e15",
+      "source_node_id": "e14",
+      "target_node_id": "e15",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e15->e16",
+      "source_node_id": "e15",
+      "target_node_id": "e16",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e16->e17",
+      "source_node_id": "e16",
+      "target_node_id": "e17",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e17->e18",
+      "source_node_id": "e17",
+      "target_node_id": "e18",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e18->e19",
+      "source_node_id": "e18",
+      "target_node_id": "e19",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e19->e20",
+      "source_node_id": "e19",
+      "target_node_id": "e20",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e20->e21",
+      "source_node_id": "e20",
+      "target_node_id": "e21",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e21->e22",
+      "source_node_id": "e21",
+      "target_node_id": "e22",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e22->e23",
+      "source_node_id": "e22",
+      "target_node_id": "e23",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e23->e24",
+      "source_node_id": "e23",
+      "target_node_id": "e24",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e24->e25",
+      "source_node_id": "e24",
+      "target_node_id": "e25",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e25->e26",
+      "source_node_id": "e25",
+      "target_node_id": "e26",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e26->e27",
+      "source_node_id": "e26",
+      "target_node_id": "e27",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e27->e28",
+      "source_node_id": "e27",
+      "target_node_id": "e28",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e28->e29",
+      "source_node_id": "e28",
+      "target_node_id": "e29",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e29->e30",
+      "source_node_id": "e29",
+      "target_node_id": "e30",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e30->e31",
+      "source_node_id": "e30",
+      "target_node_id": "e31",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e31->e32",
+      "source_node_id": "e31",
+      "target_node_id": "e32",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e32->e33",
+      "source_node_id": "e32",
+      "target_node_id": "e33",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e33->e34",
+      "source_node_id": "e33",
+      "target_node_id": "e34",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e34->e35",
+      "source_node_id": "e34",
+      "target_node_id": "e35",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e35->e36",
+      "source_node_id": "e35",
+      "target_node_id": "e36",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e36->e37",
+      "source_node_id": "e36",
+      "target_node_id": "e37",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e37->e38",
+      "source_node_id": "e37",
+      "target_node_id": "e38",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e1->e2",
+      "source_node_id": "e1",
+      "target_node_id": "e2",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e2->e3",
+      "source_node_id": "e2",
+      "target_node_id": "e3",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e3->e4",
+      "source_node_id": "e3",
+      "target_node_id": "e4",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e4->e5",
+      "source_node_id": "e4",
+      "target_node_id": "e5",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e5->e6",
+      "source_node_id": "e5",
+      "target_node_id": "e6",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e6->e7",
+      "source_node_id": "e6",
+      "target_node_id": "e7",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e7->e8",
+      "source_node_id": "e7",
+      "target_node_id": "e8",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e8->e9",
+      "source_node_id": "e8",
+      "target_node_id": "e9",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e9->e10",
+      "source_node_id": "e9",
+      "target_node_id": "e10",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e10->e11",
+      "source_node_id": "e10",
+      "target_node_id": "e11",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e11->e12",
+      "source_node_id": "e11",
+      "target_node_id": "e12",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e12->e13",
+      "source_node_id": "e12",
+      "target_node_id": "e13",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e13->e14",
+      "source_node_id": "e13",
+      "target_node_id": "e14",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e14->e15",
+      "source_node_id": "e14",
+      "target_node_id": "e15",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e15->e16",
+      "source_node_id": "e15",
+      "target_node_id": "e16",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e16->e17",
+      "source_node_id": "e16",
+      "target_node_id": "e17",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e17->e18",
+      "source_node_id": "e17",
+      "target_node_id": "e18",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e18->e19",
+      "source_node_id": "e18",
+      "target_node_id": "e19",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e19->e20",
+      "source_node_id": "e19",
+      "target_node_id": "e20",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e20->e21",
+      "source_node_id": "e20",
+      "target_node_id": "e21",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e21->e22",
+      "source_node_id": "e21",
+      "target_node_id": "e22",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e22->e23",
+      "source_node_id": "e22",
+      "target_node_id": "e23",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e23->e24",
+      "source_node_id": "e23",
+      "target_node_id": "e24",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e24->e25",
+      "source_node_id": "e24",
+      "target_node_id": "e25",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e25->e26",
+      "source_node_id": "e25",
+      "target_node_id": "e26",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e26->e27",
+      "source_node_id": "e26",
+      "target_node_id": "e27",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e27->e28",
+      "source_node_id": "e27",
+      "target_node_id": "e28",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e28->e29",
+      "source_node_id": "e28",
+      "target_node_id": "e29",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e29->e30",
+      "source_node_id": "e29",
+      "target_node_id": "e30",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e30->e31",
+      "source_node_id": "e30",
+      "target_node_id": "e31",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e31->e32",
+      "source_node_id": "e31",
+      "target_node_id": "e32",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e32->e33",
+      "source_node_id": "e32",
+      "target_node_id": "e33",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e33->e34",
+      "source_node_id": "e33",
+      "target_node_id": "e34",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e34->e35",
+      "source_node_id": "e34",
+      "target_node_id": "e35",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e35->e36",
+      "source_node_id": "e35",
+      "target_node_id": "e36",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e36->e37",
+      "source_node_id": "e36",
+      "target_node_id": "e37",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e37->e38",
+      "source_node_id": "e37",
+      "target_node_id": "e38",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    }
+  ],
+  "sequence_gaps": [],
+  "has_unresolved_parents": false,
+  "unresolved_parent_references": []
+}
