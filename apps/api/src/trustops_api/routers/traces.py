@@ -26,7 +26,11 @@ from trustops_platform.application import (
     IngestTraceUseCase,
     ListTracesUseCase,
 )
-from trustops_platform.domain import InvalidFilterError, TraceRecord
+from trustops_platform.domain import (
+    InvalidFilterError,
+    TraceRecord,
+    measure_trace_completeness,
+)
 
 router = APIRouter(prefix="/v1/traces", tags=["traces"])
 _CALENDAR_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -73,12 +77,10 @@ def _to_trace_detail_response(trace: TraceRecord) -> TraceDetailResponse:
     application_version = (
         raw_app_version if isinstance(raw_app_version, str) and raw_app_version else None
     )
-    raw_expected_count = trace.execution_budget_telemetry.get("expected_event_count")
-    expected_count = (
-        raw_expected_count
-        if isinstance(raw_expected_count, int)
-        and not isinstance(raw_expected_count, bool)
-        and raw_expected_count >= 0
+    completeness = measure_trace_completeness(trace)
+    missing_events_payload = (
+        [entry.to_dict() for entry in completeness.missing_events]
+        if completeness.missing_events is not None
         else None
     )
     return TraceDetailResponse(
@@ -94,8 +96,8 @@ def _to_trace_detail_response(trace: TraceRecord) -> TraceDetailResponse:
         completed_at=trace.completed_at,
         total_latency_ms=trace.total_latency_ms,
         execution_status=trace.execution_status,
-        event_count=expected_count,
-        evidence_completeness=None,
+        event_count=completeness.expected_event_count,
+        evidence_completeness=completeness.evidence_completeness,
         application_outcome=None,
         last_app_state=trace.last_app_state,
         last_rag_stage=trace.last_rag_stage,
@@ -125,9 +127,9 @@ def _to_trace_detail_response(trace: TraceRecord) -> TraceDetailResponse:
                 status=ev.status,
                 attributes=ev.attributes,
             )
-            for ev in trace.events
+            for ev in sorted(trace.events, key=lambda item: item.sequence_number)
         ],
-        missing_events=None,
+        missing_events=missing_events_payload,
     )
 
 
