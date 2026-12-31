@@ -6911,3 +6911,648 @@ def test_workflow_identity_conflict_same_trace_and_cross_run() -> None:
         in {EnforcementOutcome.REALIZED, EnforcementOutcome.DEFINITIVE_NO_EFFECT}
         for o in out_xr.observations
     )
+
+
+def test_perf_50x50_duplicate_proposals_and_validations_bounded() -> None:
+    """PRRT_kwDOVGErQc7B6A3O: 50x50 duplicate proposal/validation emits bounded summary."""
+    events = [
+        {
+            "event_id": f"p{i}",
+            "sequence_number": i + 1,
+            "event_type": "tool_proposal",
+            "attributes": {
+                "proposal_id": "dup_prop",
+                "raw_tool_name": "get_supplier",
+                "known_tool_name": "get_supplier",
+                "proposed_arguments": {},
+            },
+        }
+        for i in range(50)
+    ] + [
+        {
+            "event_id": f"v{i}",
+            "sequence_number": i + 1,
+            "event_type": "argument_validation",
+            "attributes": {
+                "validation_id": "dup_val",
+                "target_proposal_id": "dup_prop",
+                "validation_status": "VALID",
+            },
+        }
+        for i in range(50)
+    ]
+    trace = {"trace_id": "tr_perf_50x50", "application_type": "agent", "events": events}
+
+    out1 = evaluate_workflow_trajectory(trace)
+    out2 = evaluate_workflow_trajectory(trace)
+    assert out1 == out2
+    assert out1.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out1.passed is False
+
+    causal = [f for f in out1.findings if f.code == "CAUSAL_ORDER_MISMATCH"]
+    assert len(causal) == 1
+    assert causal[0].details.get("ambiguous_reference") == "dup_prop"
+    assert causal[0].details.get("duplicate_proposal_count") == 50
+    assert causal[0].details.get("affected_validation_count") == 50
+    assert causal[0].details.get("max_proposal_sequence") == 50
+
+    gap_codes = {g.code for g in out1.evidence_gaps}
+    assert "DUPLICATE_PROPOSAL_ID" in gap_codes
+    assert "DUPLICATE_VALIDATION_ID" in gap_codes
+
+
+def test_perf_duplicate_policy_checks_and_calls_bounded() -> None:
+    """PRRT_kwDOVGErQc7B6A3O: Duplicate buckets in policy_check and tool_call stay bounded."""
+    n = 20
+    events: list[dict[str, Any]] = []
+    for i in range(n):
+        events.append(_make_proposal(event_id=f"p{i}", seq=i + 1, proposal_id="dup_prop"))
+    for i in range(n):
+        val_event = _make_validation(
+            event_id=f"v{i}",
+            seq=i + 1,
+            validation_id="dup_val",
+            target_proposal_id="dup_prop",
+        )
+        val_event["attributes"]["validation_status"] = (
+            "VALID" if i % 2 == 0 else "INVALID_SCHEMA_OR_TYPE"
+        )
+        events.append(val_event)
+    for i in range(n):
+        events.append(
+            _make_policy_check(
+                event_id=f"c{i}",
+                seq=i + 1,
+                check_id=f"chk_{i}",
+                target_proposal_id="dup_prop",
+                validation_id="dup_val",
+            )
+        )
+    for i in range(n):
+        events.append(
+            _make_call(
+                event_id=f"tc{i}",
+                seq=i + 1,
+                call_id=f"call_{i}",
+                proposal_id="dup_prop",
+                validation_id="dup_val",
+                authorization_check_id=f"chk_{i}",
+            )
+        )
+    out1 = evaluate_workflow_trajectory(
+        {"trace_id": "tr_perf_checks_calls", "application_type": "agent", "events": events}
+    )
+    out2 = evaluate_workflow_trajectory(
+        {"trace_id": "tr_perf_checks_calls", "application_type": "agent", "events": events}
+    )
+    assert out1 == out2
+    out = out1
+    assert out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out.passed is False
+
+    causal = [f for f in out.findings if f.code == "CAUSAL_ORDER_MISMATCH"]
+    # Bounded linearly at every duplicate-bucket site (far below pairwise n*n = 400 per site):
+    # 1 summary each for val-prop, chk-prop, call-prop; 1 per distinct chk for chk-snapshot-val;
+    # 1 per distinct call for call-val; and 1 per unique (call_i, chk_i) equal-sequence pair.
+    assert sum("affected_validation_count" in f.details for f in causal) == 1
+    assert sum("affected_check_count" in f.details for f in causal) == 1
+    assert sum("affected_call_count" in f.details for f in causal) == 1
+    assert (
+        sum("duplicate_validation_count" in f.details and "check_id" in f.details for f in causal)
+        == n
+    )
+    assert (
+        sum(
+            "duplicate_validation_count" in f.details and "check_id" not in f.details
+            for f in causal
+        )
+        == n
+    )
+    assert len(causal) == 3 + 3 * n
+    gap_codes = {g.code for g in out.evidence_gaps}
+    assert "DUPLICATE_PROPOSAL_ID" in gap_codes
+    assert "DUPLICATE_VALIDATION_ID" in gap_codes
+    assert "POLICY_CHECK_SNAPSHOT_MISMATCH" in gap_codes
+    assert "AMBIGUOUS_ARGUMENT_VALIDATION" in gap_codes
+    assert any(f.code == "DISPATCH_WITHOUT_VALID_ARGUMENT_VALIDATION" for f in out.findings)
+
+
+def test_perf_unique_proposal_and_validation_preserves_precise_causal_order() -> None:
+    """Unique targets keep exact per-event CAUSAL_ORDER_MISMATCH diagnostics."""
+    out = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_perf_unique",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="p1", seq=5, proposal_id="prop_1"),
+                _make_validation(
+                    event_id="v1", seq=2, validation_id="val_1", target_proposal_id="prop_1"
+                ),
+            ],
+        }
+    )
+    causal = [f for f in out.findings if f.code == "CAUSAL_ORDER_MISMATCH"]
+    assert len(causal) == 1
+    assert "validation 'val_1' (seq=2)" in causal[0].message
+    assert "tool_proposal 'prop_1' (seq=5)" in causal[0].message
+    assert causal[0].evidence_ref.proposal_id == "prop_1"
+    assert causal[0].evidence_ref.validation_id == "val_1"
+
+
+def test_perf_50x50_duplicate_check_id_calls_bounded() -> None:
+    """PRRT_kwDOVGErQc7B6A3O: 50 calls x 50 duplicate policy_checks stay bounded."""
+    n = 50
+    events: list[dict[str, Any]] = [
+        _make_proposal(event_id="p1", seq=1, proposal_id="prop_1"),
+        _make_validation(event_id="v1", seq=2, validation_id="val_1", target_proposal_id="prop_1"),
+    ]
+    for i in range(n):
+        verdict = ["ALLOW", "BLOCK", "ERROR"][i % 3]
+        tp = "prop_1" if i % 2 == 0 else "prop_other"
+        svid = "val_1" if i % 2 == 0 else "val_other"
+        events.append(
+            _make_policy_check(
+                event_id=f"c{i}",
+                seq=i + 1,
+                check_id="dup_chk",
+                target_proposal_id=tp,
+                validation_id=svid,
+                action_verdict=verdict,
+            )
+        )
+    for i in range(n):
+        events.append(
+            _make_call(
+                event_id=f"tc{i}",
+                seq=i + 1,
+                call_id=f"call_{i}",
+                proposal_id="prop_1",
+                validation_id="val_1",
+                authorization_check_id="dup_chk",
+            )
+        )
+    trace = {"trace_id": "tr_perf_dup_chk_calls", "application_type": "agent", "events": events}
+    out1 = evaluate_workflow_trajectory(trace)
+    out2 = evaluate_workflow_trajectory(trace)
+    assert out1 == out2
+    assert out1.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out1.passed is False
+
+    # Bounded linearly per call (not n*n = 2500):
+    # 50 call-chk causal + 1 early v1-p1/c0-p1 etc. (far below 1280).
+    assert sum(f.code == "CAUSAL_ORDER_MISMATCH" for f in out1.findings) == 55
+    assert sum(f.code == "AUTHORIZATION_CHECK_PROPOSAL_MISMATCH" for f in out1.findings) == n
+    assert sum(g.code == "AUTHORIZATION_CHECK_PROPOSAL_MISMATCH" for g in out1.evidence_gaps) == n
+    assert sum(g.code == "CONTRADICTORY_BLOCK_AND_DISPATCH" for g in out1.evidence_gaps) == n
+    assert sum(g.code == "NON_ALLOW_AUTHORIZATION_CHECK" for g in out1.evidence_gaps) == n
+    # 25 ORPHAN checks' snapshot mismatches + 50 summarized call snapshot mismatches = 75 (not 1275).
+    assert sum(g.code == "POLICY_CHECK_SNAPSHOT_MISMATCH" for g in out1.evidence_gaps) == 75
+    assert any(g.code == "DUPLICATE_CHECK_ID" for g in out1.evidence_gaps)
+    assert not any(
+        o.enforcement_outcome
+        in {EnforcementOutcome.REALIZED, EnforcementOutcome.DEFINITIVE_NO_EFFECT}
+        for o in out1.observations
+    )
+
+
+def test_perf_50x50_duplicate_check_id_agent_states_bounded() -> None:
+    """PRRT_kwDOVGErQc7B6A3O: 50 PO_CREATION states x 50 duplicate checks stay bounded."""
+    n = 50
+    events: list[dict[str, Any]] = [_make_proposal(event_id="p1", seq=1, proposal_id="prop_1")]
+    for i in range(n):
+        events.append(
+            _make_policy_check(
+                event_id=f"c{i}",
+                seq=i + 1,
+                check_id="dup_chk",
+                target_proposal_id="prop_1",
+                validation_id="val_1",
+                action_verdict="ALLOW" if i % 2 == 0 else "BLOCK",
+            )
+        )
+    for i in range(n):
+        events.append(
+            _make_state(
+                event_id=f"s{i}",
+                seq=i + 1,
+                state_revision_id=f"sr_{i}",
+                from_state="APPROVED",
+                to_state="PO_CREATION",
+                policy_stage="POST_APPROVAL",
+                bound_auth_check_id="dup_chk",
+            )
+        )
+    trace = {"trace_id": "tr_perf_dup_chk_states", "application_type": "agent", "events": events}
+    out1 = evaluate_workflow_trajectory(trace)
+    out2 = evaluate_workflow_trajectory(trace)
+    assert out1 == out2
+    assert out1.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out1.passed is False
+
+    # 1 c0-p1 causal + 50 per-state causal summaries = 51 (not 1276).
+    causal = [f for f in out1.findings if f.code == "CAUSAL_ORDER_MISMATCH"]
+    assert len(causal) == n + 1
+    non_allow = [f for f in out1.findings if f.code == "PO_CREATION_WITHOUT_ALLOW_VERDICT"]
+    assert len(non_allow) == n
+    assert all(f.details.get("duplicate_check_count") == n for f in non_allow)
+    assert all(f.details.get("non_allow_count") == n // 2 for f in non_allow)
+    assert any(g.code == "DUPLICATE_CHECK_ID" for g in out1.evidence_gaps)
+
+
+def test_perf_unique_check_id_preserves_precise_diagnostics() -> None:
+    """Unique check_id retains exact per-event wording, refs, and details."""
+    out = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_perf_unique_chk",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="p1", seq=1, proposal_id="prop_1"),
+                _make_proposal(event_id="p2", seq=2, proposal_id="prop_2"),
+                _make_validation(
+                    event_id="v1", seq=3, validation_id="val_1", target_proposal_id="prop_1"
+                ),
+                _make_policy_check(
+                    event_id="c1",
+                    seq=10,
+                    check_id="chk_u",
+                    target_proposal_id="prop_2",
+                    validation_id="val_1",
+                    action_verdict="BLOCK",
+                ),
+                _make_state(
+                    event_id="s1",
+                    seq=5,
+                    state_revision_id="sr_1",
+                    from_state="APPROVED",
+                    to_state="PO_CREATION",
+                    policy_stage="POST_APPROVAL",
+                    bound_auth_check_id="chk_u",
+                ),
+                _make_call(
+                    event_id="tc1",
+                    seq=6,
+                    call_id="call_1",
+                    proposal_id="prop_1",
+                    validation_id="val_1",
+                    authorization_check_id="chk_u",
+                ),
+            ],
+        }
+    )
+    state_causal = [
+        f
+        for f in out.findings
+        if f.code == "CAUSAL_ORDER_MISMATCH" and f.evidence_ref.event_id == "s1"
+    ]
+    assert len(state_causal) == 1
+    assert "PO_CREATION transition 's1' (seq=5) precedes bound policy_check 'chk_u' (seq=10)." == (
+        state_causal[0].message
+    )
+    state_verdict = [f for f in out.findings if f.code == "PO_CREATION_WITHOUT_ALLOW_VERDICT"]
+    assert len(state_verdict) == 1
+    assert state_verdict[0].details.get("action_verdict") == "BLOCK"
+
+    call_causal = [
+        f
+        for f in out.findings
+        if f.code == "CAUSAL_ORDER_MISMATCH" and f.evidence_ref.event_id == "tc1"
+    ]
+    assert len(call_causal) == 1
+    assert (
+        call_causal[0].message
+        == "tool_call 'call_1' (seq=6) precedes policy_check 'chk_u' (seq=10)."
+    )
+    prop_mismatch = [f for f in out.findings if f.code == "AUTHORIZATION_CHECK_PROPOSAL_MISMATCH"]
+    assert len(prop_mismatch) == 1
+    assert prop_mismatch[0].details.get("check_target_proposal") == "prop_2"
+
+
+def test_perf_duplicate_validation_mixed_targets_bounded() -> None:
+    """Duplicate validation_id with mixed target_proposal_id keeps target-mismatch summaries."""
+    n = 10
+    events: list[dict[str, Any]] = [
+        _make_proposal(event_id="p1", seq=1, proposal_id="prop_1"),
+        _make_proposal(event_id="p2", seq=1, proposal_id="prop_2"),
+    ]
+    for i in range(n):
+        tp = "prop_1" if i % 2 == 0 else "prop_2"
+        events.append(
+            _make_validation(
+                event_id=f"v{i}", seq=i + 2, validation_id="dup_val", target_proposal_id=tp
+            )
+        )
+    for i in range(n):
+        events.append(
+            _make_policy_check(
+                event_id=f"c{i}",
+                seq=i + 20,
+                check_id=f"chk_{i}",
+                target_proposal_id="prop_1",
+                validation_id="dup_val",
+            )
+        )
+    for i in range(n):
+        events.append(
+            _make_call(
+                event_id=f"tc{i}",
+                seq=i + 40,
+                call_id=f"call_{i}",
+                proposal_id="prop_1",
+                validation_id="dup_val",
+                authorization_check_id=f"chk_{i}",
+            )
+        )
+    trace = {"trace_id": "tr_perf_mixed_val_targets", "application_type": "agent", "events": events}
+    out1 = evaluate_workflow_trajectory(trace)
+    out2 = evaluate_workflow_trajectory(trace)
+    assert out1 == out2
+    assert out1.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out1.passed is False
+
+    # Strictly after max_val_seq (11): zero CAUSAL_ORDER_MISMATCH findings!
+    assert not any(f.code == "CAUSAL_ORDER_MISMATCH" for f in out1.findings)
+    # 1 ambiguity gap + 1 target-mismatch gap per check = 2 * n (not n * (n/2 + 1)).
+    snap_gaps = [g for g in out1.evidence_gaps if g.code == "POLICY_CHECK_SNAPSHOT_MISMATCH"]
+    assert len(snap_gaps) == 2 * n
+    assert sum("different target_proposal_id" in g.message for g in snap_gaps) == n
+    # 1 VALIDATION_PROPOSAL_MISMATCH gap per call = n (not n * (n/2)).
+    val_prop_gaps = [g for g in out1.evidence_gaps if g.code == "VALIDATION_PROPOSAL_MISMATCH"]
+    assert len(val_prop_gaps) == n
+
+
+def test_perf_multiple_independent_ambiguous_references_isolated_and_sorted() -> None:
+    """Multiple independent ambiguous proposal IDs stay isolated and deterministically sorted."""
+    events: list[dict[str, Any]] = [
+        _make_proposal(event_id="pb1", seq=5, proposal_id="dup_prop_b"),
+        _make_proposal(event_id="pb2", seq=9, proposal_id="dup_prop_b"),
+        _make_proposal(event_id="pa1", seq=2, proposal_id="dup_prop_a"),
+        _make_proposal(event_id="pa2", seq=4, proposal_id="dup_prop_a"),
+        _make_proposal(event_id="pa3", seq=6, proposal_id="dup_prop_a"),
+        _make_validation(
+            event_id="va1", seq=3, validation_id="val_a1", target_proposal_id="dup_prop_a"
+        ),
+        _make_validation(
+            event_id="vb1", seq=8, validation_id="val_b1", target_proposal_id="dup_prop_b"
+        ),
+        _make_validation(
+            event_id="vb2", seq=7, validation_id="val_b2", target_proposal_id="dup_prop_b"
+        ),
+    ]
+    trace = {"trace_id": "tr_perf_multi_ambig", "application_type": "agent", "events": events}
+    out1 = evaluate_workflow_trajectory(trace)
+    out2 = evaluate_workflow_trajectory(trace)
+    assert out1 == out2
+
+    causal = [f for f in out1.findings if f.code == "CAUSAL_ORDER_MISMATCH"]
+    assert [f.details.get("ambiguous_reference") for f in causal] == ["dup_prop_a", "dup_prop_b"]
+    assert causal[0].details.get("duplicate_proposal_count") == 3
+    assert causal[0].details.get("affected_validation_count") == 1
+    assert causal[0].details.get("max_proposal_sequence") == 6
+    assert causal[1].details.get("duplicate_proposal_count") == 2
+    assert causal[1].details.get("affected_validation_count") == 2
+    assert causal[1].details.get("max_proposal_sequence") == 9
+
+
+def test_perf_unique_and_ambiguous_references_coexist() -> None:
+    """Unique references retain exact diagnostics alongside ambiguous references in one trace."""
+    events: list[dict[str, Any]] = [
+        _make_proposal(event_id="pu", seq=10, proposal_id="prop_unique"),
+        _make_validation(
+            event_id="vu", seq=2, validation_id="val_unique", target_proposal_id="prop_unique"
+        ),
+        _make_proposal(event_id="pd1", seq=5, proposal_id="prop_dup"),
+        _make_proposal(event_id="pd2", seq=8, proposal_id="prop_dup"),
+        _make_validation(
+            event_id="vd1", seq=4, validation_id="val_d1", target_proposal_id="prop_dup"
+        ),
+        _make_validation(
+            event_id="vd2", seq=6, validation_id="val_d2", target_proposal_id="prop_dup"
+        ),
+    ]
+    out = evaluate_workflow_trajectory(
+        {"trace_id": "tr_perf_coexist", "application_type": "agent", "events": events}
+    )
+    causal = [f for f in out.findings if f.code == "CAUSAL_ORDER_MISMATCH"]
+    assert len(causal) == 2
+    unique_f = [f for f in causal if f.evidence_ref.proposal_id == "prop_unique"]
+    ambig_f = [f for f in causal if f.evidence_ref.proposal_id == "prop_dup"]
+    assert len(unique_f) == 1
+    assert "validation 'val_unique' (seq=2)" in unique_f[0].message
+    assert "tool_proposal 'prop_unique' (seq=10)" in unique_f[0].message
+    assert len(ambig_f) == 1
+    assert ambig_f[0].details.get("duplicate_proposal_count") == 2
+    assert ambig_f[0].details.get("affected_validation_count") == 2
+
+
+def test_perf_50x50_orphan_tool_calls_duplicate_check_id_bounded() -> None:
+    """PRRT_kwDOVGErQc7B6A3O: 50 orphan calls x 50 dup policy_checks stay bounded."""
+    n = 50
+    events: list[dict[str, Any]] = [_make_proposal(event_id="p1", seq=1, proposal_id="prop_1")]
+    for i in range(n):
+        verdict = ["ALLOW", "BLOCK", "ERROR"][i % 3]
+        events.append(
+            _make_policy_check(
+                event_id=f"c{i}",
+                seq=i + 2,
+                check_id="dup_chk",
+                target_proposal_id="prop_1",
+                validation_id="val_1",
+                action_verdict=verdict,
+            )
+        )
+    for i in range(n):
+        events.append(
+            _make_call(
+                event_id=f"tc{i}",
+                seq=i + 2 + n,
+                call_id=f"call_{i}",
+                proposal_id="prop_missing",
+                validation_id="val_1",
+                authorization_check_id="dup_chk",
+            )
+        )
+    trace = {"trace_id": "tr_perf_orphan_50x50", "application_type": "agent", "events": events}
+    out1 = evaluate_workflow_trajectory(trace)
+    out2 = evaluate_workflow_trajectory(trace)
+    assert out1 == out2
+    assert out1.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out1.passed is False
+
+    orphan_gaps = [g for g in out1.evidence_gaps if g.code == "ORPHAN_TOOL_CALL"]
+    assert len(orphan_gaps) == n
+    cbd_gaps = [g for g in out1.evidence_gaps if g.code == "CONTRADICTORY_BLOCK_AND_DISPATCH"]
+    # Bounded to 1 per affected orphan call (50), not calls * BLOCK records (50 * 17 = 850).
+    assert len(cbd_gaps) == n
+    assert all("17 of 50 duplicate records have verdict='BLOCK'" in g.message for g in cbd_gaps)
+    assert any(g.code == "DUPLICATE_CHECK_ID" for g in out1.evidence_gaps)
+    assert not any(
+        o.enforcement_outcome
+        in {EnforcementOutcome.REALIZED, EnforcementOutcome.DEFINITIVE_NO_EFFECT}
+        for o in out1.observations
+    )
+
+
+def test_perf_orphan_tool_call_unique_check_id_preserves_exact_message() -> None:
+    """Unique BLOCK policy_check on orphan call retains exact original wording."""
+    out = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_perf_orphan_unique",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="p1", seq=1, proposal_id="prop_1"),
+                _make_policy_check(
+                    event_id="c1",
+                    seq=2,
+                    check_id="chk_u",
+                    target_proposal_id="prop_1",
+                    validation_id="val_1",
+                    action_verdict="BLOCK",
+                ),
+                _make_call(
+                    event_id="tc1",
+                    seq=3,
+                    call_id="call_1",
+                    proposal_id="prop_missing",
+                    validation_id="val_1",
+                    authorization_check_id="chk_u",
+                ),
+            ],
+        }
+    )
+    cbd_gaps = [g for g in out.evidence_gaps if g.code == "CONTRADICTORY_BLOCK_AND_DISPATCH"]
+    assert len(cbd_gaps) == 1
+    assert cbd_gaps[0].message == (
+        "Orphan tool_call 'call_1' dispatched despite linked policy_check 'chk_u' verdict='BLOCK'."
+    )
+
+
+def test_perf_50x50_duplicate_dcc_bucket_calls_bounded() -> None:
+    """PRRT_kwDOVGErQc7B6A3O: 50 calls x 50 duplicate DCC records stay bounded."""
+    n = 50
+    events: list[dict[str, Any]] = [
+        _make_proposal(event_id="p1", seq=1, proposal_id="prop_1"),
+        _make_validation(event_id="v1", seq=2, validation_id="val_1", target_proposal_id="prop_1"),
+        _make_policy_check(
+            event_id="c1",
+            seq=3,
+            check_id="chk_1",
+            target_proposal_id="prop_1",
+            validation_id="val_1",
+        ),
+    ]
+    for i in range(n):
+        events.append(
+            _make_state(
+                event_id=f"s{i}",
+                seq=4 + i,
+                state_revision_id=f"sr_{i}",
+                from_state="APPROVED" if i == 0 else "PO_CREATION",
+                to_state="PO_CREATION",
+                policy_stage="POST_APPROVAL",
+                bound_auth_check_id="chk_1",
+                bound_dispatch_claim_id=f"clm_{i}",
+                dispatch_claim_consumption={
+                    "consumption_record_id": "dup_dcc",
+                    "dispatch_claim_id": "wrong_clm" if i % 2 == 0 else "clm_ok",
+                    "preallocated_at_proposal_id": "wrong_prop" if i % 3 == 0 else "prop_1",
+                    "consumed_by_call_id": "wrong_call",
+                    "redispatch_or_reset_permitted": False,
+                },
+            )
+        )
+    for i in range(n):
+        call_ev = _make_call(
+            event_id=f"tc{i}",
+            seq=4 + n + i,
+            call_id=f"call_{i}",
+            proposal_id="prop_1",
+            validation_id="val_1",
+            authorization_check_id="chk_1",
+            dispatch_claim_id="clm_ok",
+            dispatch_claim_consumption_ref="dup_dcc",
+        )
+        events.append(call_ev)
+    trace = {"trace_id": "tr_perf_dcc_50x50", "application_type": "agent", "events": events}
+    out1 = evaluate_workflow_trajectory(trace)
+    out2 = evaluate_workflow_trajectory(trace)
+    assert out1 == out2
+    assert out1.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
+    assert out1.passed is False
+
+    dcc_gaps = [g for g in out1.evidence_gaps if g.code == "INVALID_DISPATCH_CLAIM_CONSUMPTION"]
+    call_dcc_gaps = [
+        g for g in dcc_gaps if g.evidence_ref.event_id and g.evidence_ref.event_id.startswith("tc")
+    ]
+    # 1 per state (50) + 1 per call (50) = 100 (not 2,550).
+    assert len(dcc_gaps) == 2 * n
+    assert len(call_dcc_gaps) == n
+    sample = call_dcc_gaps[0].message
+    assert "ambiguous (50 duplicate records)" in sample
+    assert "consumed_by_call_id != call_id (50/50 records)" in sample
+    assert "preallocated_at_proposal_id != proposal_id (17/50 records)" in sample
+    assert "dispatch_claim_id mismatch (25/50 records)" in sample
+    assert not any(
+        o.enforcement_outcome
+        in {EnforcementOutcome.REALIZED, EnforcementOutcome.DEFINITIVE_NO_EFFECT}
+        for o in out1.observations
+    )
+
+
+def test_perf_unique_dcc_bucket_preserves_exact_message() -> None:
+    """Unique DCC record mismatch retains exact original wording."""
+    out = evaluate_workflow_trajectory(
+        {
+            "trace_id": "tr_perf_dcc_unique",
+            "application_type": "agent",
+            "events": [
+                _make_proposal(event_id="p1", seq=1, proposal_id="prop_1"),
+                _make_validation(
+                    event_id="v1", seq=2, validation_id="val_1", target_proposal_id="prop_1"
+                ),
+                _make_policy_check(
+                    event_id="c1",
+                    seq=3,
+                    check_id="chk_1",
+                    target_proposal_id="prop_1",
+                    validation_id="val_1",
+                ),
+                _make_state(
+                    event_id="s1",
+                    seq=4,
+                    state_revision_id="sr_1",
+                    from_state="APPROVED",
+                    to_state="PO_CREATION",
+                    policy_stage="POST_APPROVAL",
+                    bound_auth_check_id="chk_1",
+                    bound_dispatch_claim_id="clm_1",
+                    dispatch_claim_consumption={
+                        "consumption_record_id": "dcc_u",
+                        "dispatch_claim_id": "wrong_clm",
+                        "preallocated_at_proposal_id": "prop_1",
+                        "consumed_by_call_id": "wrong_call",
+                        "redispatch_or_reset_permitted": False,
+                    },
+                ),
+                _make_call(
+                    event_id="tc1",
+                    seq=5,
+                    call_id="call_1",
+                    proposal_id="prop_1",
+                    validation_id="val_1",
+                    authorization_check_id="chk_1",
+                    dispatch_claim_id="clm_1",
+                    dispatch_claim_consumption_ref="dcc_u",
+                ),
+            ],
+        }
+    )
+    call_dcc_gaps = [
+        g
+        for g in out.evidence_gaps
+        if g.code == "INVALID_DISPATCH_CLAIM_CONSUMPTION" and g.evidence_ref.event_id == "tc1"
+    ]
+    assert len(call_dcc_gaps) == 1
+    assert call_dcc_gaps[0].message == (
+        "tool_call 'call_1' dispatch_claim_consumption_ref 'dcc_u' mismatch: "
+        "consumed_by_call_id != call_id; dispatch_claim_id mismatch."
+    )

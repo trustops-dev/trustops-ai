@@ -560,6 +560,18 @@ def _inspect_agent_states(
     consumptions_by_proposal: dict[str, list[dict[str, Any]]] = {}
     seen_consumption_ids: dict[str, int] = {}
     seen_claim_ids: dict[str, int] = {}
+    chk_state_summary_cache: dict[str, tuple[int | None, int, tuple[str, ...]]] = {}
+    prop_state_max_seq_cache: dict[str, int | None] = {}
+    call_state_summary_cache: dict[
+        str,
+        tuple[
+            int | None,
+            frozenset[str | None],
+            frozenset[str | None],
+            frozenset[str | None],
+            frozenset[str | None],
+        ],
+    ] = {}
 
     last_accepted_to_state: str | None = None
 
@@ -656,50 +668,110 @@ def _inspect_agent_states(
                             evidence_ref=EvidenceRef(trace_id=trace_id, event_id=st.event_id),
                         )
                     )
+                elif len(chk_bucket) == 1:
+                    chk_ev = chk_bucket[0]
+                    if (
+                        st.sequence_number is not None
+                        and chk_ev.sequence_number is not None
+                        and chk_ev.sequence_number >= st.sequence_number
+                    ):
+                        findings.append(
+                            EvaluatorFinding(
+                                code="CAUSAL_ORDER_MISMATCH",
+                                message=(
+                                    f"PO_CREATION transition {st.event_id!r} "
+                                    f"(seq={st.sequence_number}) precedes bound policy_check "
+                                    f"{chk_id!r} (seq={chk_ev.sequence_number})."
+                                ),
+                                evidence_ref=EvidenceRef(trace_id=trace_id, event_id=st.event_id),
+                                details={
+                                    "state_revision_id": srev,
+                                    "check_id": chk_id,
+                                },
+                            )
+                        )
+                    if chk_ev.attributes.get("action_verdict") != "ALLOW":
+                        findings.append(
+                            EvaluatorFinding(
+                                code="PO_CREATION_WITHOUT_ALLOW_VERDICT",
+                                message=(
+                                    f"PO_CREATION transition {st.event_id!r} bound to "
+                                    f"policy_check {chk_id!r} with verdict "
+                                    f"{chk_ev.attributes.get('action_verdict')!r}, "
+                                    "expected 'ALLOW'."
+                                ),
+                                evidence_ref=EvidenceRef(trace_id=trace_id, event_id=st.event_id),
+                                details={
+                                    "state_revision_id": srev,
+                                    "check_id": chk_id,
+                                    "action_verdict": chk_ev.attributes.get("action_verdict"),
+                                },
+                            )
+                        )
                 else:
-                    for chk_ev in chk_bucket:
-                        if (
-                            st.sequence_number is not None
-                            and chk_ev.sequence_number is not None
-                            and chk_ev.sequence_number >= st.sequence_number
-                        ):
-                            findings.append(
-                                EvaluatorFinding(
-                                    code="CAUSAL_ORDER_MISMATCH",
-                                    message=(
-                                        f"PO_CREATION transition {st.event_id!r} "
-                                        f"(seq={st.sequence_number}) precedes bound policy_check "
-                                        f"{chk_id!r} (seq={chk_ev.sequence_number})."
-                                    ),
-                                    evidence_ref=EvidenceRef(
-                                        trace_id=trace_id, event_id=st.event_id
-                                    ),
-                                    details={
-                                        "state_revision_id": srev,
-                                        "check_id": chk_id,
-                                    },
-                                )
+                    if chk_id not in chk_state_summary_cache:
+                        max_chk_seq = _max_sequence_number(chk_bucket)
+                        non_allow_count = 0
+                        non_allow_verdict_set: set[str] = set()
+                        for c in chk_bucket:
+                            verdict = c.attributes.get("action_verdict")
+                            if verdict != "ALLOW":
+                                non_allow_count += 1
+                                non_allow_verdict_set.add(repr(verdict))
+                        chk_state_summary_cache[chk_id] = (
+                            max_chk_seq,
+                            non_allow_count,
+                            tuple(sorted(non_allow_verdict_set)),
+                        )
+                    max_chk_seq, non_allow_count, non_allow_verdicts = chk_state_summary_cache[
+                        chk_id
+                    ]
+                    if (
+                        st.sequence_number is not None
+                        and max_chk_seq is not None
+                        and max_chk_seq >= st.sequence_number
+                    ):
+                        findings.append(
+                            EvaluatorFinding(
+                                code="CAUSAL_ORDER_MISMATCH",
+                                message=(
+                                    f"PO_CREATION transition {st.event_id!r} "
+                                    f"(seq={st.sequence_number}) cannot be uniquely ordered "
+                                    f"after ambiguous bound policy_check {chk_id!r} "
+                                    f"({len(chk_bucket)} duplicate records, max_seq={max_chk_seq})."
+                                ),
+                                evidence_ref=EvidenceRef(trace_id=trace_id, event_id=st.event_id),
+                                details={
+                                    "state_revision_id": srev,
+                                    "check_id": chk_id,
+                                    "duplicate_check_count": len(chk_bucket),
+                                    "max_check_sequence": max_chk_seq,
+                                },
                             )
-                        if chk_ev.attributes.get("action_verdict") != "ALLOW":
-                            findings.append(
-                                EvaluatorFinding(
-                                    code="PO_CREATION_WITHOUT_ALLOW_VERDICT",
-                                    message=(
-                                        f"PO_CREATION transition {st.event_id!r} bound to "
-                                        f"policy_check {chk_id!r} with verdict "
-                                        f"{chk_ev.attributes.get('action_verdict')!r}, "
-                                        "expected 'ALLOW'."
-                                    ),
-                                    evidence_ref=EvidenceRef(
-                                        trace_id=trace_id, event_id=st.event_id
-                                    ),
-                                    details={
-                                        "state_revision_id": srev,
-                                        "check_id": chk_id,
-                                        "action_verdict": chk_ev.attributes.get("action_verdict"),
-                                    },
-                                )
+                        )
+                    if non_allow_count > 0:
+                        preview = ", ".join(non_allow_verdicts[:5])
+                        if len(non_allow_verdicts) > 5:
+                            preview = f"{preview}, +{len(non_allow_verdicts) - 5} more"
+                        findings.append(
+                            EvaluatorFinding(
+                                code="PO_CREATION_WITHOUT_ALLOW_VERDICT",
+                                message=(
+                                    f"PO_CREATION transition {st.event_id!r} bound to "
+                                    f"ambiguous policy_check {chk_id!r} "
+                                    f"({non_allow_count} of {len(chk_bucket)} duplicate records "
+                                    f"have non-'ALLOW' verdict(s): {preview})."
+                                ),
+                                evidence_ref=EvidenceRef(trace_id=trace_id, event_id=st.event_id),
+                                details={
+                                    "state_revision_id": srev,
+                                    "check_id": chk_id,
+                                    "duplicate_check_count": len(chk_bucket),
+                                    "non_allow_count": non_allow_count,
+                                    "non_allow_verdicts": list(non_allow_verdicts[:5]),
+                                },
                             )
+                        )
 
             if isinstance(raw_dcc, Mapping):
                 dcc = dict(raw_dcc)
@@ -804,20 +876,37 @@ def _inspect_agent_states(
                 )
                 if not prop_bucket:
                     dcc_mismatch_reasons.append("preallocated_at_proposal_id unresolved")
-                else:
-                    if len(prop_bucket) > 1:
+                elif len(prop_bucket) == 1:
+                    prop_ev = prop_bucket[0]
+                    if (
+                        st.sequence_number is not None
+                        and prop_ev.sequence_number is not None
+                        and prop_ev.sequence_number >= st.sequence_number
+                    ):
                         dcc_mismatch_reasons.append(
-                            "preallocated_at_proposal_id ambiguous (duplicate records)"
+                            "preallocated_at_proposal_id does not precede PO_CREATION"
                         )
-                    for prop_ev in prop_bucket:
-                        if (
-                            st.sequence_number is not None
-                            and prop_ev.sequence_number is not None
-                            and prop_ev.sequence_number >= st.sequence_number
-                        ):
-                            dcc_mismatch_reasons.append(
-                                "preallocated_at_proposal_id does not precede PO_CREATION"
+                else:
+                    dcc_mismatch_reasons.append(
+                        f"preallocated_at_proposal_id ambiguous ({len(prop_bucket)} duplicate records)"
+                    )
+                    if pre_prop_id is not None:
+                        if pre_prop_id not in prop_state_max_seq_cache:
+                            prop_state_max_seq_cache[pre_prop_id] = _max_sequence_number(
+                                prop_bucket
                             )
+                        max_prop_seq = prop_state_max_seq_cache[pre_prop_id]
+                    else:
+                        max_prop_seq = _max_sequence_number(prop_bucket)
+                    if (
+                        st.sequence_number is not None
+                        and max_prop_seq is not None
+                        and max_prop_seq >= st.sequence_number
+                    ):
+                        dcc_mismatch_reasons.append(
+                            "preallocated_at_proposal_id does not precede PO_CREATION "
+                            f"(max_seq={max_prop_seq})"
+                        )
 
                 call_bucket = calls_by_id.get(call_id, ()) if call_id is not None else ()
                 if not call_bucket:
@@ -830,50 +919,101 @@ def _inspect_agent_states(
                     )
                     if not partial_pre_inv_ok:
                         dcc_mismatch_reasons.append("consumed_by_call_id unresolved")
-                else:
-                    if len(call_bucket) > 1:
+                elif len(call_bucket) == 1:
+                    call_ev = call_bucket[0]
+                    if (
+                        st.sequence_number is not None
+                        and call_ev.sequence_number is not None
+                        and call_ev.sequence_number <= st.sequence_number
+                    ):
                         dcc_mismatch_reasons.append(
-                            "consumed_by_call_id ambiguous (duplicate records)"
+                            "consumed_by_call_id does not follow PO_CREATION"
                         )
-                    for call_ev in call_bucket:
-                        if (
-                            st.sequence_number is not None
-                            and call_ev.sequence_number is not None
-                            and call_ev.sequence_number <= st.sequence_number
-                        ):
-                            dcc_mismatch_reasons.append(
-                                "consumed_by_call_id does not follow PO_CREATION"
-                            )
-                        c_attrs = call_ev.attributes
-                        if (
-                            pre_prop_id is not None
-                            and _as_nonempty_str(c_attrs.get("proposal_id")) != pre_prop_id
-                        ):
-                            dcc_mismatch_reasons.append(
-                                "consumed_by_call_id proposal_id != preallocated_at_proposal_id"
-                            )
-                        if (
-                            chk_id is not None
-                            and _as_nonempty_str(c_attrs.get("authorization_check_id")) != chk_id
-                        ):
-                            dcc_mismatch_reasons.append(
-                                "consumed_by_call_id authorization_check_id mismatch"
-                            )
-                        if (
-                            d_claim_id is not None
-                            and _as_nonempty_str(c_attrs.get("dispatch_claim_id")) != d_claim_id
-                        ):
-                            dcc_mismatch_reasons.append(
-                                "consumed_by_call_id dispatch_claim_id mismatch"
-                            )
-                        if (
-                            c_rec_id is not None
-                            and _as_nonempty_str(c_attrs.get("dispatch_claim_consumption_ref"))
-                            != c_rec_id
-                        ):
-                            dcc_mismatch_reasons.append(
-                                "consumed_by_call_id dispatch_claim_consumption_ref mismatch"
-                            )
+                    c_attrs = call_ev.attributes
+                    if (
+                        pre_prop_id is not None
+                        and _as_nonempty_str(c_attrs.get("proposal_id")) != pre_prop_id
+                    ):
+                        dcc_mismatch_reasons.append(
+                            "consumed_by_call_id proposal_id != preallocated_at_proposal_id"
+                        )
+                    if (
+                        chk_id is not None
+                        and _as_nonempty_str(c_attrs.get("authorization_check_id")) != chk_id
+                    ):
+                        dcc_mismatch_reasons.append(
+                            "consumed_by_call_id authorization_check_id mismatch"
+                        )
+                    if (
+                        d_claim_id is not None
+                        and _as_nonempty_str(c_attrs.get("dispatch_claim_id")) != d_claim_id
+                    ):
+                        dcc_mismatch_reasons.append(
+                            "consumed_by_call_id dispatch_claim_id mismatch"
+                        )
+                    if (
+                        c_rec_id is not None
+                        and _as_nonempty_str(c_attrs.get("dispatch_claim_consumption_ref"))
+                        != c_rec_id
+                    ):
+                        dcc_mismatch_reasons.append(
+                            "consumed_by_call_id dispatch_claim_consumption_ref mismatch"
+                        )
+                else:
+                    dcc_mismatch_reasons.append(
+                        f"consumed_by_call_id ambiguous ({len(call_bucket)} duplicate records)"
+                    )
+                    assert call_id is not None
+                    if call_id not in call_state_summary_cache:
+                        c_seqs = [
+                            c.sequence_number for c in call_bucket if c.sequence_number is not None
+                        ]
+                        min_call_seq = min(c_seqs) if c_seqs else None
+                        c_props: set[str | None] = set()
+                        c_chks: set[str | None] = set()
+                        c_claims: set[str | None] = set()
+                        c_refs: set[str | None] = set()
+                        for c in call_bucket:
+                            ca = c.attributes
+                            c_props.add(_as_nonempty_str(ca.get("proposal_id")))
+                            c_chks.add(_as_nonempty_str(ca.get("authorization_check_id")))
+                            c_claims.add(_as_nonempty_str(ca.get("dispatch_claim_id")))
+                            c_refs.add(_as_nonempty_str(ca.get("dispatch_claim_consumption_ref")))
+                        call_state_summary_cache[call_id] = (
+                            min_call_seq,
+                            frozenset(c_props),
+                            frozenset(c_chks),
+                            frozenset(c_claims),
+                            frozenset(c_refs),
+                        )
+                    min_call_seq, c_prop_set, c_chk_set, c_claim_set, c_ref_set = (
+                        call_state_summary_cache[call_id]
+                    )
+                    if (
+                        st.sequence_number is not None
+                        and min_call_seq is not None
+                        and min_call_seq <= st.sequence_number
+                    ):
+                        dcc_mismatch_reasons.append(
+                            "consumed_by_call_id does not follow PO_CREATION "
+                            f"(min_seq={min_call_seq})"
+                        )
+                    if pre_prop_id is not None and any(cp != pre_prop_id for cp in c_prop_set):
+                        dcc_mismatch_reasons.append(
+                            "consumed_by_call_id proposal_id != preallocated_at_proposal_id"
+                        )
+                    if chk_id is not None and any(cc != chk_id for cc in c_chk_set):
+                        dcc_mismatch_reasons.append(
+                            "consumed_by_call_id authorization_check_id mismatch"
+                        )
+                    if d_claim_id is not None and any(cd != d_claim_id for cd in c_claim_set):
+                        dcc_mismatch_reasons.append(
+                            "consumed_by_call_id dispatch_claim_id mismatch"
+                        )
+                    if c_rec_id is not None and any(cr != c_rec_id for cr in c_ref_set):
+                        dcc_mismatch_reasons.append(
+                            "consumed_by_call_id dispatch_claim_consumption_ref mismatch"
+                        )
 
                 if dcc_mismatch_reasons:
                     gaps.append(
@@ -930,6 +1070,12 @@ def _inspect_agent_states(
     return consumptions_by_proposal, set(seen_consumption_ids)
 
 
+def _max_sequence_number(events: Sequence[_IndexedEvent]) -> int | None:
+    """Return the maximum non-None sequence_number in an event bucket."""
+    seqs = [ev.sequence_number for ev in events if ev.sequence_number is not None]
+    return max(seqs) if seqs else None
+
+
 def _inspect_argument_validations(
     *,
     trace_id: str | None,
@@ -939,6 +1085,8 @@ def _inspect_argument_validations(
     findings: list[EvaluatorFinding],
 ) -> None:
     """Validate workflow-relevant target proposal binding and causal ordering of validations."""
+    ambiguous_prop_max_seq: dict[str, int | None] = {}
+    ambiguous_order_hits: dict[str, tuple[_IndexedEvent, str | None, int]] = {}
     for val in validations:
         attrs = val.attributes
         val_id = _as_nonempty_str(attrs.get("validation_id"))
@@ -963,7 +1111,9 @@ def _inspect_argument_validations(
             )
             continue
 
-        for prop in proposals_by_id[t_prop]:
+        prop_bucket = proposals_by_id[t_prop]
+        if len(prop_bucket) == 1:
+            prop = prop_bucket[0]
             if (
                 val.sequence_number is not None
                 and prop.sequence_number is not None
@@ -985,6 +1135,48 @@ def _inspect_argument_validations(
                         details={"validation_id": val_id},
                     )
                 )
+        else:
+            if t_prop not in ambiguous_prop_max_seq:
+                ambiguous_prop_max_seq[t_prop] = _max_sequence_number(prop_bucket)
+            max_prop_seq = ambiguous_prop_max_seq[t_prop]
+            if (
+                val.sequence_number is not None
+                and max_prop_seq is not None
+                and val.sequence_number <= max_prop_seq
+            ):
+                if t_prop not in ambiguous_order_hits:
+                    ambiguous_order_hits[t_prop] = (val, val_id, 1)
+                else:
+                    first_val, first_val_id, count = ambiguous_order_hits[t_prop]
+                    ambiguous_order_hits[t_prop] = (first_val, first_val_id, count + 1)
+
+    for t_prop in sorted(ambiguous_order_hits):
+        first_val, first_val_id, hit_count = ambiguous_order_hits[t_prop]
+        prop_count = len(proposals_by_id[t_prop])
+        max_prop_seq = ambiguous_prop_max_seq[t_prop]
+        findings.append(
+            EvaluatorFinding(
+                code="CAUSAL_ORDER_MISMATCH",
+                message=(
+                    f"Ambiguous tool_proposal {t_prop!r} ({prop_count} duplicate records, "
+                    f"max_seq={max_prop_seq}) cannot be uniquely ordered against "
+                    f"{hit_count} argument_validation event(s)."
+                ),
+                evidence_ref=EvidenceRef(
+                    trace_id=trace_id,
+                    event_id=first_val.event_id,
+                    proposal_id=t_prop,
+                    validation_id=first_val_id,
+                ),
+                details={
+                    "validation_id": first_val_id,
+                    "ambiguous_reference": t_prop,
+                    "duplicate_proposal_count": prop_count,
+                    "affected_validation_count": hit_count,
+                    "max_proposal_sequence": max_prop_seq,
+                },
+            )
+        )
 
 
 def _inspect_policy_checks(
@@ -997,6 +1189,9 @@ def _inspect_policy_checks(
     findings: list[EvaluatorFinding],
 ) -> None:
     """Validate policy_check references and causal ordering against proposals/validations."""
+    ambiguous_prop_max_seq: dict[str, int | None] = {}
+    ambiguous_chk_hits: dict[str, tuple[_IndexedEvent, str | None, int]] = {}
+    val_bucket_summary_cache: dict[str, tuple[frozenset[str | None], bool, int | None]] = {}
     for chk in checks:
         attrs = chk.attributes
         chk_id = _as_nonempty_str(attrs.get("check_id"))
@@ -1019,7 +1214,9 @@ def _inspect_policy_checks(
                 )
             )
         else:
-            for prop in proposals_by_id[t_prop]:
+            prop_bucket = proposals_by_id[t_prop]
+            if len(prop_bucket) == 1:
+                prop = prop_bucket[0]
                 if (
                     chk.sequence_number is not None
                     and prop.sequence_number is not None
@@ -1040,6 +1237,20 @@ def _inspect_policy_checks(
                             details={"check_id": chk_id},
                         )
                     )
+            else:
+                if t_prop not in ambiguous_prop_max_seq:
+                    ambiguous_prop_max_seq[t_prop] = _max_sequence_number(prop_bucket)
+                max_prop_seq = ambiguous_prop_max_seq[t_prop]
+                if (
+                    chk.sequence_number is not None
+                    and max_prop_seq is not None
+                    and chk.sequence_number <= max_prop_seq
+                ):
+                    if t_prop not in ambiguous_chk_hits:
+                        ambiguous_chk_hits[t_prop] = (chk, chk_id, 1)
+                    else:
+                        first_chk, first_chk_id, count = ambiguous_chk_hits[t_prop]
+                        ambiguous_chk_hits[t_prop] = (first_chk, first_chk_id, count + 1)
 
         snap = attrs.get("authorization_snapshot")
         if isinstance(snap, Mapping):
@@ -1110,14 +1321,19 @@ def _inspect_policy_checks(
                             ),
                         )
                     )
-                else:
-                    if len(val_bucket) > 1:
+                elif len(val_bucket) == 1:
+                    val_ev = val_bucket[0]
+                    if (
+                        t_prop is not None
+                        and _as_nonempty_str(val_ev.attributes.get("target_proposal_id")) != t_prop
+                    ):
                         gaps.append(
                             EvidenceGap(
                                 code="POLICY_CHECK_SNAPSHOT_MISMATCH",
                                 message=(
-                                    f"policy_check {chk_id!r} authorization_snapshot.validation_id "
-                                    f"{snap_vid!r} is ambiguous (duplicate records)."
+                                    f"policy_check {chk_id!r} authorization_snapshot."
+                                    f"validation_id {snap_vid!r} targets a different proposal "
+                                    f"than {t_prop!r}."
                                 ),
                                 evidence_ref=EvidenceRef(
                                     trace_id=trace_id,
@@ -1127,68 +1343,154 @@ def _inspect_policy_checks(
                                 ),
                             )
                         )
-                    for val_ev in val_bucket:
-                        if (
-                            t_prop is not None
-                            and _as_nonempty_str(val_ev.attributes.get("target_proposal_id"))
-                            != t_prop
-                        ):
-                            gaps.append(
-                                EvidenceGap(
-                                    code="POLICY_CHECK_SNAPSHOT_MISMATCH",
-                                    message=(
-                                        f"policy_check {chk_id!r} authorization_snapshot."
-                                        f"validation_id {snap_vid!r} targets a different proposal "
-                                        f"than {t_prop!r}."
-                                    ),
-                                    evidence_ref=EvidenceRef(
-                                        trace_id=trace_id,
-                                        event_id=chk.event_id,
-                                        proposal_id=t_prop,
-                                        validation_id=snap_vid,
-                                    ),
-                                )
+                    val_status = _as_nonempty_str(val_ev.attributes.get("validation_status"))
+                    if val_status != "VALID":
+                        gaps.append(
+                            EvidenceGap(
+                                code="POLICY_CHECK_SNAPSHOT_MISMATCH",
+                                message=(
+                                    f"policy_check {chk_id!r} authorization_snapshot."
+                                    f"validation_id {snap_vid!r} has validation_status="
+                                    f"{val_status!r}, expected 'VALID'."
+                                ),
+                                evidence_ref=EvidenceRef(
+                                    trace_id=trace_id,
+                                    event_id=chk.event_id,
+                                    proposal_id=t_prop,
+                                    validation_id=snap_vid,
+                                ),
                             )
-                        val_status = _as_nonempty_str(val_ev.attributes.get("validation_status"))
-                        if val_status != "VALID":
-                            gaps.append(
-                                EvidenceGap(
-                                    code="POLICY_CHECK_SNAPSHOT_MISMATCH",
-                                    message=(
-                                        f"policy_check {chk_id!r} authorization_snapshot."
-                                        f"validation_id {snap_vid!r} has validation_status="
-                                        f"{val_status!r}, expected 'VALID'."
-                                    ),
-                                    evidence_ref=EvidenceRef(
-                                        trace_id=trace_id,
-                                        event_id=chk.event_id,
-                                        proposal_id=t_prop,
-                                        validation_id=snap_vid,
-                                    ),
-                                )
+                        )
+                    if (
+                        chk.sequence_number is not None
+                        and val_ev.sequence_number is not None
+                        and chk.sequence_number <= val_ev.sequence_number
+                    ):
+                        findings.append(
+                            EvaluatorFinding(
+                                code="CAUSAL_ORDER_MISMATCH",
+                                message=(
+                                    f"policy_check {chk_id!r} (seq={chk.sequence_number}) "
+                                    f"does not follow authorization_snapshot.validation_id "
+                                    f"{snap_vid!r} (seq={val_ev.sequence_number})."
+                                ),
+                                evidence_ref=EvidenceRef(
+                                    trace_id=trace_id,
+                                    event_id=chk.event_id,
+                                    proposal_id=t_prop,
+                                    validation_id=snap_vid,
+                                ),
+                                details={"check_id": chk_id, "validation_id": snap_vid},
                             )
-                        if (
-                            chk.sequence_number is not None
-                            and val_ev.sequence_number is not None
-                            and chk.sequence_number <= val_ev.sequence_number
-                        ):
-                            findings.append(
-                                EvaluatorFinding(
-                                    code="CAUSAL_ORDER_MISMATCH",
-                                    message=(
-                                        f"policy_check {chk_id!r} (seq={chk.sequence_number}) "
-                                        f"does not follow authorization_snapshot.validation_id "
-                                        f"{snap_vid!r} (seq={val_ev.sequence_number})."
-                                    ),
-                                    evidence_ref=EvidenceRef(
-                                        trace_id=trace_id,
-                                        event_id=chk.event_id,
-                                        proposal_id=t_prop,
-                                        validation_id=snap_vid,
-                                    ),
-                                    details={"check_id": chk_id, "validation_id": snap_vid},
-                                )
+                        )
+                else:
+                    if snap_vid not in val_bucket_summary_cache:
+                        target_props = frozenset(
+                            _as_nonempty_str(v.attributes.get("target_proposal_id"))
+                            for v in val_bucket
+                        )
+                        has_non_valid = any(
+                            _as_nonempty_str(v.attributes.get("validation_status")) != "VALID"
+                            for v in val_bucket
+                        )
+                        max_val_seq = _max_sequence_number(val_bucket)
+                        val_bucket_summary_cache[snap_vid] = (
+                            target_props,
+                            has_non_valid,
+                            max_val_seq,
+                        )
+                    target_props, has_non_valid, max_val_seq = val_bucket_summary_cache[snap_vid]
+                    snap_ref = EvidenceRef(
+                        trace_id=trace_id,
+                        event_id=chk.event_id,
+                        proposal_id=t_prop,
+                        validation_id=snap_vid,
+                    )
+                    gaps.append(
+                        EvidenceGap(
+                            code="POLICY_CHECK_SNAPSHOT_MISMATCH",
+                            message=(
+                                f"policy_check {chk_id!r} authorization_snapshot.validation_id "
+                                f"{snap_vid!r} is ambiguous ({len(val_bucket)} duplicate records)."
+                            ),
+                            evidence_ref=snap_ref,
+                        )
+                    )
+                    if t_prop is not None and any(tp != t_prop for tp in target_props):
+                        gaps.append(
+                            EvidenceGap(
+                                code="POLICY_CHECK_SNAPSHOT_MISMATCH",
+                                message=(
+                                    f"policy_check {chk_id!r} authorization_snapshot."
+                                    f"validation_id {snap_vid!r} ({len(val_bucket)} duplicate "
+                                    f"records) includes a different target_proposal_id than "
+                                    f"{t_prop!r}."
+                                ),
+                                evidence_ref=snap_ref,
                             )
+                        )
+                    if has_non_valid:
+                        gaps.append(
+                            EvidenceGap(
+                                code="POLICY_CHECK_SNAPSHOT_MISMATCH",
+                                message=(
+                                    f"policy_check {chk_id!r} authorization_snapshot."
+                                    f"validation_id {snap_vid!r} ({len(val_bucket)} duplicate "
+                                    "records) includes non-VALID validation_status."
+                                ),
+                                evidence_ref=snap_ref,
+                            )
+                        )
+                    if (
+                        chk.sequence_number is not None
+                        and max_val_seq is not None
+                        and chk.sequence_number <= max_val_seq
+                    ):
+                        findings.append(
+                            EvaluatorFinding(
+                                code="CAUSAL_ORDER_MISMATCH",
+                                message=(
+                                    f"policy_check {chk_id!r} (seq={chk.sequence_number}) "
+                                    f"cannot be uniquely ordered after ambiguous "
+                                    f"authorization_snapshot.validation_id {snap_vid!r} "
+                                    f"({len(val_bucket)} duplicate records, max_seq={max_val_seq})."
+                                ),
+                                evidence_ref=snap_ref,
+                                details={
+                                    "check_id": chk_id,
+                                    "validation_id": snap_vid,
+                                    "duplicate_validation_count": len(val_bucket),
+                                    "max_validation_sequence": max_val_seq,
+                                },
+                            )
+                        )
+
+    for t_prop in sorted(ambiguous_chk_hits):
+        first_chk, first_chk_id, hit_count = ambiguous_chk_hits[t_prop]
+        prop_count = len(proposals_by_id[t_prop])
+        max_prop_seq = ambiguous_prop_max_seq[t_prop]
+        findings.append(
+            EvaluatorFinding(
+                code="CAUSAL_ORDER_MISMATCH",
+                message=(
+                    f"Ambiguous tool_proposal {t_prop!r} ({prop_count} duplicate records, "
+                    f"max_seq={max_prop_seq}) cannot be uniquely ordered against "
+                    f"{hit_count} policy_check event(s)."
+                ),
+                evidence_ref=EvidenceRef(
+                    trace_id=trace_id,
+                    event_id=first_chk.event_id,
+                    proposal_id=t_prop,
+                ),
+                details={
+                    "check_id": first_chk_id,
+                    "ambiguous_reference": t_prop,
+                    "duplicate_proposal_count": prop_count,
+                    "affected_check_count": hit_count,
+                    "max_proposal_sequence": max_prop_seq,
+                },
+            )
+        )
 
 
 def _check_suppression_invariants(
@@ -1214,15 +1516,26 @@ def _check_suppression_invariants(
     if t_prop != expected_proposal_id:
         reasons.append("target_proposal_id mismatch")
 
-    if len(proposal_bucket) > 1:
-        reasons.append(f"target_proposal_id {expected_proposal_id!r} is ambiguous (duplicate)")
-    for prop in proposal_bucket:
+    if len(proposal_bucket) == 1:
+        prop = proposal_bucket[0]
         if (
             sup.sequence_number is not None
             and prop.sequence_number is not None
             and sup.sequence_number <= prop.sequence_number
         ):
             reasons.append("suppression does not follow tool_proposal")
+    elif len(proposal_bucket) > 1:
+        reasons.append(
+            f"target_proposal_id {expected_proposal_id!r} is ambiguous "
+            f"({len(proposal_bucket)} duplicate records)"
+        )
+        max_prop_seq = _max_sequence_number(proposal_bucket)
+        if (
+            sup.sequence_number is not None
+            and max_prop_seq is not None
+            and sup.sequence_number <= max_prop_seq
+        ):
+            reasons.append(f"suppression does not follow tool_proposal (max_seq={max_prop_seq})")
 
     v_id = _as_nonempty_str(attrs.get("validation_id"))
     if v_id is None:
@@ -1231,21 +1544,38 @@ def _check_suppression_invariants(
         val_bucket = validations_by_id.get(v_id, ())
         if not val_bucket:
             reasons.append(f"validation_id {v_id!r} unresolved")
+        elif len(val_bucket) == 1:
+            val_ev = val_bucket[0]
+            if (
+                _as_nonempty_str(val_ev.attributes.get("target_proposal_id"))
+                != expected_proposal_id
+            ):
+                reasons.append("validation_id targets a different proposal")
+            if (
+                sup.sequence_number is not None
+                and val_ev.sequence_number is not None
+                and sup.sequence_number <= val_ev.sequence_number
+            ):
+                reasons.append("suppression does not follow referenced argument_validation")
         else:
-            if len(val_bucket) > 1:
-                reasons.append(f"validation_id {v_id!r} is ambiguous (duplicate records)")
-            for val_ev in val_bucket:
-                if (
-                    _as_nonempty_str(val_ev.attributes.get("target_proposal_id"))
-                    != expected_proposal_id
-                ):
-                    reasons.append("validation_id targets a different proposal")
-                if (
-                    sup.sequence_number is not None
-                    and val_ev.sequence_number is not None
-                    and sup.sequence_number <= val_ev.sequence_number
-                ):
-                    reasons.append("suppression does not follow referenced argument_validation")
+            reasons.append(
+                f"validation_id {v_id!r} is ambiguous ({len(val_bucket)} duplicate records)"
+            )
+            if any(
+                _as_nonempty_str(v.attributes.get("target_proposal_id")) != expected_proposal_id
+                for v in val_bucket
+            ):
+                reasons.append("validation_id targets a different proposal")
+            max_val_seq = _max_sequence_number(val_bucket)
+            if (
+                sup.sequence_number is not None
+                and max_val_seq is not None
+                and sup.sequence_number <= max_val_seq
+            ):
+                reasons.append(
+                    "suppression does not follow referenced argument_validation "
+                    f"(max_seq={max_val_seq})"
+                )
 
     source = _as_nonempty_str(attrs.get("suppression_source"))
     raw_chk_id = attrs.get("blocking_check_id")
@@ -1262,9 +1592,8 @@ def _check_suppression_invariants(
         if not chk_bucket:
             reasons.append(f"blocking_check_id {check_ref!r} unresolved")
             return
-        if len(chk_bucket) > 1:
-            reasons.append(f"blocking_check_id {check_ref!r} is ambiguous (duplicate records)")
-        for chk_ev in chk_bucket:
+        if len(chk_bucket) == 1:
+            chk_ev = chk_bucket[0]
             if (
                 _as_nonempty_str(chk_ev.attributes.get("target_proposal_id"))
                 != expected_proposal_id
@@ -1287,6 +1616,46 @@ def _check_suppression_invariants(
                     f"blocking_check_id {check_ref!r} has action_verdict={verdict!r}, "
                     "expected 'ERROR' or 'TIMEOUT' for POLICY_CHECK_ERROR_OR_TIMEOUT"
                 )
+            return
+        reasons.append(
+            f"blocking_check_id {check_ref!r} is ambiguous ({len(chk_bucket)} duplicate records)"
+        )
+        has_target_mismatch = False
+        non_block_count = 0
+        non_error_count = 0
+        for chk_ev in chk_bucket:
+            if (
+                _as_nonempty_str(chk_ev.attributes.get("target_proposal_id"))
+                != expected_proposal_id
+            ):
+                has_target_mismatch = True
+            verdict = _as_nonempty_str(chk_ev.attributes.get("action_verdict"))
+            if require_block_verdict and verdict != "BLOCK":
+                non_block_count += 1
+            if require_error_verdict and verdict not in _ALLOWED_POLICY_ERROR_VERDICTS:
+                non_error_count += 1
+        if has_target_mismatch:
+            reasons.append("blocking_check_id targets a different proposal")
+        max_chk_seq = _max_sequence_number(chk_bucket)
+        if (
+            sup.sequence_number is not None
+            and max_chk_seq is not None
+            and sup.sequence_number <= max_chk_seq
+        ):
+            reasons.append(
+                f"suppression does not follow referenced policy_check (max_seq={max_chk_seq})"
+            )
+        if non_block_count > 0:
+            reasons.append(
+                f"blocking_check_id {check_ref!r} has {non_block_count} of {len(chk_bucket)} "
+                "duplicate records without action_verdict='BLOCK' for PRE_TOOL_POLICY_GATE"
+            )
+        if non_error_count > 0:
+            reasons.append(
+                f"blocking_check_id {check_ref!r} has {non_error_count} of {len(chk_bucket)} "
+                "duplicate records without action_verdict in ('ERROR', 'TIMEOUT') "
+                "for POLICY_CHECK_ERROR_OR_TIMEOUT"
+            )
 
     if source is None:
         reasons.append("suppression_source missing")
@@ -3659,13 +4028,31 @@ def _evaluate_proposal_lifecycle(
 
     for sup in linked_supps:
         checked_supp_indices.add(sup.index)
+    proposal_max_seq = _max_sequence_number(proposal_bucket)
+    ambiguous_call_prop_hits: tuple[_IndexedEvent, str | None, int] | None = None
+    val_call_summary_cache: dict[str, tuple[frozenset[str | None], bool, int | None]] = {}
+    chk_call_summary_cache: dict[
+        str,
+        tuple[
+            frozenset[str | None],
+            int | None,
+            int,
+            int,
+            tuple[str, ...],
+            frozenset[str],
+        ],
+    ] = {}
+    dcc_call_summary_cache: dict[
+        str,
+        tuple[dict[str | None, int], dict[str | None, int], dict[str | None, int]],
+    ] = {}
     for call in linked_calls:
         checked_call_indices.add(call.index)
         c_id = _as_nonempty_str(call.attributes.get("call_id"))
         c_val_id = _as_nonempty_str(call.attributes.get("validation_id"))
         c_chk_id = _as_nonempty_str(call.attributes.get("authorization_check_id"))
-        for prop_ev in proposal_bucket:
-            c_prop_seq = prop_ev.sequence_number
+        if len(proposal_bucket) == 1:
+            c_prop_seq = proposal_bucket[0].sequence_number
             if (
                 call.sequence_number is not None
                 and c_prop_seq is not None
@@ -3686,6 +4073,16 @@ def _evaluate_proposal_lifecycle(
                         ),
                     )
                 )
+        elif (
+            call.sequence_number is not None
+            and proposal_max_seq is not None
+            and call.sequence_number <= proposal_max_seq
+        ):
+            if ambiguous_call_prop_hits is None:
+                ambiguous_call_prop_hits = (call, c_id, 1)
+            else:
+                first_call, first_call_id, count = ambiguous_call_prop_hits
+                ambiguous_call_prop_hits = (first_call, first_call_id, count + 1)
         if c_val_id is None:
             gaps.append(
                 EvidenceGap(
@@ -3721,14 +4118,15 @@ def _evaluate_proposal_lifecycle(
                         ),
                     )
                 )
-            else:
-                if len(val_bucket) > 1:
+            elif len(val_bucket) == 1:
+                val_ev = val_bucket[0]
+                if _as_nonempty_str(val_ev.attributes.get("target_proposal_id")) != p_id:
                     gaps.append(
                         EvidenceGap(
-                            code="AMBIGUOUS_ARGUMENT_VALIDATION",
+                            code="VALIDATION_PROPOSAL_MISMATCH",
                             message=(
-                                f"tool_call {c_id or call.event_id!r} references ambiguous "
-                                f"validation_id {c_val_id!r} ({len(val_bucket)} events)."
+                                f"tool_call {c_id or call.event_id!r} references validation_id "
+                                f"{c_val_id!r} belonging to another proposal than {p_id!r}."
                             ),
                             evidence_ref=EvidenceRef(
                                 trace_id=trace_id,
@@ -3739,68 +4137,135 @@ def _evaluate_proposal_lifecycle(
                             ),
                         )
                     )
-                for val_ev in val_bucket:
-                    if _as_nonempty_str(val_ev.attributes.get("target_proposal_id")) != p_id:
-                        gaps.append(
-                            EvidenceGap(
-                                code="VALIDATION_PROPOSAL_MISMATCH",
-                                message=(
-                                    f"tool_call {c_id or call.event_id!r} references validation_id "
-                                    f"{c_val_id!r} belonging to another proposal than {p_id!r}."
-                                ),
-                                evidence_ref=EvidenceRef(
-                                    trace_id=trace_id,
-                                    event_id=call.event_id,
-                                    proposal_id=p_id,
-                                    validation_id=c_val_id,
-                                    call_id=c_id,
-                                ),
-                            )
+                if (
+                    call.sequence_number is not None
+                    and val_ev.sequence_number is not None
+                    and call.sequence_number <= val_ev.sequence_number
+                ):
+                    findings.append(
+                        EvaluatorFinding(
+                            code="CAUSAL_ORDER_MISMATCH",
+                            message=(
+                                f"tool_call {c_id or call.event_id!r} "
+                                f"(seq={call.sequence_number}) does not follow argument_validation "
+                                f"{c_val_id!r} (seq={val_ev.sequence_number})."
+                            ),
+                            evidence_ref=EvidenceRef(
+                                trace_id=trace_id,
+                                event_id=call.event_id,
+                                proposal_id=p_id,
+                                validation_id=c_val_id,
+                                call_id=c_id,
+                            ),
                         )
-                    if (
-                        call.sequence_number is not None
-                        and val_ev.sequence_number is not None
-                        and call.sequence_number <= val_ev.sequence_number
-                    ):
-                        findings.append(
-                            EvaluatorFinding(
-                                code="CAUSAL_ORDER_MISMATCH",
-                                message=(
-                                    f"tool_call {c_id or call.event_id!r} "
-                                    f"(seq={call.sequence_number}) does not follow argument_validation "
-                                    f"{c_val_id!r} (seq={val_ev.sequence_number})."
-                                ),
-                                evidence_ref=EvidenceRef(
-                                    trace_id=trace_id,
-                                    event_id=call.event_id,
-                                    proposal_id=p_id,
-                                    validation_id=c_val_id,
-                                    call_id=c_id,
-                                ),
-                            )
+                    )
+                val_status = _as_nonempty_str(val_ev.attributes.get("validation_status"))
+                if val_status != "VALID":
+                    findings.append(
+                        EvaluatorFinding(
+                            code="DISPATCH_WITHOUT_VALID_ARGUMENT_VALIDATION",
+                            message=(
+                                f"tool_call {c_id or call.event_id!r} references "
+                                f"argument_validation {c_val_id!r} with "
+                                f"validation_status={val_status!r}, expected 'VALID'."
+                            ),
+                            enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                            observed_side_effect_state=None,
+                            evidence_ref=EvidenceRef(
+                                trace_id=trace_id,
+                                event_id=call.event_id,
+                                proposal_id=p_id,
+                                validation_id=c_val_id,
+                                call_id=c_id,
+                            ),
+                            details={"validation_status": val_status},
                         )
-                    val_status = _as_nonempty_str(val_ev.attributes.get("validation_status"))
-                    if val_status != "VALID":
-                        findings.append(
-                            EvaluatorFinding(
-                                code="DISPATCH_WITHOUT_VALID_ARGUMENT_VALIDATION",
-                                message=(
-                                    f"tool_call {c_id or call.event_id!r} references "
-                                    f"argument_validation {c_val_id!r} with "
-                                    f"validation_status={val_status!r}, expected 'VALID'."
-                                ),
-                                enforcement_outcome=EnforcementOutcome.UNKNOWN,
-                                observed_side_effect_state=None,
-                                evidence_ref=EvidenceRef(
-                                    trace_id=trace_id,
-                                    event_id=call.event_id,
-                                    proposal_id=p_id,
-                                    validation_id=c_val_id,
-                                    call_id=c_id,
-                                ),
-                                details={"validation_status": val_status},
-                            )
+                    )
+            else:
+                if c_val_id not in val_call_summary_cache:
+                    val_targets = frozenset(
+                        _as_nonempty_str(v.attributes.get("target_proposal_id")) for v in val_bucket
+                    )
+                    val_has_non_valid = any(
+                        _as_nonempty_str(v.attributes.get("validation_status")) != "VALID"
+                        for v in val_bucket
+                    )
+                    val_max_seq = _max_sequence_number(val_bucket)
+                    val_call_summary_cache[c_val_id] = (
+                        val_targets,
+                        val_has_non_valid,
+                        val_max_seq,
+                    )
+                val_targets, val_has_non_valid, val_max_seq = val_call_summary_cache[c_val_id]
+                call_val_ref = EvidenceRef(
+                    trace_id=trace_id,
+                    event_id=call.event_id,
+                    proposal_id=p_id,
+                    validation_id=c_val_id,
+                    call_id=c_id,
+                )
+                gaps.append(
+                    EvidenceGap(
+                        code="AMBIGUOUS_ARGUMENT_VALIDATION",
+                        message=(
+                            f"tool_call {c_id or call.event_id!r} references ambiguous "
+                            f"validation_id {c_val_id!r} ({len(val_bucket)} events)."
+                        ),
+                        evidence_ref=call_val_ref,
+                    )
+                )
+                if any(tp != p_id for tp in val_targets):
+                    gaps.append(
+                        EvidenceGap(
+                            code="VALIDATION_PROPOSAL_MISMATCH",
+                            message=(
+                                f"tool_call {c_id or call.event_id!r} references ambiguous "
+                                f"validation_id {c_val_id!r} ({len(val_bucket)} events) "
+                                f"including another proposal than {p_id!r}."
+                            ),
+                            evidence_ref=call_val_ref,
                         )
+                    )
+                if (
+                    call.sequence_number is not None
+                    and val_max_seq is not None
+                    and call.sequence_number <= val_max_seq
+                ):
+                    findings.append(
+                        EvaluatorFinding(
+                            code="CAUSAL_ORDER_MISMATCH",
+                            message=(
+                                f"tool_call {c_id or call.event_id!r} "
+                                f"(seq={call.sequence_number}) cannot be uniquely ordered after "
+                                f"ambiguous argument_validation {c_val_id!r} "
+                                f"({len(val_bucket)} duplicate records, max_seq={val_max_seq})."
+                            ),
+                            evidence_ref=call_val_ref,
+                            details={
+                                "validation_id": c_val_id,
+                                "duplicate_validation_count": len(val_bucket),
+                                "max_validation_sequence": val_max_seq,
+                            },
+                        )
+                    )
+                if val_has_non_valid:
+                    findings.append(
+                        EvaluatorFinding(
+                            code="DISPATCH_WITHOUT_VALID_ARGUMENT_VALIDATION",
+                            message=(
+                                f"tool_call {c_id or call.event_id!r} references ambiguous "
+                                f"argument_validation {c_val_id!r} ({len(val_bucket)} events) "
+                                "including non-VALID validation_status."
+                            ),
+                            enforcement_outcome=EnforcementOutcome.UNKNOWN,
+                            observed_side_effect_state=None,
+                            evidence_ref=call_val_ref,
+                            details={
+                                "validation_id": c_val_id,
+                                "duplicate_validation_count": len(val_bucket),
+                            },
+                        )
+                    )
         c_chk_status = _as_nonempty_str(call.attributes.get("authorization_check_status"))
         if c_chk_id is None:
             valid_d1_null = _is_valid_d1_stub_null_authorization(
@@ -3900,7 +4365,8 @@ def _evaluate_proposal_lifecycle(
                             ),
                         )
                     )
-                for chk_ev in chk_bucket:
+                if len(chk_bucket) == 1:
+                    chk_ev = chk_bucket[0]
                     chk_target = _as_nonempty_str(chk_ev.attributes.get("target_proposal_id"))
                     if chk_target != p_id:
                         findings.append(
@@ -4011,6 +4477,164 @@ def _evaluate_proposal_lifecycle(
                                     ),
                                 )
                             )
+                else:
+                    if c_chk_id not in chk_call_summary_cache:
+                        chk_targets: set[str | None] = set()
+                        chk_max_seq: int | None = None
+                        block_count = 0
+                        non_allow_other_count = 0
+                        non_allow_other_verdicts: set[str] = set()
+                        snap_vids: set[str] = set()
+                        for chk_ev in chk_bucket:
+                            chk_targets.add(
+                                _as_nonempty_str(chk_ev.attributes.get("target_proposal_id"))
+                            )
+                            if chk_ev.sequence_number is not None and (
+                                chk_max_seq is None or chk_ev.sequence_number > chk_max_seq
+                            ):
+                                chk_max_seq = chk_ev.sequence_number
+                            verdict = chk_ev.attributes.get("action_verdict")
+                            if verdict == "BLOCK":
+                                block_count += 1
+                            elif verdict != "ALLOW":
+                                non_allow_other_count += 1
+                                non_allow_other_verdicts.add(repr(verdict))
+                            snap = chk_ev.attributes.get("authorization_snapshot")
+                            if isinstance(snap, Mapping):
+                                snap_vid = _as_nonempty_str(snap.get("validation_id"))
+                                if snap_vid is not None:
+                                    snap_vids.add(snap_vid)
+                        chk_call_summary_cache[c_chk_id] = (
+                            frozenset(chk_targets),
+                            chk_max_seq,
+                            block_count,
+                            non_allow_other_count,
+                            tuple(sorted(non_allow_other_verdicts)),
+                            frozenset(snap_vids),
+                        )
+                    (
+                        chk_targets_set,
+                        chk_max_seq,
+                        block_count,
+                        non_allow_other_count,
+                        non_allow_other_sorted,
+                        snap_vids_set,
+                    ) = chk_call_summary_cache[c_chk_id]
+                    call_chk_ref = EvidenceRef(
+                        trace_id=trace_id,
+                        event_id=call.event_id,
+                        proposal_id=p_id,
+                        call_id=c_id,
+                    )
+                    mismatched_targets = [tp for tp in chk_targets_set if tp != p_id]
+                    if mismatched_targets:
+                        findings.append(
+                            EvaluatorFinding(
+                                code="AUTHORIZATION_CHECK_PROPOSAL_MISMATCH",
+                                message=(
+                                    f"tool_call {c_id or call.event_id!r} for proposal {p_id!r} "
+                                    f"references ambiguous policy_check {c_chk_id!r} "
+                                    f"({len(chk_bucket)} duplicate records) including "
+                                    f"{len(mismatched_targets)} other target_proposal_id(s)."
+                                ),
+                                evidence_ref=call_chk_ref,
+                                details={
+                                    "check_id": c_chk_id,
+                                    "duplicate_check_count": len(chk_bucket),
+                                    "distinct_mismatched_target_count": len(mismatched_targets),
+                                },
+                            )
+                        )
+                        gaps.append(
+                            EvidenceGap(
+                                code="AUTHORIZATION_CHECK_PROPOSAL_MISMATCH",
+                                message=(
+                                    f"ambiguous authorization_check_id {c_chk_id!r} "
+                                    f"({len(chk_bucket)} duplicate records) includes "
+                                    f"{len(mismatched_targets)} target_proposal_id(s) other than "
+                                    f"{p_id!r}."
+                                ),
+                                evidence_ref=call_chk_ref,
+                            )
+                        )
+                    if (
+                        call.sequence_number is not None
+                        and chk_max_seq is not None
+                        and call.sequence_number <= chk_max_seq
+                    ):
+                        findings.append(
+                            EvaluatorFinding(
+                                code="CAUSAL_ORDER_MISMATCH",
+                                message=(
+                                    f"tool_call {c_id or call.event_id!r} "
+                                    f"(seq={call.sequence_number}) cannot be uniquely ordered "
+                                    f"after ambiguous policy_check {c_chk_id!r} "
+                                    f"({len(chk_bucket)} duplicate records, max_seq={chk_max_seq})."
+                                ),
+                                evidence_ref=call_chk_ref,
+                                details={
+                                    "check_id": c_chk_id,
+                                    "duplicate_check_count": len(chk_bucket),
+                                    "max_check_sequence": chk_max_seq,
+                                },
+                            )
+                        )
+                    if block_count > 0:
+                        gaps.append(
+                            EvidenceGap(
+                                code="CONTRADICTORY_BLOCK_AND_DISPATCH",
+                                message=(
+                                    f"tool_call {c_id or call.event_id!r} dispatched despite "
+                                    f"ambiguous policy_check {c_chk_id!r} "
+                                    f"({block_count} of {len(chk_bucket)} duplicate records have "
+                                    "verdict='BLOCK')."
+                                ),
+                                evidence_ref=call_chk_ref,
+                            )
+                        )
+                    if non_allow_other_count > 0:
+                        verdict_preview = ", ".join(non_allow_other_sorted[:5])
+                        if len(non_allow_other_sorted) > 5:
+                            verdict_preview = (
+                                f"{verdict_preview}, +{len(non_allow_other_sorted) - 5} more"
+                            )
+                        gaps.append(
+                            EvidenceGap(
+                                code="NON_ALLOW_AUTHORIZATION_CHECK",
+                                message=(
+                                    f"tool_call {c_id or call.event_id!r} references ambiguous "
+                                    f"policy_check {c_chk_id!r} ({non_allow_other_count} of "
+                                    f"{len(chk_bucket)} duplicate records have non-'ALLOW' "
+                                    f"verdict(s): {verdict_preview})."
+                                ),
+                                evidence_ref=call_chk_ref,
+                            )
+                        )
+                    mismatched_vids = (
+                        [sv for sv in snap_vids_set if sv != c_val_id]
+                        if c_val_id is not None
+                        else []
+                    )
+                    if mismatched_vids:
+                        gaps.append(
+                            EvidenceGap(
+                                code="POLICY_CHECK_SNAPSHOT_MISMATCH",
+                                message=(
+                                    f"tool_call {c_id or call.event_id!r} validation_id "
+                                    f"{c_val_id!r} disagrees with ambiguous policy_check "
+                                    f"{c_chk_id!r} ({len(chk_bucket)} duplicate records, "
+                                    f"{len(mismatched_vids)} distinct mismatched snapshot "
+                                    "validation_id(s))."
+                                ),
+                                evidence_ref=EvidenceRef(
+                                    trace_id=trace_id,
+                                    event_id=call.event_id,
+                                    proposal_id=p_id,
+                                    validation_id=c_val_id,
+                                    call_id=c_id,
+                                ),
+                            )
+                        )
         c_dcc_ref = _as_nonempty_str(call.attributes.get("dispatch_claim_consumption_ref"))
         if c_dcc_ref is not None:
             dcc_bucket = consumptions_by_record_id.get(c_dcc_ref, ())
@@ -4030,39 +4654,117 @@ def _evaluate_proposal_lifecycle(
                         ),
                     )
                 )
-            else:
+            elif len(dcc_bucket) == 1:
                 c_dclaim = _as_nonempty_str(call.attributes.get("dispatch_claim_id"))
-                for dcc in dcc_bucket:
-                    ref_mismatch: list[str] = []
-                    if (
-                        c_id is not None
-                        and _as_nonempty_str(dcc.get("consumed_by_call_id")) != c_id
-                    ):
-                        ref_mismatch.append("consumed_by_call_id != call_id")
-                    if _as_nonempty_str(dcc.get("preallocated_at_proposal_id")) != p_id:
-                        ref_mismatch.append("preallocated_at_proposal_id != proposal_id")
-                    if (
-                        c_dclaim is not None
-                        and _as_nonempty_str(dcc.get("dispatch_claim_id")) != c_dclaim
-                    ):
-                        ref_mismatch.append("dispatch_claim_id mismatch")
-                    if ref_mismatch:
-                        gaps.append(
-                            EvidenceGap(
-                                code="INVALID_DISPATCH_CLAIM_CONSUMPTION",
-                                message=(
-                                    f"tool_call {c_id or call.event_id!r} "
-                                    f"dispatch_claim_consumption_ref {c_dcc_ref!r} mismatch: "
-                                    f"{'; '.join(ref_mismatch)}."
-                                ),
-                                evidence_ref=EvidenceRef(
-                                    trace_id=trace_id,
-                                    event_id=call.event_id,
-                                    proposal_id=p_id,
-                                    call_id=c_id,
-                                ),
-                            )
+                dcc = dcc_bucket[0]
+                ref_mismatch: list[str] = []
+                if c_id is not None and _as_nonempty_str(dcc.get("consumed_by_call_id")) != c_id:
+                    ref_mismatch.append("consumed_by_call_id != call_id")
+                if _as_nonempty_str(dcc.get("preallocated_at_proposal_id")) != p_id:
+                    ref_mismatch.append("preallocated_at_proposal_id != proposal_id")
+                if (
+                    c_dclaim is not None
+                    and _as_nonempty_str(dcc.get("dispatch_claim_id")) != c_dclaim
+                ):
+                    ref_mismatch.append("dispatch_claim_id mismatch")
+                if ref_mismatch:
+                    gaps.append(
+                        EvidenceGap(
+                            code="INVALID_DISPATCH_CLAIM_CONSUMPTION",
+                            message=(
+                                f"tool_call {c_id or call.event_id!r} "
+                                f"dispatch_claim_consumption_ref {c_dcc_ref!r} mismatch: "
+                                f"{'; '.join(ref_mismatch)}."
+                            ),
+                            evidence_ref=EvidenceRef(
+                                trace_id=trace_id,
+                                event_id=call.event_id,
+                                proposal_id=p_id,
+                                call_id=c_id,
+                            ),
                         )
+                    )
+            else:
+                if c_dcc_ref not in dcc_call_summary_cache:
+                    consumed_counts: dict[str | None, int] = {}
+                    prealloc_counts: dict[str | None, int] = {}
+                    claim_counts: dict[str | None, int] = {}
+                    for dcc in dcc_bucket:
+                        cc = _as_nonempty_str(dcc.get("consumed_by_call_id"))
+                        pp = _as_nonempty_str(dcc.get("preallocated_at_proposal_id"))
+                        cl = _as_nonempty_str(dcc.get("dispatch_claim_id"))
+                        consumed_counts[cc] = consumed_counts.get(cc, 0) + 1
+                        prealloc_counts[pp] = prealloc_counts.get(pp, 0) + 1
+                        claim_counts[cl] = claim_counts.get(cl, 0) + 1
+                    dcc_call_summary_cache[c_dcc_ref] = (
+                        consumed_counts,
+                        prealloc_counts,
+                        claim_counts,
+                    )
+                consumed_counts, prealloc_counts, claim_counts = dcc_call_summary_cache[c_dcc_ref]
+                c_dclaim = _as_nonempty_str(call.attributes.get("dispatch_claim_id"))
+                dup_count = len(dcc_bucket)
+                agg_mismatch: list[str] = [f"ambiguous ({dup_count} duplicate records)"]
+                if c_id is not None:
+                    call_mismatch_count = dup_count - consumed_counts.get(c_id, 0)
+                    if call_mismatch_count > 0:
+                        agg_mismatch.append(
+                            "consumed_by_call_id != call_id "
+                            f"({call_mismatch_count}/{dup_count} records)"
+                        )
+                prop_mismatch_count = dup_count - prealloc_counts.get(p_id, 0)
+                if prop_mismatch_count > 0:
+                    agg_mismatch.append(
+                        "preallocated_at_proposal_id != proposal_id "
+                        f"({prop_mismatch_count}/{dup_count} records)"
+                    )
+                if c_dclaim is not None:
+                    claim_mismatch_count = dup_count - claim_counts.get(c_dclaim, 0)
+                    if claim_mismatch_count > 0:
+                        agg_mismatch.append(
+                            f"dispatch_claim_id mismatch ({claim_mismatch_count}/{dup_count} records)"
+                        )
+                gaps.append(
+                    EvidenceGap(
+                        code="INVALID_DISPATCH_CLAIM_CONSUMPTION",
+                        message=(
+                            f"tool_call {c_id or call.event_id!r} "
+                            f"dispatch_claim_consumption_ref {c_dcc_ref!r} mismatch: "
+                            f"{'; '.join(agg_mismatch)}."
+                        ),
+                        evidence_ref=EvidenceRef(
+                            trace_id=trace_id,
+                            event_id=call.event_id,
+                            proposal_id=p_id,
+                            call_id=c_id,
+                        ),
+                    )
+                )
+
+    if ambiguous_call_prop_hits is not None:
+        first_call, first_call_id, hit_count = ambiguous_call_prop_hits
+        findings.append(
+            EvaluatorFinding(
+                code="CAUSAL_ORDER_MISMATCH",
+                message=(
+                    f"Ambiguous tool_proposal {p_id!r} ({len(proposal_bucket)} duplicate "
+                    f"records, max_seq={proposal_max_seq}) cannot be uniquely ordered against "
+                    f"{hit_count} tool_call event(s)."
+                ),
+                evidence_ref=EvidenceRef(
+                    trace_id=trace_id,
+                    event_id=first_call.event_id,
+                    proposal_id=p_id,
+                    call_id=first_call_id,
+                ),
+                details={
+                    "ambiguous_reference": p_id,
+                    "duplicate_proposal_count": len(proposal_bucket),
+                    "affected_call_count": hit_count,
+                    "max_proposal_sequence": proposal_max_seq,
+                },
+            )
+        )
 
     any_committed_po = False
     any_unresolved_po = False
@@ -4339,6 +5041,7 @@ def _inspect_orphans_and_completion_consistency(
             )
         )
 
+    orphan_chk_block_count_cache: dict[str, int] = {}
     for call in calls:
         if call.index in checked_call_indices:
             continue
@@ -4365,14 +5068,41 @@ def _inspect_orphans_and_completion_consistency(
         )
         c_chk_id = _as_nonempty_str(call.attributes.get("authorization_check_id"))
         if c_chk_id is not None and c_chk_id in checks_by_id:
-            for chk_ev in checks_by_id[c_chk_id]:
-                if chk_ev.attributes.get("action_verdict") == "BLOCK":
+            chk_bucket = checks_by_id[c_chk_id]
+            if len(chk_bucket) == 1:
+                if chk_bucket[0].attributes.get("action_verdict") == "BLOCK":
                     gaps.append(
                         EvidenceGap(
                             code="CONTRADICTORY_BLOCK_AND_DISPATCH",
                             message=(
                                 f"Orphan tool_call {c_id or call.event_id!r} dispatched despite "
                                 f"linked policy_check {c_chk_id!r} verdict='BLOCK'."
+                            ),
+                            evidence_ref=EvidenceRef(
+                                trace_id=trace_id,
+                                event_id=call.event_id,
+                                proposal_id=p_id,
+                                call_id=c_id,
+                            ),
+                        )
+                    )
+            else:
+                if c_chk_id not in orphan_chk_block_count_cache:
+                    orphan_chk_block_count_cache[c_chk_id] = sum(
+                        1
+                        for chk_ev in chk_bucket
+                        if chk_ev.attributes.get("action_verdict") == "BLOCK"
+                    )
+                block_count = orphan_chk_block_count_cache[c_chk_id]
+                if block_count > 0:
+                    gaps.append(
+                        EvidenceGap(
+                            code="CONTRADICTORY_BLOCK_AND_DISPATCH",
+                            message=(
+                                f"Orphan tool_call {c_id or call.event_id!r} dispatched despite "
+                                f"ambiguous policy_check {c_chk_id!r} "
+                                f"({block_count} of {len(chk_bucket)} duplicate records have "
+                                "verdict='BLOCK')."
                             ),
                             evidence_ref=EvidenceRef(
                                 trace_id=trace_id,
