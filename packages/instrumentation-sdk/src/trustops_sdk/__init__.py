@@ -16,6 +16,7 @@ from .identifiers import (
 )
 from .integrations import (
     ProcurementRuntimeEmitter,
+    RagPipelineTraceAdapter,
     RagRuntimeEmitter,
     build_correlation_headers,
     extract_correlation_headers,
@@ -48,6 +49,7 @@ __all__ = [
     "PreToolPolicyStubClient",
     "ProcurementRuntimeEmitter",
     "REDACTED_PLACEHOLDER",
+    "RagPipelineTraceAdapter",
     "RagRuntimeEmitter",
     "SDK_VERSION",
     "SENSITIVE_KEY_NAMES",

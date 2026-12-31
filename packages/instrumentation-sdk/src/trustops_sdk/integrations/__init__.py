@@ -7,11 +7,12 @@ from .fastapi import (
     build_correlation_headers,
     extract_correlation_headers,
 )
-from .rag_runtime import RagRuntimeEmitter
+from .rag_runtime import RagPipelineTraceAdapter, RagRuntimeEmitter
 
 __all__ = [
     "CORRELATION_ID_HEADER",
     "ProcurementRuntimeEmitter",
+    "RagPipelineTraceAdapter",
     "RagRuntimeEmitter",
     "TRACE_ID_HEADER",
     "build_correlation_headers",
