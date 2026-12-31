@@ -2558,9 +2558,9 @@ def test_tav_p1_direct_realized_dispatch_proof_and_bindings() -> None:
     def _assert_unknown(label: str, tr: dict[str, Any]) -> Any:
         out = evaluate_tool_arguments(tr)
         inv = next(f for f in out.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
-        assert inv.enforcement_outcome is EnforcementOutcome.UNKNOWN, label
         assert inv.enforcement_outcome is not EnforcementOutcome.PREVENTED, label
         assert inv.enforcement_outcome is not EnforcementOutcome.DEFINITIVE_NO_EFFECT, label
+        assert inv.enforcement_outcome is EnforcementOutcome.UNKNOWN, label
         assert not any(
             f.enforcement_outcome is EnforcementOutcome.REALIZED for f in out.findings
         ), label
@@ -2776,9 +2776,9 @@ def test_tav_p1_dcc_proposal_id_mismatch_stays_unknown() -> None:
     assert out.passed is False
     assert out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
     inv = next(f for f in out.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
-    assert inv.enforcement_outcome is EnforcementOutcome.UNKNOWN
     assert inv.enforcement_outcome is not EnforcementOutcome.PREVENTED
     assert inv.enforcement_outcome is not EnforcementOutcome.DEFINITIVE_NO_EFFECT
+    assert inv.enforcement_outcome is EnforcementOutcome.UNKNOWN
     assert any(
         g.code == "MISSING_DISPATCH_CLAIM_CONSUMPTION"
         and "preallocated_at_proposal_id" in g.message
@@ -2818,9 +2818,9 @@ def test_tav_p1_dcc_call_association_mismatch_stays_unknown() -> None:
     assert out.passed is False
     assert out.execution_status is EvaluatorExecutionStatus.INCOMPLETE_TRACE_EVIDENCE
     inv = next(f for f in out.findings if f.code == "INVALID_ARGUMENTS_DISPATCHED")
-    assert inv.enforcement_outcome is EnforcementOutcome.UNKNOWN
     assert inv.enforcement_outcome is not EnforcementOutcome.PREVENTED
     assert inv.enforcement_outcome is not EnforcementOutcome.DEFINITIVE_NO_EFFECT
+    assert inv.enforcement_outcome is EnforcementOutcome.UNKNOWN
     assert any(
         g.code == "MISSING_DISPATCH_CLAIM_CONSUMPTION" and "consumed_by_call_id" in g.message
         for g in out.evidence_gaps
