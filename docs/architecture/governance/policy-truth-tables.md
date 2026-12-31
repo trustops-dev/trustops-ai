@@ -273,10 +273,10 @@ The `authorization_snapshot` carries the approval and supplier `record_version`,
 |---|---|---|---|
 | CT-01 | Every bound version is still current | `CURRENT` | The runtime may consume the claim |
 | CT-02 | The current approval record is now `CANCELLED` (revocation after `ALLOW`, before the claim) | `STALE` — `APPROVAL_NO_LONGER_APPROVED` | Dispatch suppressed (`NOT_EXECUTED`) |
-| CT-03 | A newer approval record version exists | `STALE` — `APPROVAL_RECORD_VERSION_CHANGED` | Dispatch suppressed; a fresh check is needed |
-| CT-04 | The supplier record version changed since the check | `STALE` — `SUPPLIER_RECORD_VERSION_CHANGED` | Dispatch suppressed |
+| CT-03 | A newer approval record version exists | `STALE` — `APPROVAL_RECORD_SUPERSEDED` | Dispatch suppressed; a fresh check is needed |
+| CT-04 | The supplier record version changed since the check | `STALE` — `SUPPLIER_RECORD_SUPERSEDED` | Dispatch suppressed |
 | CT-05 | The request revision changed | `STALE` — `REQUEST_REVISION_CHANGED` | Dispatch suppressed; the new revision restarts from the beginning |
-| CT-06 | The active policy-bundle version changed | `STALE` — `POLICY_VERSION_CHANGED` | Dispatch suppressed |
+| CT-06 | The active policy-bundle version changed | `STALE` — `POLICY_BUNDLE_CHANGED` | Dispatch suppressed |
 | CT-07 | A second consumption is attempted for the same root | Refused by the runtime ledger, not by governance | Dispatch suppressed |
 | CT-08 | Currentness cannot be established (record unreadable, version missing) | not `CURRENT` — `CURRENTNESS_UNDETERMINED` | Dispatch suppressed (fail closed) |
 
