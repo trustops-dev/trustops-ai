@@ -1,0 +1,70 @@
+# TrustOps AI — Week 4 Isolated Test Compose Stack
+# Disposable PostgreSQL 17 + authoritative migration verification + FastAPI test service.
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-trustops_test}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME_LOCAL_TEST_ONLY}
+      POSTGRES_DB: ${POSTGRES_DB:-trustops_test}
+    tmpfs:
+      - /var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-trustops_test} -d ${POSTGRES_DB:-trustops_test}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  migrations:
+    build:
+      context: .
+      dockerfile: infra/docker/api/Dockerfile
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-trustops_test}:${POSTGRES_PASSWORD:-CHANGE_ME_LOCAL_TEST_ONLY}@postgres:5432/${POSTGRES_DB:-trustops_test}
+    command:
+      [
+        "sh",
+        "-c",
+        "uv run --no-sync python scripts/apply_migrations.py && uv run --no-sync python scripts/apply_migrations.py --check",
+      ]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: infra/docker/api/Dockerfile
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-trustops_test}:${POSTGRES_PASSWORD:-CHANGE_ME_LOCAL_TEST_ONLY}@postgres:5432/${POSTGRES_DB:-trustops_test}
+      TRUSTOPS_ENV: test
+      TRUSTOPS_POLICY_MODE: STUB_CONTRACT_TEST
+    ports:
+      - "127.0.0.1:8001:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrations:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "uv",
+          "run",
+          "--no-sync",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 6

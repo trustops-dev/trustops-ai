@@ -1,0 +1,88 @@
+# TrustOps AI — Week 4 Local Development Compose Stack
+# Approved baseline: PostgreSQL 17 + FastAPI modular monolith + Next.js Dashboard.
+# Authoritative schema DDL lives in `migrations/` and is applied via `scripts/apply_migrations.py`.
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-trustops}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME_LOCAL_DEV_ONLY}
+      POSTGRES_DB: ${POSTGRES_DB:-trustops_dev}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - trustops_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-trustops} -d ${POSTGRES_DB:-trustops_dev}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  migrations:
+    build:
+      context: .
+      dockerfile: infra/docker/api/Dockerfile
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-trustops}:${POSTGRES_PASSWORD:-CHANGE_ME_LOCAL_DEV_ONLY}@postgres:5432/${POSTGRES_DB:-trustops_dev}
+    command:
+      [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "scripts/apply_migrations.py",
+      ]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: infra/docker/api/Dockerfile
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-trustops}:${POSTGRES_PASSWORD:-CHANGE_ME_LOCAL_DEV_ONLY}@postgres:5432/${POSTGRES_DB:-trustops_dev}
+      TRUSTOPS_ENV: ${TRUSTOPS_ENV:-dev}
+      TRUSTOPS_POLICY_MODE: STUB_CONTRACT_TEST
+    ports:
+      - "127.0.0.1:${TRUSTOPS_API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrations:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "uv",
+          "run",
+          "--no-sync",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: infra/docker/dashboard/Dockerfile
+    environment:
+      TRUSTOPS_API_URL: http://api:8000
+    ports:
+      - "127.0.0.1:${TRUSTOPS_DASHBOARD_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  trustops_pgdata:
