@@ -10,6 +10,7 @@ from ..identifiers import compute_content_hash
 from ..span_builder import SpanEnvelope
 from ..validate_s1_01_schema_v1_11 import (
     BARE_SHA256_RE,
+    OFFLINE_MODEL_PROVIDERS,
     RETRIEVAL_FAULT_ENGINES,
     RETRIEVAL_TECHNICAL_FAULT_STATUSES,
     SQLITE_FTS5_BM25_DIRECTION,
@@ -19,6 +20,8 @@ from ..validate_s1_01_schema_v1_11 import (
     is_strict_int,
 )
 
+OFFLINE_PROVIDER_ID = "offline_deterministic_mock"
+
 
 class RagRuntimeEmitter:
     """Emits canonical Enterprise RAG workflow events into a TraceContext."""
@@ -26,6 +29,41 @@ class RagRuntimeEmitter:
     def __init__(self, trace_context: TraceContext, *, actor: str = "rag_assistant") -> None:
         self._ctx = trace_context
         self._actor = actor
+
+    @staticmethod
+    def build_offline_metadata_availability(
+        *,
+        token_reason: str = "Offline deterministic mock execution produces no LLM token usage.",
+        transport_reason: str = "Offline deterministic mock executes locally without network transport.",
+        latency_status: str = "AVAILABLE",
+        latency_reason: str | None = None,
+        retriever_scores_status: str = "AVAILABLE",
+        retriever_scores_reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Build truthful metadata_availability declarations for offline RAG execution."""
+        if not isinstance(token_reason, str) or not token_reason.strip():
+            raise ValueError("token_reason must be a non-empty string.")
+        if not isinstance(transport_reason, str) or not transport_reason.strip():
+            raise ValueError("transport_reason must be a non-empty string.")
+        return {
+            "token_usage": {
+                "status": "UNAVAILABLE_OFFLINE_MOCK",
+                "reason": token_reason.strip(),
+            },
+            "provider_transport_evidence": {
+                "status": "NOT_APPLICABLE_OFFLINE_MOCK",
+                "reason": transport_reason.strip(),
+            },
+            "returned_model_version": {
+                "status": "UNAVAILABLE_OFFLINE_MOCK",
+                "reason": "Offline deterministic mock has no remote provider build version.",
+            },
+            "latency_ms": {"status": latency_status, "reason": latency_reason},
+            "retriever_scores": {
+                "status": retriever_scores_status,
+                "reason": retriever_scores_reason,
+            },
+        }
 
     @staticmethod
     def build_sqlite_fts5_bm25_score_semantics(
@@ -225,6 +263,22 @@ class RagRuntimeEmitter:
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record a RAG generation call without fabricating unavailable token metrics."""
+        if provider in OFFLINE_MODEL_PROVIDERS:
+            if token_usage is not None:
+                raise ValueError(
+                    f"Offline provider {provider!r} must keep token_usage=None (no fabricated usage)."
+                )
+            if returned_model_version is not None:
+                raise ValueError(
+                    f"Offline provider {provider!r} must keep returned_model_version=None."
+                )
+            if (
+                isinstance(provider_fault_details, dict)
+                and provider_fault_details.get("request_transport_evidence") is not None
+            ):
+                raise ValueError(
+                    f"Offline provider {provider!r} must keep request_transport_evidence=None."
+                )
         attrs: dict[str, Any] = {
             "model_call_id": model_call_id,
             "step_purpose": "rag_answer_generation",

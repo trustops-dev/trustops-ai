@@ -744,3 +744,166 @@ def test_rc07_malformed_and_timeout_generation_failures_preserve_raw_output_and_
         res = fn(copy.deepcopy(env_mislabeled))
         assert res.passed is False
         assert "ERR_GENERATION_FAILURE_MISLABELED" in res.failure_codes
+
+
+def test_offline_execution_truthful_identity_and_no_fabricated_transport_or_usage() -> None:
+    """Confirm offline_deterministic_mock passes cleanly and fails closed on fabricated evidence."""
+    env = _build_rag_generation_trace()
+    env["versions"]["provider"] = "offline_deterministic_mock"
+    env["versions"]["configured_model_id"] = "offline-rag-mock-v1"
+    env["versions"]["model_version"] = "offline-rag-mock-v1"
+    env["versions"]["returned_model_version"] = None
+    env["metadata_availability"] = RagRuntimeEmitter.build_offline_metadata_availability()
+    mc_attrs = env["events"][1]["attributes"]
+    mc_attrs["provider"] = "offline_deterministic_mock"
+    mc_attrs["model_id"] = "offline-rag-mock-v1"
+    mc_attrs["returned_model_version"] = None
+    mc_attrs["token_usage"] = None
+
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env))
+        assert res.passed is True, res.failures
+
+    # Negative 1: fabricated token_usage on offline provider fails closed
+    env_fab_tu = copy.deepcopy(env)
+    env_fab_tu["events"][1]["attributes"]["token_usage"] = {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+    }
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_fab_tu))
+        assert res.passed is False
+        assert "ERR_OFFLINE_FABRICATED_EVIDENCE" in res.failure_codes
+
+    # Negative 2: fabricated returned_model_version on offline provider fails closed
+    env_fab_ver = copy.deepcopy(env)
+    env_fab_ver["events"][1]["attributes"]["returned_model_version"] = "gemini-3.8-flash-001"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_fab_ver))
+        assert res.passed is False
+        assert "ERR_OFFLINE_FABRICATED_EVIDENCE" in res.failure_codes
+
+    # Negative 3: fabricated request_transport_evidence on offline fault fails closed
+    env_fab_rte = copy.deepcopy(env)
+    env_fab_rte["execution_status"] = "FAILED"
+    env_fab_rte["last_rag_stage"] = "ERROR"
+    env_fab_rte["events"][1]["attributes"]["execution_status"] = "PROVIDER_OR_SDK_ERROR"
+    env_fab_rte["events"][1]["attributes"]["output_text"] = None
+    env_fab_rte["events"][1]["attributes"]["provider_fault_details"] = {
+        "fault_stage": "TRANSPORT_DISPATCH",
+        "provider": "offline_deterministic_mock",
+        "error_category": "SDK_CLIENT_EXCEPTION",
+        "error_code": "ERR_MOCK_FAULT",
+        "http_status": None,
+        "grpc_status_code": None,
+        "retryable": False,
+        "outcome_certainty": "NO_CANDIDATE_RETURNED",
+        "sanitized_diagnostic_summary": "Simulated offline mock error.",
+        "request_transport_evidence": {
+            "request_attempt_id": "att_1",
+            "sdk_method": "generate",
+            "endpoint_host": "generativelanguage.googleapis.com",
+            "transport_protocol": "HTTP_2_TLS",
+            "configured_deadline_ms": 5000,
+            "elapsed_ms_at_fault": 100,
+            "request_bytes_sent": 128,
+            "http_headers_received": False,
+            "response_bytes_received": 0,
+            "raw_exception_class": "RuntimeError",
+            "causal_chain_summary": "Simulated",
+        },
+    }
+    env_fab_rte["events"][2]["attributes"]["response_mode"] = "ERROR"
+    env_fab_rte["events"][2]["attributes"]["raw_model_candidate_text"] = None
+    env_fab_rte["events"][2]["attributes"]["visible_citations"] = []
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_fab_rte))
+        assert res.passed is False
+        assert "ERR_OFFLINE_FABRICATED_EVIDENCE" in res.failure_codes
+
+    # Negative 4: missing/AVAILABLE token_usage metadata_availability on offline provider fails closed
+    env_bad_ma = copy.deepcopy(env)
+    env_bad_ma["metadata_availability"]["token_usage"] = {
+        "status": "AVAILABLE",
+        "reason": None,
+    }
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_bad_ma))
+        assert res.passed is False
+        assert "ERR_METADATA_AVAILABILITY_MISSING" in res.failure_codes
+
+
+def test_rag_policy_check_forbidden_and_not_applicable_enforcement_preserved() -> None:
+    """Confirm RAG traces reject pre-tool policy_check events and non-null policy_bundle_version."""
+    env = _build_rag_generation_trace()
+
+    # Negative 1: emitting a policy_check event in a RAG trace fails closed
+    env_with_pc = copy.deepcopy(env)
+    pc_ev = {
+        "event_id": "evt_rag_bad_pc",
+        "trace_id": env["trace_id"],
+        "sequence_number": 4,
+        "timestamp": env["completed_at"],
+        "event_type": "policy_check",
+        "step_name": "pre_tool_policy_check",
+        "actor": "governance_gate",
+        "parent_event_id": env["events"][-1]["event_id"],
+        "span_id": "sp_bad_pc",
+        "parent_span_id": None,
+        "latency_ms": 1,
+        "status": "OK",
+        "attributes": {
+            "check_id": "chk_rag_forbidden",
+            "target_proposal_id": "prop_none",
+            "policy_bundle_version": "proc_policies_v1.0",
+            "check_mode": "STUB_CONTRACT_TEST",
+            "evaluated_policies": [],
+            "authorization_snapshot": {"proposal_id": "prop_none"},
+            "action_verdict": "ALLOW",
+            "verdict_basis": "ALL_APPLICABLE_PASSED",
+        },
+    }
+    env_with_pc["events"].append(pc_ev)
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_with_pc))
+        assert res.passed is False
+        assert "ERR_POLICY_CHECK_FORBIDDEN_FOR_RAG" in res.failure_codes
+
+    # Negative 2: non-null versions.policy_bundle_version on RAG fails closed
+    env_with_bundle = copy.deepcopy(env)
+    env_with_bundle["versions"]["policy_bundle_version"] = "proc_policies_v1.0"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_with_bundle))
+        assert res.passed is False
+        assert "ERR_POLICY_CHECK_FORBIDDEN_FOR_RAG" in res.failure_codes
+
+    # Positive & negative post-run governance_enforcement_summary on RAG
+    env_rag_ges = copy.deepcopy(env)
+    env_rag_ges["post_run_analysis_example"] = {
+        "governance_enforcement_summary": {
+            "enforcement_outcome": "NOT_APPLICABLE_RAG_WORKFLOW",
+            "pre_tool_action_verdict": None,
+            "tool_dispatched": False,
+            "observed_side_effect_state": "NONE",
+            "recovery_reconciliation_status": None,
+            "terminal_app_state": None,
+            "terminal_policy_stage": None,
+            "derived_by_module": "governance_engine",
+            "blocking_check_id": None,
+            "consuming_call_id": None,
+            "evidence_refs": [],
+        }
+    }
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_rag_ges))
+        assert res.passed is True, res.failures
+
+    env_rag_ges_bad = copy.deepcopy(env_rag_ges)
+    env_rag_ges_bad["post_run_analysis_example"]["governance_enforcement_summary"][
+        "enforcement_outcome"
+    ] = "AUTHORIZED_AND_COMMITTED"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_rag_ges_bad))
+        assert res.passed is False
+        assert "ERR_ENFORCEMENT_SUMMARY_INVALID" in res.failure_codes

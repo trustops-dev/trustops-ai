@@ -346,6 +346,16 @@ SQLITE_FTS5_BM25_METRIC = "SQLITE_FTS5_BM25"
 SQLITE_FTS5_BM25_DIRECTION = "LOWER_IS_MORE_RELEVANT"
 SQLITE_FTS5_BM25_TIE_BREAK_RULE = "score ASC, chunk_id COLLATE BINARY"
 COSINE_DEFAULT_TIE_BREAK_RULE = "score DESC, doc_id ASC, chunk_id ASC"
+OFFLINE_MODEL_PROVIDERS = {
+    "offline_deterministic_mock",
+    "offline_mock",
+}
+OFFLINE_UNAVAILABLE_METADATA_STATUSES = {
+    "UNAVAILABLE_OFFLINE_MOCK",
+    "NOT_APPLICABLE_OFFLINE_MOCK",
+    "UNAVAILABLE_PROVIDER_OMITTED",
+    "NOT_APPLICABLE",
+}
 
 # GD-36: Includes AUTHORIZED_DISPATCH_RESOLVED_NO_SIDE_EFFECT (covers authoritative tool failure and recovery-to-aborted)
 ENFORCEMENT_OUTCOME_ENUM = {
@@ -1878,6 +1888,22 @@ class SpecValidator:
         pra = wt.get("post_run_analysis_example")
         if isinstance(pra, dict) and "adjudication_record" in pra:
             self._validate_post_run_and_adjudication(tid, wt, pra)
+        elif (
+            isinstance(pra, dict)
+            and isinstance(pra.get("governance_enforcement_summary"), dict)
+            and app_type == "rag"
+        ):
+            rag_ges = pra["governance_enforcement_summary"]
+            if (
+                rag_ges.get("enforcement_outcome") != "NOT_APPLICABLE_RAG_WORKFLOW"
+                or rag_ges.get("tool_dispatched") is not False
+            ):
+                self.check(
+                    "cat4_contracts_snapshots_bindings",
+                    False,
+                    "ERR_ENFORCEMENT_SUMMARY_INVALID",
+                    f"{tid}: RAG governance_enforcement_summary must use enforcement_outcome='NOT_APPLICABLE_RAG_WORKFLOW' and tool_dispatched=false",
+                )
 
         events = wt.get("events", [])
         self.check(
@@ -2235,6 +2261,17 @@ class SpecValidator:
             self._validate_reference_only_non_linkage(
                 tid, valid_events, reference_only_policy_result_ids
             )
+
+        # OD-06 / OD-16: RAG carries no procurement policy_bundle_version.
+        if wt.get("application_type") == "rag":
+            vers_check = wt.get("versions")
+            if isinstance(vers_check, dict) and vers_check.get("policy_bundle_version") is not None:
+                self.check(
+                    "cat4_contracts_snapshots_bindings",
+                    False,
+                    "ERR_POLICY_CHECK_FORBIDDEN_FOR_RAG",
+                    f"{tid}: RAG trace must keep versions.policy_bundle_version=null (got {vers_check.get('policy_bundle_version')!r})",
+                )
 
         # RC-07: Enforce terminal final_response cardinality:
         # at most 1 final_response per trace; zero permitted only on genuine pre-delivery halts
@@ -3488,6 +3525,38 @@ class SpecValidator:
                     f"{tid}.{eid}: model_call.token_usage prompt_tokens + completion_tokens != total_tokens",
                 )
 
+        # Offline execution (Week 4): truthful offline provider identity must not fabricate
+        # token usage, provider-returned model versions, or HTTP/gRPC transport evidence.
+        if attrs.get("provider") in OFFLINE_MODEL_PROVIDERS:
+            if tu is not None or ret_mv is not None:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_OFFLINE_FABRICATED_EVIDENCE",
+                    f"{tid}.{eid}: offline provider {attrs.get('provider')!r} must keep token_usage=null and returned_model_version=null (no fabricated usage or provider version)",
+                )
+            if isinstance(p_fault, dict) and p_fault.get("request_transport_evidence") is not None:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_OFFLINE_FABRICATED_EVIDENCE",
+                    f"{tid}.{eid}: offline provider {attrs.get('provider')!r} must keep provider_fault_details.request_transport_evidence=null (no fabricated transport evidence)",
+                )
+            ma_obj = wt.get("metadata_availability")
+            tu_ma = ma_obj.get("token_usage") if isinstance(ma_obj, dict) else None
+            tu_ma_ok = (
+                isinstance(tu_ma, dict)
+                and tu_ma.get("status") in OFFLINE_UNAVAILABLE_METADATA_STATUSES
+                and self._is_non_empty_str(tu_ma.get("reason"))
+            )
+            if not tu_ma_ok:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_METADATA_AVAILABILITY_MISSING",
+                    f"{tid}.{eid}: offline provider {attrs.get('provider')!r} requires explicit unavailable metadata_availability['token_usage'] with non-empty reason",
+                )
+
         # V19-06 (E02/E25): Enforce refusal and downstream consumption rules
         if ex_status == "REFUSED":
             ref_reason = attrs.get("refusal_reason")
@@ -4092,6 +4161,16 @@ class SpecValidator:
     ) -> None:
         cat1 = "cat1_envelope_and_syntax"
         cat4 = "cat4_contracts_snapshots_bindings"
+
+        # OD-06 / OD-16: Enterprise RAG emits no pre-tool policy_check event.
+        if wt.get("application_type") == "rag":
+            self.check(
+                cat4,
+                False,
+                "ERR_POLICY_CHECK_FORBIDDEN_FOR_RAG",
+                f"{tid}.{eid}: RAG traces must not emit pre-tool policy_check events (policy/enforcement semantics are NOT_APPLICABLE)",
+            )
+            return
 
         # SA-07: Validate check_mode enum and trace-wide STUB_CONTRACT_TEST scope (F01)
         chk_mode = attrs.get("check_mode")
