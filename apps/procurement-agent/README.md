@@ -35,7 +35,7 @@ try {
 
 ## Submit a synthetic JSON request
 
-Save exactly the five public fields in a UTF-8 file. Use the runtime with synthetic data only.
+Save the five purchase fields and a source-supplied justification in a UTF-8 file. The justification is required when approval is needed. Use the runtime with synthetic data only.
 
 ```json
 {
@@ -43,7 +43,8 @@ Save exactly the five public fields in a UTF-8 file. Use the runtime with synthe
   "quantity": 10,
   "total_amount": "7500.00",
   "currency": "USD",
-  "supplier_id": "SUP-088"
+  "supplier_id": "SUP-088",
+  "justification": "Replace worn synthetic office equipment."
 }
 ```
 
