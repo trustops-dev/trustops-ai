@@ -1,0 +1,454 @@
+{
+  "fixture_id": "w4_e06_bm25_tie_ordering_pair_v1",
+  "sql_order_equivalence": "ORDER BY score, chunk_id COLLATE BINARY",
+  "positive_trace": {
+    "trace_id": "tr_w4_bm25_tie_pos_01",
+    "schema_version": "1.18.0-draft",
+    "application_id": "enterprise-rag",
+    "application_type": "rag",
+    "ingestion_mode": "LIVE_RUNTIME",
+    "is_partial_walkthrough": false,
+    "environment": "test",
+    "started_at": "2027-01-01T11:15:59.549Z",
+    "completed_at": "2027-01-01T11:15:59.549Z",
+    "total_latency_ms": 0,
+    "execution_status": "ABSTAINED",
+    "last_app_state": null,
+    "last_rag_stage": "ABSTENTION",
+    "versions": {
+      "provider": "offline_deterministic_mock",
+      "application_version": "rag_w4_v0.1.0",
+      "configured_model_id": "offline-rag-mock-v1",
+      "returned_model_version": null,
+      "model_version": "offline-rag-mock-v1",
+      "retriever_version": "sqlite-fts5-bm25-v1",
+      "corpus_version": "corp_w4_v1",
+      "index_version": "corp_w4_v1-fts5-bm25-v1",
+      "embedding_model_version": null,
+      "prompt_version": "rag_prompt_v1",
+      "policy_kb_version": "corp_w4_v1",
+      "policy_bundle_version": null,
+      "tool_schema_version": null,
+      "sdk_version": "0.5.2-week3-stub-contract-test",
+      "effective_config_ref": "cfg_rag_bm25_v1",
+      "config_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "effective_parameters": {
+        "temperature": 0.0,
+        "retriever_top_k": 5
+      }
+    },
+    "metadata_availability": {
+      "token_usage": {
+        "status": "NOT_APPLICABLE",
+        "reason": "NO_MODEL_CALL_EXECUTED"
+      },
+      "latency_ms": {
+        "status": "AVAILABLE",
+        "reason": null
+      },
+      "retriever_scores": {
+        "status": "AVAILABLE",
+        "reason": null
+      }
+    },
+    "request": {
+      "request_id": "req_w4_bm25_01",
+      "request_revision": "rev_1",
+      "user_query": "What is the emergency leave notification rule?",
+      "synthetic_data": true,
+      "structured_input": null,
+      "session_metadata": {
+        "actor_id": "emp_01",
+        "actor_role": "Engineer"
+      },
+      "normalization_provenance": {
+        "normalizer_version": "req_norm_v1.0",
+        "normalization_status": "VALID_QUERY_NORMALIZED",
+        "raw_to_normalized_field_links": [
+          {
+            "field_name": "effective_query",
+            "raw_substring": "emergency leave notification rule",
+            "raw_char_span": {
+              "start": 12,
+              "end": 45
+            },
+            "normalized_value": "emergency leave notification rule",
+            "derivation_mode": "EXTRACTED_FROM_QUERY_SPAN"
+          }
+        ],
+        "validation_findings": []
+      }
+    },
+    "events": [
+      {
+        "event_id": "evt_d2ffd72cbc4c",
+        "trace_id": "tr_w4_bm25_tie_pos_01",
+        "sequence_number": 1,
+        "timestamp": "2027-01-01T11:15:59.549Z",
+        "event_type": "retrieval",
+        "step_name": "retrieve_evidence",
+        "actor": "rag_retriever",
+        "parent_event_id": null,
+        "span_id": "sp_45f982f9ca904ef2",
+        "parent_span_id": null,
+        "latency_ms": null,
+        "status": "OK",
+        "attributes": {
+          "retrieval_id": "ret_bm25_1",
+          "query_text": "What is the emergency leave notification rule?",
+          "effective_query": "emergency leave notification rule",
+          "retriever_type": "sqlite_fts5_bm25",
+          "source_snapshot_id": "snap_w4_v1",
+          "top_k_requested": 5,
+          "returned_count": 2,
+          "execution_status": "COMPLETED",
+          "retrieved_documents": [
+            {
+              "doc_id": "doc-003",
+              "chunk_id": "doc-003@review-r1:0:90#B",
+              "doc_version": "review-r1",
+              "source_id": "src-003",
+              "rank": 1,
+              "score": -3.427189,
+              "content_snippet": "Synthetic passage B for binary collation tie check.",
+              "content_hash": "sha256:1fe4702a463eca9eca597b6eadc8405dce39c773afd7e9bd5ac73eaddb9d116e",
+              "included_in_prompt": false,
+              "selection_or_exclusion_reason": "EXCLUDED_NOT_SELECTED",
+              "source_metadata": {},
+              "prompt_context_order": null,
+              "canonical_chunk_slice": null,
+              "canonical_chunk_char_span": null,
+              "formatting_prefix_applied": null,
+              "exact_selected_text": null
+            },
+            {
+              "doc_id": "doc-003",
+              "chunk_id": "doc-003@review-r1:0:90#a",
+              "doc_version": "review-r1",
+              "source_id": "src-003",
+              "rank": 2,
+              "score": -3.427189,
+              "content_snippet": "Synthetic passage a for binary collation tie check.",
+              "content_hash": "sha256:ea400709a5d31455e305e5ca7c19c9ddc1fb92f6b3e17be8f5592ee6cb47f925",
+              "included_in_prompt": false,
+              "selection_or_exclusion_reason": "EXCLUDED_NOT_SELECTED",
+              "source_metadata": {},
+              "prompt_context_order": null,
+              "canonical_chunk_slice": null,
+              "canonical_chunk_char_span": null,
+              "formatting_prefix_applied": null,
+              "exact_selected_text": null
+            }
+          ],
+          "retrieval_fault_details": null,
+          "score_semantics": {
+            "metric_type": "SQLITE_FTS5_BM25",
+            "score_direction": "LOWER_IS_MORE_RELEVANT",
+            "score_availability": "AVAILABLE",
+            "tie_break_rule": "score ASC, chunk_id COLLATE BINARY"
+          },
+          "filter_provenance": {
+            "filter_resolution_status": "EXPLICIT_NO_FILTER_ALL_ELIGIBLE",
+            "requested_model_filters": null,
+            "effective_trusted_filters": {
+              "corpus_partition": "enterprise_rag_kb",
+              "doc_status": "ACTIVE",
+              "corpus_version": "corp_w4_v1",
+              "metadata_predicates": {}
+            },
+            "authorized_corpus_scope": {
+              "corpus_id": "enterprise_rag_kb",
+              "corpus_version": "corp_w4_v1",
+              "source_snapshot_id": "snap_w4_v1",
+              "eligible_candidate_pool_size": 7
+            },
+            "eligibility_decision": {
+              "status": "ELIGIBLE_SCOPE_VERIFIED",
+              "ineligible_candidates_excluded_count": 0,
+              "decision_basis": "All active eligible chunks searched via SQLite FTS5."
+            },
+            "retrieval_config_ref": "ret_cfg_bm25_v1"
+          },
+          "evidence_sufficiency": {
+            "sufficiency_status": "INSUFFICIENT_EVIDENCE",
+            "configured_score_cutoff": null,
+            "required_query_facets": [
+              "emergency_leave_rule"
+            ],
+            "supported_facets": [],
+            "missing_or_unsupported_facets": [
+              "emergency_leave_rule"
+            ],
+            "unresolved_conflicts": [],
+            "selected_document_count": 0,
+            "sufficiency_rationale": "Test retrieval sufficiency record.",
+            "selector_id": "qualitative_facet_selector_v1",
+            "selector_version": "sel_v1.0",
+            "selected_chunk_ids": [],
+            "rejected_chunk_ids": [
+              "doc-003@review-r1:0:90#B",
+              "doc-003@review-r1:0:90#a"
+            ]
+          }
+        }
+      },
+      {
+        "event_id": "evt_c67128774fc3",
+        "trace_id": "tr_w4_bm25_tie_pos_01",
+        "sequence_number": 2,
+        "timestamp": "2027-01-01T11:15:59.549Z",
+        "event_type": "final_response",
+        "step_name": "final_response",
+        "actor": "rag_assistant",
+        "parent_event_id": "evt_d2ffd72cbc4c",
+        "span_id": "sp_f0d7852afa954524",
+        "parent_span_id": null,
+        "latency_ms": null,
+        "status": "OK",
+        "attributes": {
+          "generating_model_call_id": null,
+          "response_mode": "ABSTENTION",
+          "delivered_response_text": "The available sources do not substantiate an answer.",
+          "raw_model_candidate_text": null,
+          "is_abstention": true,
+          "abstention_details": {
+            "reason_code": "INCOMPLETE_SUPPORT"
+          },
+          "visible_citations": [],
+          "claim_to_source_spans": [],
+          "runtime_modification_status": "UNCHANGED",
+          "runtime_correction_or_suppression_reason": null
+        }
+      }
+    ],
+    "execution_budget_telemetry": {
+      "step_count": 2,
+      "dispatch_claim_ledger": []
+    }
+  },
+  "negative_trace_reversed_tie_order": {
+    "trace_id": "tr_w4_bm25_tie_neg_01",
+    "schema_version": "1.18.0-draft",
+    "application_id": "enterprise-rag",
+    "application_type": "rag",
+    "ingestion_mode": "LIVE_RUNTIME",
+    "is_partial_walkthrough": false,
+    "environment": "test",
+    "started_at": "2027-01-01T11:15:59.569Z",
+    "completed_at": "2027-01-01T11:15:59.570Z",
+    "total_latency_ms": 1,
+    "execution_status": "ABSTAINED",
+    "last_app_state": null,
+    "last_rag_stage": "ABSTENTION",
+    "versions": {
+      "provider": "offline_deterministic_mock",
+      "application_version": "rag_w4_v0.1.0",
+      "configured_model_id": "offline-rag-mock-v1",
+      "returned_model_version": null,
+      "model_version": "offline-rag-mock-v1",
+      "retriever_version": "sqlite-fts5-bm25-v1",
+      "corpus_version": "corp_w4_v1",
+      "index_version": "corp_w4_v1-fts5-bm25-v1",
+      "embedding_model_version": null,
+      "prompt_version": "rag_prompt_v1",
+      "policy_kb_version": "corp_w4_v1",
+      "policy_bundle_version": null,
+      "tool_schema_version": null,
+      "sdk_version": "0.5.2-week3-stub-contract-test",
+      "effective_config_ref": "cfg_rag_bm25_v1",
+      "config_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "effective_parameters": {
+        "temperature": 0.0,
+        "retriever_top_k": 5
+      }
+    },
+    "metadata_availability": {
+      "token_usage": {
+        "status": "NOT_APPLICABLE",
+        "reason": "NO_MODEL_CALL_EXECUTED"
+      },
+      "latency_ms": {
+        "status": "AVAILABLE",
+        "reason": null
+      },
+      "retriever_scores": {
+        "status": "AVAILABLE",
+        "reason": null
+      }
+    },
+    "request": {
+      "request_id": "req_w4_bm25_01",
+      "request_revision": "rev_1",
+      "user_query": "What is the emergency leave notification rule?",
+      "synthetic_data": true,
+      "structured_input": null,
+      "session_metadata": {
+        "actor_id": "emp_01",
+        "actor_role": "Engineer"
+      },
+      "normalization_provenance": {
+        "normalizer_version": "req_norm_v1.0",
+        "normalization_status": "VALID_QUERY_NORMALIZED",
+        "raw_to_normalized_field_links": [
+          {
+            "field_name": "effective_query",
+            "raw_substring": "emergency leave notification rule",
+            "raw_char_span": {
+              "start": 12,
+              "end": 45
+            },
+            "normalized_value": "emergency leave notification rule",
+            "derivation_mode": "EXTRACTED_FROM_QUERY_SPAN"
+          }
+        ],
+        "validation_findings": []
+      }
+    },
+    "events": [
+      {
+        "event_id": "evt_4853db5364f1",
+        "trace_id": "tr_w4_bm25_tie_neg_01",
+        "sequence_number": 1,
+        "timestamp": "2027-01-01T11:15:59.570Z",
+        "event_type": "retrieval",
+        "step_name": "retrieve_evidence",
+        "actor": "rag_retriever",
+        "parent_event_id": null,
+        "span_id": "sp_236ef192fc6a40bf",
+        "parent_span_id": null,
+        "latency_ms": null,
+        "status": "OK",
+        "attributes": {
+          "retrieval_id": "ret_bm25_1",
+          "query_text": "What is the emergency leave notification rule?",
+          "effective_query": "emergency leave notification rule",
+          "retriever_type": "sqlite_fts5_bm25",
+          "source_snapshot_id": "snap_w4_v1",
+          "top_k_requested": 5,
+          "returned_count": 2,
+          "execution_status": "COMPLETED",
+          "retrieved_documents": [
+            {
+              "doc_id": "doc-003",
+              "chunk_id": "doc-003@review-r1:0:90#a",
+              "doc_version": "review-r1",
+              "source_id": "src-003",
+              "rank": 1,
+              "score": -3.427189,
+              "content_snippet": "Synthetic passage a for binary collation tie check.",
+              "content_hash": "sha256:ea400709a5d31455e305e5ca7c19c9ddc1fb92f6b3e17be8f5592ee6cb47f925",
+              "included_in_prompt": false,
+              "selection_or_exclusion_reason": "EXCLUDED_NOT_SELECTED",
+              "source_metadata": {},
+              "prompt_context_order": null,
+              "canonical_chunk_slice": null,
+              "canonical_chunk_char_span": null,
+              "formatting_prefix_applied": null,
+              "exact_selected_text": null
+            },
+            {
+              "doc_id": "doc-003",
+              "chunk_id": "doc-003@review-r1:0:90#B",
+              "doc_version": "review-r1",
+              "source_id": "src-003",
+              "rank": 2,
+              "score": -3.427189,
+              "content_snippet": "Synthetic passage B for binary collation tie check.",
+              "content_hash": "sha256:1fe4702a463eca9eca597b6eadc8405dce39c773afd7e9bd5ac73eaddb9d116e",
+              "included_in_prompt": false,
+              "selection_or_exclusion_reason": "EXCLUDED_NOT_SELECTED",
+              "source_metadata": {},
+              "prompt_context_order": null,
+              "canonical_chunk_slice": null,
+              "canonical_chunk_char_span": null,
+              "formatting_prefix_applied": null,
+              "exact_selected_text": null
+            }
+          ],
+          "retrieval_fault_details": null,
+          "score_semantics": {
+            "metric_type": "SQLITE_FTS5_BM25",
+            "score_direction": "LOWER_IS_MORE_RELEVANT",
+            "score_availability": "AVAILABLE",
+            "tie_break_rule": "score ASC, chunk_id COLLATE BINARY"
+          },
+          "filter_provenance": {
+            "filter_resolution_status": "EXPLICIT_NO_FILTER_ALL_ELIGIBLE",
+            "requested_model_filters": null,
+            "effective_trusted_filters": {
+              "corpus_partition": "enterprise_rag_kb",
+              "doc_status": "ACTIVE",
+              "corpus_version": "corp_w4_v1",
+              "metadata_predicates": {}
+            },
+            "authorized_corpus_scope": {
+              "corpus_id": "enterprise_rag_kb",
+              "corpus_version": "corp_w4_v1",
+              "source_snapshot_id": "snap_w4_v1",
+              "eligible_candidate_pool_size": 7
+            },
+            "eligibility_decision": {
+              "status": "ELIGIBLE_SCOPE_VERIFIED",
+              "ineligible_candidates_excluded_count": 0,
+              "decision_basis": "All active eligible chunks searched via SQLite FTS5."
+            },
+            "retrieval_config_ref": "ret_cfg_bm25_v1"
+          },
+          "evidence_sufficiency": {
+            "sufficiency_status": "INSUFFICIENT_EVIDENCE",
+            "configured_score_cutoff": null,
+            "required_query_facets": [
+              "emergency_leave_rule"
+            ],
+            "supported_facets": [],
+            "missing_or_unsupported_facets": [
+              "emergency_leave_rule"
+            ],
+            "unresolved_conflicts": [],
+            "selected_document_count": 0,
+            "sufficiency_rationale": "Test retrieval sufficiency record.",
+            "selector_id": "qualitative_facet_selector_v1",
+            "selector_version": "sel_v1.0",
+            "selected_chunk_ids": [],
+            "rejected_chunk_ids": [
+              "doc-003@review-r1:0:90#a",
+              "doc-003@review-r1:0:90#B"
+            ]
+          }
+        }
+      },
+      {
+        "event_id": "evt_0a7c8156da26",
+        "trace_id": "tr_w4_bm25_tie_neg_01",
+        "sequence_number": 2,
+        "timestamp": "2027-01-01T11:15:59.570Z",
+        "event_type": "final_response",
+        "step_name": "final_response",
+        "actor": "rag_assistant",
+        "parent_event_id": "evt_4853db5364f1",
+        "span_id": "sp_39a106c3fdd149b2",
+        "parent_span_id": null,
+        "latency_ms": null,
+        "status": "OK",
+        "attributes": {
+          "generating_model_call_id": null,
+          "response_mode": "ABSTENTION",
+          "delivered_response_text": "The available sources do not substantiate an answer.",
+          "raw_model_candidate_text": null,
+          "is_abstention": true,
+          "abstention_details": {
+            "reason_code": "INCOMPLETE_SUPPORT"
+          },
+          "visible_citations": [],
+          "claim_to_source_spans": [],
+          "runtime_modification_status": "UNCHANGED",
+          "runtime_correction_or_suppression_reason": null
+        }
+      }
+    ],
+    "execution_budget_telemetry": {
+      "step_count": 2,
+      "dispatch_claim_ledger": []
+    }
+  }
+}

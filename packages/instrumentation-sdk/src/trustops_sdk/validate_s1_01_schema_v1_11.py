@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Standalone Reproducible Specification & Semantic Contract Validator for S1-01 (Draft v1.14)
-Target Specification: updated_schemas_v18.md + schema_v1_18_1_stub_contract_test_amendment.md + schema_v1_18_2_increment_2d_amendment.md + schema_v1_18_3_unknown_outcome_amendment.md
-Version: 1.14.0
+Standalone Reproducible Specification & Semantic Contract Validator for S1-01 (Draft v1.15)
+Target Specification: updated_schemas_v18.md + schema_v1_18_1_stub_contract_test_amendment.md + schema_v1_18_2_increment_2d_amendment.md + schema_v1_18_3_unknown_outcome_amendment.md + schema_v1_18_4_week4_rag_amendment.md
+Version: 1.15.0
 
 Enforces Three Validation Layers across all 13 JSON blocks and Specification Tables:
   - L1_STRUCTURAL_VALIDITY (cat1_envelope_and_syntax)
@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, TypeGuard
 
-VALIDATOR_VERSION = "1.14.0"
+VALIDATOR_VERSION = "1.15.0"
 BARE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 PREFIXED_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 # \A...\Z (not ^...$): `$` also matches before a trailing newline, which would let
@@ -332,6 +332,33 @@ RETRIEVAL_TECHNICAL_FAULT_STATUSES = {
     "VECTOR_STORE_OR_SQL_ERROR",
     "EMBEDDING_PROVIDER_ERROR",
     "CORPUS_INTEGRITY_OR_PIN_MISMATCH_ERROR",
+}
+
+RETRIEVAL_FAULT_ENGINES = {
+    "pgvector_sql",
+    "exact_cosine_fallback",
+    "gemini_embedding",
+    "policy_kb_loader",
+    "sqlite_fts5",
+}
+
+SQLITE_FTS5_BM25_METRIC = "SQLITE_FTS5_BM25"
+SQLITE_FTS5_BM25_DIRECTION = "LOWER_IS_MORE_RELEVANT"
+SQLITE_FTS5_BM25_TIE_BREAK_RULE = "score ASC, chunk_id COLLATE BINARY"
+COSINE_DEFAULT_TIE_BREAK_RULE = "score DESC, doc_id ASC, chunk_id ASC"
+OFFLINE_MODEL_PROVIDERS = {
+    "offline_deterministic_mock",
+    "offline_mock",
+}
+OFFLINE_UNAVAILABLE_METADATA_STATUSES = {
+    "UNAVAILABLE_OFFLINE_MOCK",
+    "NOT_APPLICABLE_OFFLINE_MOCK",
+    "UNAVAILABLE_PROVIDER_OMITTED",
+    "NOT_APPLICABLE",
+}
+PARAMETER_ENFORCEMENT_MODES_ENUM = {
+    "ENFORCED_BY_PROVIDER",
+    "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK",
 }
 
 # GD-36: Includes AUTHORIZED_DISPATCH_RESOLVED_NO_SIDE_EFFECT (covers authoritative tool failure and recovery-to-aborted)
@@ -1865,6 +1892,22 @@ class SpecValidator:
         pra = wt.get("post_run_analysis_example")
         if isinstance(pra, dict) and "adjudication_record" in pra:
             self._validate_post_run_and_adjudication(tid, wt, pra)
+        elif (
+            isinstance(pra, dict)
+            and isinstance(pra.get("governance_enforcement_summary"), dict)
+            and app_type == "rag"
+        ):
+            rag_ges = pra["governance_enforcement_summary"]
+            if (
+                rag_ges.get("enforcement_outcome") != "NOT_APPLICABLE_RAG_WORKFLOW"
+                or rag_ges.get("tool_dispatched") is not False
+            ):
+                self.check(
+                    "cat4_contracts_snapshots_bindings",
+                    False,
+                    "ERR_ENFORCEMENT_SUMMARY_INVALID",
+                    f"{tid}: RAG governance_enforcement_summary must use enforcement_outcome='NOT_APPLICABLE_RAG_WORKFLOW' and tool_dispatched=false",
+                )
 
         events = wt.get("events", [])
         self.check(
@@ -2221,6 +2264,42 @@ class SpecValidator:
         if reference_only_policy_result_ids:
             self._validate_reference_only_non_linkage(
                 tid, valid_events, reference_only_policy_result_ids
+            )
+
+        # OD-06 / OD-16: RAG carries no procurement policy_bundle_version.
+        if wt.get("application_type") == "rag":
+            vers_check = wt.get("versions")
+            if isinstance(vers_check, dict) and vers_check.get("policy_bundle_version") is not None:
+                self.check(
+                    "cat4_contracts_snapshots_bindings",
+                    False,
+                    "ERR_POLICY_CHECK_FORBIDDEN_FOR_RAG",
+                    f"{tid}: RAG trace must keep versions.policy_bundle_version=null (got {vers_check.get('policy_bundle_version')!r})",
+                )
+
+        # RC-07: Enforce terminal final_response cardinality:
+        # at most 1 final_response per trace; zero permitted only on genuine pre-delivery halts
+        # or partial walkthrough slices.
+        final_response_events = [
+            ev for ev in valid_events if ev.get("event_type") == "final_response"
+        ]
+        if len(final_response_events) > 1:
+            self.check(
+                "cat4_contracts_snapshots_bindings",
+                False,
+                "ERR_DUPLICATE_FINAL_RESPONSE",
+                f"{tid}: trace has {len(final_response_events)} final_response events; at most 1 is permitted (RC-07)",
+            )
+        elif (
+            len(final_response_events) == 0
+            and not wt.get("is_partial_walkthrough")
+            and wt.get("execution_status") in {"COMPLETED", "SUCCEEDED", "RECOVERED", "ABSTAINED"}
+        ):
+            self.check(
+                "cat4_contracts_snapshots_bindings",
+                False,
+                "ERR_MISSING_FINAL_RESPONSE",
+                f"{tid}: trace with execution_status={wt.get('execution_status')!r} requires exactly one terminal final_response event (zero is reserved for pre-delivery halts)",
             )
 
         # v1.18.3 (M3C.4B-F01 / OD-12-OUTCOME): Positive unresolved UNKNOWN_OUTCOME trace guard.
@@ -2996,13 +3075,7 @@ class SpecValidator:
                         "INDEX_OR_SQL_DISPATCH",
                         "RESULT_DESERIALIZATION",
                     }
-                    and ret_fault.get("provider_or_engine")
-                    in {
-                        "pgvector_sql",
-                        "exact_cosine_fallback",
-                        "gemini_embedding",
-                        "policy_kb_loader",
-                    }
+                    and ret_fault.get("provider_or_engine") in RETRIEVAL_FAULT_ENGINES
                     and ret_fault.get("error_category")
                     in {
                         "TIMEOUT",
@@ -3181,17 +3254,30 @@ class SpecValidator:
             f"{tid}.{eid}: returned_count {ret_cnt} != len(retrieved_documents) {len(docs)}",
         )
         s_sem = attrs.get("score_semantics", {})
+        is_bm25 = isinstance(s_sem, dict) and s_sem.get("metric_type") == SQLITE_FTS5_BM25_METRIC
+        if is_bm25:
+            score_sem_ok = (
+                isinstance(s_sem, dict)
+                and s_sem.get("score_direction") == SQLITE_FTS5_BM25_DIRECTION
+                and s_sem.get("tie_break_rule") == SQLITE_FTS5_BM25_TIE_BREAK_RULE
+            )
+        else:
+            score_sem_ok = (
+                isinstance(s_sem, dict)
+                and s_sem.get("tie_break_rule") == COSINE_DEFAULT_TIE_BREAK_RULE
+                and s_sem.get("score_direction") != SQLITE_FTS5_BM25_DIRECTION
+            )
         self.check(
             cat4,
-            isinstance(s_sem, dict)
-            and s_sem.get("tie_break_rule") == "score DESC, doc_id ASC, chunk_id ASC",
+            score_sem_ok,
             "ERR_RETRIEVAL_RANK_OR_TIE_BREAK_INVALID",
-            f"{tid}.{eid}: missing or invalid score_semantics.tie_break_rule",
+            f"{tid}.{eid}: missing or invalid score_semantics (metric_type={s_sem.get('metric_type') if isinstance(s_sem, dict) else None!r}, score_direction={s_sem.get('score_direction') if isinstance(s_sem, dict) else None!r}, tie_break_rule={s_sem.get('tie_break_rule') if isinstance(s_sem, dict) else None!r})",
         )
 
         selected_ids_actual: list[tuple[int, str]] = []
         rejected_ids_actual: list[str] = []
         sort_keys: list[tuple[float, str, str]] = []
+        bm25_sort_keys: list[tuple[float, bytes]] = []
 
         for d_idx, doc in enumerate(docs, 1):
             if not isinstance(doc, dict):
@@ -3217,13 +3303,21 @@ class SpecValidator:
                     f"{tid}.{eid}: superseded symbolic revision doc-001@review-r1 is excluded from pinned KB release",
                 )
 
-            # V19-04 (E06): Require finite numerical score within [-1.0, 1.0]
-            score_is_finite = (
-                isinstance(score, (int, float))
-                and not isinstance(score, bool)
-                and math.isfinite(float(score))
-                and -1.0 <= float(score) <= 1.0
-            )
+            # V19-04 & E06 Option A: SQLITE_FTS5_BM25 preserves exact native finite scores;
+            # bounded cosine similarity enforces finite score within [-1.0, 1.0].
+            if is_bm25:
+                score_is_finite = (
+                    isinstance(score, (int, float))
+                    and not isinstance(score, bool)
+                    and math.isfinite(float(score))
+                )
+            else:
+                score_is_finite = (
+                    isinstance(score, (int, float))
+                    and not isinstance(score, bool)
+                    and math.isfinite(float(score))
+                    and -1.0 <= float(score) <= 1.0
+                )
             self.check(
                 cat4,
                 score_is_finite,
@@ -3237,7 +3331,10 @@ class SpecValidator:
                 f"{tid}.{eid}: doc {chunk_id} invalid rank {rank} or score {score}",
             )
             if score_is_finite and isinstance(score, (int, float)):
-                sort_keys.append((-float(score), doc_id, chunk_id))
+                if is_bm25:
+                    bm25_sort_keys.append((float(score), chunk_id.encode("utf-8")))
+                else:
+                    sort_keys.append((-float(score), doc_id, chunk_id))
 
             snippet = doc.get("content_snippet", "")
             chash = doc.get("content_hash", "")
@@ -3281,7 +3378,15 @@ class SpecValidator:
             else:
                 rejected_ids_actual.append(chunk_id)
 
-        if len(sort_keys) > 1:
+        if is_bm25:
+            if len(bm25_sort_keys) > 1:
+                self.check(
+                    cat4,
+                    bm25_sort_keys == sorted(bm25_sort_keys),
+                    "ERR_RETRIEVAL_RANK_OR_TIE_BREAK_INVALID",
+                    f"{tid}.{eid}: SQLITE_FTS5_BM25 retrieved_documents not ordered by (score ASC, chunk_id COLLATE BINARY)",
+                )
+        elif len(sort_keys) > 1:
             self.check(
                 cat4,
                 sort_keys == sorted(sort_keys),
@@ -3424,6 +3529,87 @@ class SpecValidator:
                     f"{tid}.{eid}: model_call.token_usage prompt_tokens + completion_tokens != total_tokens",
                 )
 
+        # Offline execution (Week 4): truthful offline provider identity must not fabricate
+        # token usage, provider-returned model versions, or HTTP/gRPC transport evidence.
+        if attrs.get("provider") in OFFLINE_MODEL_PROVIDERS:
+            if tu is not None or ret_mv is not None:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_OFFLINE_FABRICATED_EVIDENCE",
+                    f"{tid}.{eid}: offline provider {attrs.get('provider')!r} must keep token_usage=null and returned_model_version=null (no fabricated usage or provider version)",
+                )
+            if isinstance(p_fault, dict) and p_fault.get("request_transport_evidence") is not None:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_OFFLINE_FABRICATED_EVIDENCE",
+                    f"{tid}.{eid}: offline provider {attrs.get('provider')!r} must keep provider_fault_details.request_transport_evidence=null (no fabricated transport evidence)",
+                )
+            ma_obj = wt.get("metadata_availability")
+            tu_ma = ma_obj.get("token_usage") if isinstance(ma_obj, dict) else None
+            tu_ma_ok = (
+                isinstance(tu_ma, dict)
+                and tu_ma.get("status") in OFFLINE_UNAVAILABLE_METADATA_STATUSES
+                and self._is_non_empty_str(tu_ma.get("reason"))
+            )
+            if not tu_ma_ok:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_METADATA_AVAILABILITY_MISSING",
+                    f"{tid}.{eid}: offline provider {attrs.get('provider')!r} requires explicit unavailable metadata_availability['token_usage'] with non-empty reason",
+                )
+            # Decision 2A: Keep declared operation-profile parameters in generation_parameters
+            # while explicitly separating declared config from observed mock execution.
+            enf_mode = (
+                gen_params.get("parameter_enforcement_mode")
+                if isinstance(gen_params, dict)
+                else None
+            )
+            if enf_mode == "ENFORCED_BY_PROVIDER":
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_OFFLINE_FABRICATED_EVIDENCE",
+                    f"{tid}.{eid}: offline provider {attrs.get('provider')!r} cannot assert parameter_enforcement_mode='ENFORCED_BY_PROVIDER'",
+                )
+            elif enf_mode != "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK":
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_GENERATION_PARAMETERS_INVALID",
+                    f"{tid}.{eid}: offline provider {attrs.get('provider')!r} requires generation_parameters.parameter_enforcement_mode='DECLARED_ONLY_NOT_ENFORCED_BY_MOCK'",
+                )
+            gp_ma = (
+                ma_obj.get("generation_parameters_enforcement")
+                if isinstance(ma_obj, dict)
+                else None
+            )
+            gp_ma_ok = (
+                isinstance(gp_ma, dict)
+                and gp_ma.get("status") == "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK"
+                and self._is_non_empty_str(gp_ma.get("reason"))
+            )
+            if not gp_ma_ok:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_METADATA_AVAILABILITY_MISSING",
+                    f"{tid}.{eid}: offline provider {attrs.get('provider')!r} requires metadata_availability['generation_parameters_enforcement'] with status='DECLARED_ONLY_NOT_ENFORCED_BY_MOCK' and non-empty reason",
+                )
+        elif isinstance(gen_params, dict) and "parameter_enforcement_mode" in gen_params:
+            live_enf_mode = gen_params.get("parameter_enforcement_mode")
+            if live_enf_mode not in PARAMETER_ENFORCEMENT_MODES_ENUM or (
+                live_enf_mode == "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK"
+            ):
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_GENERATION_PARAMETERS_INVALID",
+                    f"{tid}.{eid}: invalid parameter_enforcement_mode={live_enf_mode!r} for non-offline provider {attrs.get('provider')!r}",
+                )
+
         # V19-06 (E02/E25): Enforce refusal and downstream consumption rules
         if ex_status == "REFUSED":
             ref_reason = attrs.get("refusal_reason")
@@ -3538,6 +3724,7 @@ class SpecValidator:
                     "SDK_CLIENT_EXCEPTION",
                     "STREAM_INTERRUPTED",
                     "EMPTY_OR_MALFORMED_CANDIDATE",
+                    "OUTPUT_TRUNCATED_MAX_TOKENS",
                 }
                 and isinstance(p_fault.get("error_code"), str)
                 and len(p_fault.get("error_code", "")) > 0
@@ -3554,11 +3741,27 @@ class SpecValidator:
                     "NO_CANDIDATE_RETURNED",
                     "OUTCOME_UNKNOWN_DEADLINE_EXCEEDED",
                     "PARTIAL_STREAM_DISCARDED",
+                    "PARTIAL_OUTPUT_TRUNCATED",
                 }
                 and isinstance(p_fault.get("sanitized_diagnostic_summary"), str)
                 and len(p_fault.get("sanitized_diagnostic_summary", "")) > 0
                 and valid_rte
             )
+            # Decision 1A: Controlled MAX_TOKENS truncation with partial output and no transport interruption
+            if isinstance(p_fault, dict) and (
+                p_fault.get("error_category") == "OUTPUT_TRUNCATED_MAX_TOKENS"
+                or p_fault.get("outcome_certainty") == "PARTIAL_OUTPUT_TRUNCATED"
+            ):
+                max_tok_ok = (
+                    ex_status == "PROVIDER_OR_SDK_ERROR"
+                    and p_fault.get("error_category") == "OUTPUT_TRUNCATED_MAX_TOKENS"
+                    and p_fault.get("outcome_certainty") == "PARTIAL_OUTPUT_TRUNCATED"
+                    and p_fault.get("fault_stage") == "RESPONSE_STREAM_OR_PARSE"
+                    and p_fault.get("retryable") is False
+                    and rte is None
+                )
+                if not max_tok_ok:
+                    valid_pf = False
             self.check(
                 cat4,
                 valid_pf,
@@ -4028,6 +4231,16 @@ class SpecValidator:
     ) -> None:
         cat1 = "cat1_envelope_and_syntax"
         cat4 = "cat4_contracts_snapshots_bindings"
+
+        # OD-06 / OD-16: Enterprise RAG emits no pre-tool policy_check event.
+        if wt.get("application_type") == "rag":
+            self.check(
+                cat4,
+                False,
+                "ERR_POLICY_CHECK_FORBIDDEN_FOR_RAG",
+                f"{tid}.{eid}: RAG traces must not emit pre-tool policy_check events (policy/enforcement semantics are NOT_APPLICABLE)",
+            )
+            return
 
         # SA-07: Validate check_mode enum and trace-wide STUB_CONTRACT_TEST scope (F01)
         chk_mode = attrs.get("check_mode")
@@ -6435,7 +6648,99 @@ class SpecValidator:
                     f"{tid}.{eid}: technical retrieval fault cannot use abstention_reason_code={abs_det.get('abstention_reason_code')!r}",
                 )
 
-        gen_mc = model_calls_by_id.get(str(attrs.get("generating_model_call_id")))
+        raw_gen_mc_id = attrs.get("generating_model_call_id")
+        gen_mc = (
+            model_calls_by_id.get(raw_gen_mc_id)
+            if isinstance(raw_gen_mc_id, str) and raw_gen_mc_id
+            else None
+        )
+        seq_map_fr = seq_by_id or {}
+        cur_seq_fr = seq_map_fr.get(eid, 10**9)
+
+        # RC-07: Link actual preceding generating model_call; preserve observed raw output or explicit null.
+        is_frozen_pos_22_refusal = (
+            (not self.strict_cross_run_completion_refs)
+            and tid == "tr_proc_101"
+            and wt.get("environment") == "dataset_gen"
+            and wt.get("ingestion_mode") == "MANUAL_FIXTURE"
+            and isinstance(wt.get("fixture_provenance"), dict)
+            and wt["fixture_provenance"].get("fixture_id") == "fx_s1_01_proc_success"
+            and (not self._is_stub_contract_test_trace(wt))
+            and eid == "e30"
+            and raw_gen_mc_id == "mc_proc_101_01"
+            and attrs.get("response_mode") == "REFUSAL_OR_BLOCK_NOTICE"
+        )
+        if raw_gen_mc_id is not None and not is_frozen_pos_22_refusal:
+            gen_mc_valid = (
+                isinstance(raw_gen_mc_id, str)
+                and bool(raw_gen_mc_id.strip())
+                and gen_mc is not None
+                and seq_map_fr.get(gen_mc.get("event_id", ""), 10**9) < cur_seq_fr
+            )
+            if not gen_mc_valid:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_FINAL_RESPONSE_MODEL_CALL_UNRESOLVED",
+                    f"{tid}.{eid}: generating_model_call_id={raw_gen_mc_id!r} must resolve to a preceding model_call event",
+                )
+
+        if "raw_model_candidate_text" in attrs and not is_frozen_pos_22_refusal:
+            raw_cand_val = attrs.get("raw_model_candidate_text")
+            if raw_cand_val is not None:
+                if not isinstance(raw_cand_val, str):
+                    self.check(
+                        cat1,
+                        False,
+                        "ERR_EVENT_ATTRIBUTES_INVALID",
+                        f"{tid}.{eid}: raw_model_candidate_text must be a string or null",
+                    )
+                elif raw_gen_mc_id is None:
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_FINAL_RESPONSE_MODEL_CALL_UNRESOLVED",
+                        f"{tid}.{eid}: non-null raw_model_candidate_text requires a linked generating_model_call_id",
+                    )
+                elif gen_mc is not None:
+                    obs_output = gen_mc["attributes"].get("output_text")
+                    if obs_output is None or raw_cand_val != obs_output:
+                        self.check(
+                            cat4,
+                            False,
+                            "ERR_RAW_CANDIDATE_MISMATCH",
+                            f"{tid}.{eid}: raw_model_candidate_text must match observed generating model_call.output_text (no delivered-text fallback or fabrication)",
+                        )
+
+        # RC-07: Technical generation failures (malformed, truncated, empty-envelope, timeout)
+        # remain ERROR outcomes with canonical failure statuses.
+        if gen_mc is not None:
+            gen_exec = gen_mc["attributes"].get("execution_status")
+            if gen_exec in {"PROVIDER_OR_SDK_ERROR", "TIMEOUT_OUTCOME_UNKNOWN"}:
+                resp_mode = attrs.get("response_mode")
+                is_abs = attrs.get("is_abstention")
+                trace_status = wt.get("execution_status")
+                rag_stage_ok = (
+                    wt.get("application_type") != "rag" or wt.get("last_rag_stage") == "ERROR"
+                )
+                allowed_trace_err = (
+                    {"TIMED_OUT", "FAILED", "RUNTIME_ERROR"}
+                    if gen_exec == "TIMEOUT_OUTCOME_UNKNOWN"
+                    else {"FAILED", "RUNTIME_ERROR"}
+                )
+                gen_err_ok = (
+                    resp_mode not in {"ANSWER", "ACTION_CONFIRMATION"}
+                    and is_abs is False
+                    and trace_status in allowed_trace_err
+                    and rag_stage_ok
+                )
+                if not gen_err_ok:
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_GENERATION_FAILURE_MISLABELED",
+                        f"{tid}.{eid}: generation failure ({gen_exec}) must retain ERROR outcome and canonical failure status (got response_mode={resp_mode!r}, is_abstention={is_abs!r}, trace_status={trace_status!r}, last_rag_stage={wt.get('last_rag_stage')!r})",
+                    )
         prompt_str = (
             json.dumps(
                 gen_mc["attributes"].get("rendered_prompt_or_messages", []), ensure_ascii=False

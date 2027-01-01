@@ -524,9 +524,9 @@ def test_validator_v1_13_0_and_sdk_v0_5_1_synchronized() -> None:
         hashlib.sha256(pkg_val.read_bytes()).hexdigest()
         == hashlib.sha256(script_val.read_bytes()).hexdigest()
     )
-    assert VALIDATOR_VERSION == "1.14.0"
-    assert schema_validator.VALIDATOR_VERSION == "1.14.0"
-    assert SDK_VERSION == "0.5.2-week3-stub-contract-test"
+    assert VALIDATOR_VERSION == "1.15.0"
+    assert schema_validator.VALIDATOR_VERSION == "1.15.0"
+    assert SDK_VERSION == "0.5.3-week4-rag-amendment"
 
 
 # ---------------------------------------------------------------------------
@@ -548,7 +548,7 @@ def test_combined_d1_d2_d3_stub_envelope_passes_tier1_and_l2(strict_refs: bool) 
             require_verified_policy_retrieval=False,
         )
         assert res.passed is True, res.failures
-        assert res.validator_version == "1.14.0"
+        assert res.validator_version == "1.15.0"
 
 
 @pytest.mark.parametrize("strict_refs", [False, True])

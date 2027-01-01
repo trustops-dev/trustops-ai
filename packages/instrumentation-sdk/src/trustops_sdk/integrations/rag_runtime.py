@@ -10,13 +10,19 @@ from ..identifiers import compute_content_hash
 from ..span_builder import SpanEnvelope
 from ..validate_s1_01_schema_v1_11 import (
     BARE_SHA256_RE,
+    OFFLINE_MODEL_PROVIDERS,
     PREFIXED_SHA256_RE,
+    RETRIEVAL_FAULT_ENGINES,
     RETRIEVAL_TECHNICAL_FAULT_STATUSES,
+    SQLITE_FTS5_BM25_DIRECTION,
+    SQLITE_FTS5_BM25_METRIC,
+    SQLITE_FTS5_BM25_TIE_BREAK_RULE,
     UNSANITIZED_FAULT_RE,
     is_strict_int,
 )
 
 CANONICAL_TIE_BREAK_RULE = "score DESC, doc_id ASC, chunk_id ASC"
+OFFLINE_PROVIDER_ID = "offline_deterministic_mock"
 
 _ALLOWED_FAULT_STAGES = frozenset(
     {
@@ -24,14 +30,6 @@ _ALLOWED_FAULT_STAGES = frozenset(
         "CORPUS_PIN_VERIFICATION",
         "INDEX_OR_SQL_DISPATCH",
         "RESULT_DESERIALIZATION",
-    }
-)
-_ALLOWED_FAULT_ENGINES = frozenset(
-    {
-        "pgvector_sql",
-        "exact_cosine_fallback",
-        "gemini_embedding",
-        "policy_kb_loader",
     }
 )
 _ALLOWED_FAULT_CATEGORIES = frozenset(
@@ -67,7 +65,6 @@ def _normalize_canonical_score(raw_score: float, *, higher_is_better: bool) -> f
     if higher_is_better and -1.0 <= val <= 1.0:
         return round(val, 6)
     if not higher_is_better:
-        # Lower distance or more-negative BM25 maps to higher relevance in (0, 1].
         if val >= 0.0:
             return round(1.0 / (1.0 + val), 6)
         return round(1.0 - (1.0 / (1.0 + abs(val))), 6)
@@ -80,6 +77,217 @@ class RagRuntimeEmitter:
     def __init__(self, trace_context: TraceContext, *, actor: str = "rag_assistant") -> None:
         self._ctx = trace_context
         self._actor = actor
+
+    @staticmethod
+    def build_offline_metadata_availability(
+        *,
+        token_reason: str = "Offline deterministic mock execution produces no LLM token usage.",
+        transport_reason: str = "Offline deterministic mock executes locally without network transport.",
+        latency_status: str = "AVAILABLE",
+        latency_reason: str | None = None,
+        retriever_scores_status: str = "AVAILABLE",
+        retriever_scores_reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Build truthful metadata_availability declarations for offline RAG execution."""
+        if not isinstance(token_reason, str) or not token_reason.strip():
+            raise ValueError("token_reason must be a non-empty string.")
+        if not isinstance(transport_reason, str) or not transport_reason.strip():
+            raise ValueError("transport_reason must be a non-empty string.")
+        return {
+            "token_usage": {
+                "status": "UNAVAILABLE_OFFLINE_MOCK",
+                "reason": token_reason.strip(),
+            },
+            "provider_transport_evidence": {
+                "status": "NOT_APPLICABLE_OFFLINE_MOCK",
+                "reason": transport_reason.strip(),
+            },
+            "returned_model_version": {
+                "status": "UNAVAILABLE_OFFLINE_MOCK",
+                "reason": "Offline deterministic mock has no remote provider build version.",
+            },
+            "generation_parameters_enforcement": {
+                "status": "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK",
+                "reason": (
+                    "Declared operation-profile generation_parameters are preserved for schema "
+                    "parity; the deterministic mock neither samples nor enforces a token cap."
+                ),
+            },
+            "latency_ms": {"status": latency_status, "reason": latency_reason},
+            "retriever_scores": {
+                "status": retriever_scores_status,
+                "reason": retriever_scores_reason,
+            },
+        }
+
+    @staticmethod
+    def build_offline_declared_generation_parameters(
+        *,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        max_output_tokens: int = 1024,
+        structured_output_schema: str = "RagGroundedAnswer_v1",
+    ) -> dict[str, Any]:
+        """Build declared-only generation_parameters for deterministic offline mock calls (Decision 2A)."""
+        return {
+            "temperature": temperature,
+            "top_p": top_p,
+            "max_output_tokens": max_output_tokens,
+            "structured_output_schema": structured_output_schema,
+            "parameter_enforcement_mode": "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK",
+        }
+
+    @staticmethod
+    def build_max_tokens_truncation_fault_details(
+        *,
+        provider: str,
+        error_code: str = "ERR_OUTPUT_TRUNCATED_MAX_TOKENS",
+        sanitized_diagnostic_summary: str = (
+            "Model generation reached configured max_output_tokens with partial output "
+            "and no transport interruption."
+        ),
+        http_status: int | None = None,
+        grpc_status_code: str | None = None,
+    ) -> dict[str, Any]:
+        """Build canonical Decision 1A provider_fault_details for controlled MAX_TOKENS truncation."""
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("provider must be a non-empty string.")
+        if not isinstance(error_code, str) or not error_code.strip():
+            raise ValueError("error_code must be a non-empty string.")
+        summary = " ".join(sanitized_diagnostic_summary.splitlines()).strip()
+        summary = UNSANITIZED_FAULT_RE.sub("[REDACTED]", summary)[:240]
+        if not summary:
+            raise ValueError("sanitized_diagnostic_summary must be non-empty.")
+        return {
+            "fault_stage": "RESPONSE_STREAM_OR_PARSE",
+            "provider": provider.strip(),
+            "error_category": "OUTPUT_TRUNCATED_MAX_TOKENS",
+            "error_code": error_code.strip(),
+            "http_status": http_status,
+            "grpc_status_code": grpc_status_code,
+            "retryable": False,
+            "outcome_certainty": "PARTIAL_OUTPUT_TRUNCATED",
+            "sanitized_diagnostic_summary": summary,
+            "request_transport_evidence": None,
+        }
+
+    @staticmethod
+    def build_sqlite_fts5_bm25_score_semantics(
+        *,
+        score_availability: str = "AVAILABLE",
+    ) -> dict[str, Any]:
+        """Build canonical E06 Option A SQLITE_FTS5_BM25 score_semantics metadata."""
+        return {
+            "metric_type": SQLITE_FTS5_BM25_METRIC,
+            "score_direction": SQLITE_FTS5_BM25_DIRECTION,
+            "score_availability": score_availability,
+            "tie_break_rule": SQLITE_FTS5_BM25_TIE_BREAK_RULE,
+        }
+
+    @staticmethod
+    def build_bm25_retrieved_document(
+        *,
+        doc_id: str,
+        chunk_id: str,
+        doc_version: str,
+        source_id: str,
+        rank: int,
+        score: float,
+        content_snippet: str,
+        included_in_prompt: bool,
+        selection_or_exclusion_reason: str,
+        prompt_context_order: int | None = None,
+        canonical_chunk_slice: str | None = None,
+        formatting_prefix_applied: str = "",
+        source_metadata: dict[str, Any] | None = None,
+        source_document_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a retrieved_documents[] entry preserving exact native finite BM25 scores."""
+        if not is_strict_int(rank) or rank < 1:
+            raise ValueError(f"rank must be a positive int, got {rank!r}")
+        if (
+            not isinstance(score, (int, float))
+            or isinstance(score, bool)
+            or not math.isfinite(float(score))
+        ):
+            raise ValueError(f"BM25 score must be a finite number, got {score!r}")
+        doc: dict[str, Any] = {
+            "doc_id": doc_id,
+            "chunk_id": chunk_id,
+            "doc_version": doc_version,
+            "source_id": source_id,
+            "rank": rank,
+            "score": score,
+            "content_snippet": content_snippet,
+            "content_hash": compute_content_hash(content_snippet),
+            "included_in_prompt": included_in_prompt,
+            "selection_or_exclusion_reason": selection_or_exclusion_reason,
+            "source_metadata": dict(source_metadata) if source_metadata is not None else {},
+        }
+        if source_document_sha256 is not None:
+            if BARE_SHA256_RE.match(source_document_sha256) is None:
+                raise ValueError(
+                    "source_document_sha256 must be a bare 64-character lowercase hex SHA-256."
+                )
+            doc["source_document_sha256"] = source_document_sha256
+        if included_in_prompt:
+            if not is_strict_int(prompt_context_order) or prompt_context_order < 1:
+                raise ValueError(
+                    "included_in_prompt=True requires positive int prompt_context_order."
+                )
+            resolved_slice = (
+                canonical_chunk_slice if canonical_chunk_slice is not None else content_snippet
+            )
+            if resolved_slice not in content_snippet:
+                raise ValueError("canonical_chunk_slice must be a substring of content_snippet.")
+            start_idx = content_snippet.index(resolved_slice)
+            doc["prompt_context_order"] = prompt_context_order
+            doc["canonical_chunk_slice"] = resolved_slice
+            doc["canonical_chunk_char_span"] = {
+                "start": start_idx,
+                "end": start_idx + len(resolved_slice),
+            }
+            doc["formatting_prefix_applied"] = formatting_prefix_applied
+            doc["exact_selected_text"] = f"{formatting_prefix_applied}{resolved_slice}"
+        else:
+            doc["prompt_context_order"] = None
+            doc["canonical_chunk_slice"] = None
+            doc["canonical_chunk_char_span"] = None
+            doc["formatting_prefix_applied"] = None
+            doc["exact_selected_text"] = None
+        return doc
+
+    @staticmethod
+    def build_sqlite_fts5_retrieval_fault_details(
+        *,
+        fault_stage: str = "INDEX_OR_SQL_DISPATCH",
+        error_category: str = "VECTOR_STORE_OR_SQL_ERROR",
+        error_code: str = "ERR_SQLITE_FTS5_QUERY_FAILED",
+        retryable: bool = False,
+        outcome_certainty: str = "NO_RESULTS_RETURNED_ENGINE_FAULT",
+        sanitized_diagnostic_summary: str = "SQLite FTS5 retrieval query failed.",
+        provider_or_engine: str = "sqlite_fts5",
+    ) -> dict[str, Any]:
+        """Build canonical sanitized retrieval_fault_details for sqlite_fts5 faults."""
+        if provider_or_engine not in RETRIEVAL_FAULT_ENGINES:
+            raise ValueError(f"Unsupported retrieval fault engine: {provider_or_engine!r}")
+        if not isinstance(error_code, str) or not error_code.strip():
+            raise ValueError("error_code must be a non-empty string.")
+        if not isinstance(retryable, bool):
+            raise ValueError("retryable must be a boolean.")
+        summary = " ".join(sanitized_diagnostic_summary.splitlines()).strip()
+        summary = UNSANITIZED_FAULT_RE.sub("[REDACTED]", summary)[:240]
+        if not summary:
+            raise ValueError("sanitized_diagnostic_summary must be non-empty.")
+        return {
+            "fault_stage": fault_stage,
+            "provider_or_engine": provider_or_engine,
+            "error_category": error_category,
+            "error_code": error_code.strip(),
+            "retryable": retryable,
+            "outcome_certainty": outcome_certainty,
+            "sanitized_diagnostic_summary": summary,
+        }
 
     @staticmethod
     def build_rag_request(
@@ -353,7 +561,7 @@ class RagRuntimeEmitter:
         """Build a canonical 7-key sanitized retrieval_fault_details object."""
         if fault_stage not in _ALLOWED_FAULT_STAGES:
             raise ValueError(f"Unsupported fault_stage: {fault_stage!r}")
-        if provider_or_engine not in _ALLOWED_FAULT_ENGINES:
+        if provider_or_engine not in RETRIEVAL_FAULT_ENGINES:
             raise ValueError(f"Unsupported provider_or_engine: {provider_or_engine!r}")
         if error_category not in _ALLOWED_FAULT_CATEGORIES:
             raise ValueError(f"Unsupported error_category: {error_category!r}")
@@ -535,6 +743,30 @@ class RagRuntimeEmitter:
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record a RAG generation call without fabricating unavailable token metrics."""
+        if provider in OFFLINE_MODEL_PROVIDERS:
+            if token_usage is not None:
+                raise ValueError(
+                    f"Offline provider {provider!r} must keep token_usage=None (no fabricated usage)."
+                )
+            if returned_model_version is not None:
+                raise ValueError(
+                    f"Offline provider {provider!r} must keep returned_model_version=None."
+                )
+            if (
+                isinstance(provider_fault_details, dict)
+                and provider_fault_details.get("request_transport_evidence") is not None
+            ):
+                raise ValueError(
+                    f"Offline provider {provider!r} must keep request_transport_evidence=None."
+                )
+            if (
+                isinstance(generation_parameters, dict)
+                and generation_parameters.get("parameter_enforcement_mode")
+                == "ENFORCED_BY_PROVIDER"
+            ):
+                raise ValueError(
+                    f"Offline provider {provider!r} cannot assert parameter_enforcement_mode='ENFORCED_BY_PROVIDER'."
+                )
         attrs: dict[str, Any] = {
             "model_call_id": model_call_id,
             "step_purpose": "rag_answer_generation",
@@ -588,17 +820,16 @@ class RagRuntimeEmitter:
         event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Record the terminal RAG response or abstention with explicit citation/span fields."""
-        raw_candidate = (
-            raw_model_candidate_text
-            if raw_model_candidate_text is not None
-            else (delivered_response_text if generating_model_call_id is not None else None)
-        )
+        """Record the terminal RAG response or abstention with explicit citation/span fields.
+
+        RC-07: Preserves observed raw_model_candidate_text verbatim and uses explicit None
+        when absent (never falls back to delivered_response_text).
+        """
         attrs: dict[str, Any] = {
             "generating_model_call_id": generating_model_call_id,
             "response_mode": response_mode,
             "delivered_response_text": delivered_response_text,
-            "raw_model_candidate_text": raw_candidate,
+            "raw_model_candidate_text": raw_model_candidate_text,
             "is_abstention": is_abstention,
             "abstention_details": abstention_details,
             "visible_citations": visible_citations if visible_citations is not None else [],
@@ -774,6 +1005,7 @@ class RagPipelineTraceAdapter:
             )
             self._emitter.record_final_response(
                 generating_model_call_id=None,
+                raw_model_candidate_text=None,
                 response_mode="ERROR",
                 delivered_response_text=delivered_text,
                 is_abstention=False,
@@ -797,7 +1029,6 @@ class RagPipelineTraceAdapter:
         )
         selected_id_set = set(selected_ids_raw)
 
-        # Normalize scores and enforce canonical tie-break order (-score, doc_id, chunk_id)
         prepared_entries: list[tuple[float, str, str, Any]] = []
         for item in retrieved:
             doc_id = str(_attr_or_key(item, "document_id") or _attr_or_key(item, "doc_id"))
@@ -916,6 +1147,7 @@ class RagPipelineTraceAdapter:
         # 3. Optional generation model call (only when selected evidence produced a candidate)
         delivered_text = str(_attr_or_key(result, "text", ""))
         used_model_call_id: str | None = None
+        observed_candidate_output: str | None = None
         if candidate is not None and selected_chunk_ids:
             rendered_blocks = [
                 str(docs_by_chunk_id[cid]["exact_selected_text"]) for cid in selected_chunk_ids
@@ -923,7 +1155,7 @@ class RagPipelineTraceAdapter:
             rendered_context = "\n".join(rendered_blocks)
             claim_str = str(_attr_or_key(candidate, "claim", ""))
             marker_str = str(_attr_or_key(candidate, "citation_marker", ""))
-            candidate_output = f"{claim_str} {marker_str}".strip()
+            observed_candidate_output = f"{claim_str} {marker_str}".strip()
             self._emitter.record_model_call(
                 model_call_id=model_call_id,
                 provider=self._provider,
@@ -942,7 +1174,7 @@ class RagPipelineTraceAdapter:
                         "content": f"Context:\n{rendered_context}\nQuestion: {query_text}",
                     },
                 ],
-                output_text=candidate_output,
+                output_text=observed_candidate_output,
                 token_usage=token_usage,
                 returned_model_version=self._returned_model_version,
                 effective_config_ref=self._effective_config_ref,
@@ -1013,6 +1245,7 @@ class RagPipelineTraceAdapter:
 
             self._emitter.record_final_response(
                 generating_model_call_id=used_model_call_id,
+                raw_model_candidate_text=observed_candidate_output,
                 response_mode="ANSWER",
                 delivered_response_text=delivered_text,
                 is_abstention=False,
@@ -1038,11 +1271,8 @@ class RagPipelineTraceAdapter:
         raw_cand_text: str | None = None
         mod_status = "UNCHANGED"
         mod_reason: str | None = None
-        if used_model_call_id is not None and candidate is not None:
-            raw_cand_text = (
-                f"{_attr_or_key(candidate, 'claim', '')} "
-                f"{_attr_or_key(candidate, 'citation_marker', '')}"
-            ).strip()
+        if used_model_call_id is not None and observed_candidate_output is not None:
+            raw_cand_text = observed_candidate_output
             mod_status = "REPLACED_WITH_ABSTENTION"
             mod_reason = reason_code
 
