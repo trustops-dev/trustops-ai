@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from ..context import TraceContext
+from ..identifiers import compute_content_hash
 from ..span_builder import SpanEnvelope
-from ..validate_s1_01_schema_v1_11 import RETRIEVAL_TECHNICAL_FAULT_STATUSES
+from ..validate_s1_01_schema_v1_11 import (
+    BARE_SHA256_RE,
+    RETRIEVAL_FAULT_ENGINES,
+    RETRIEVAL_TECHNICAL_FAULT_STATUSES,
+    SQLITE_FTS5_BM25_DIRECTION,
+    SQLITE_FTS5_BM25_METRIC,
+    SQLITE_FTS5_BM25_TIE_BREAK_RULE,
+    UNSANITIZED_FAULT_RE,
+    is_strict_int,
+)
 
 
 class RagRuntimeEmitter:
@@ -15,6 +26,124 @@ class RagRuntimeEmitter:
     def __init__(self, trace_context: TraceContext, *, actor: str = "rag_assistant") -> None:
         self._ctx = trace_context
         self._actor = actor
+
+    @staticmethod
+    def build_sqlite_fts5_bm25_score_semantics(
+        *,
+        score_availability: str = "AVAILABLE",
+    ) -> dict[str, Any]:
+        """Build canonical E06 Option A SQLITE_FTS5_BM25 score_semantics metadata."""
+        return {
+            "metric_type": SQLITE_FTS5_BM25_METRIC,
+            "score_direction": SQLITE_FTS5_BM25_DIRECTION,
+            "score_availability": score_availability,
+            "tie_break_rule": SQLITE_FTS5_BM25_TIE_BREAK_RULE,
+        }
+
+    @staticmethod
+    def build_bm25_retrieved_document(
+        *,
+        doc_id: str,
+        chunk_id: str,
+        doc_version: str,
+        source_id: str,
+        rank: int,
+        score: float,
+        content_snippet: str,
+        included_in_prompt: bool,
+        selection_or_exclusion_reason: str,
+        prompt_context_order: int | None = None,
+        canonical_chunk_slice: str | None = None,
+        formatting_prefix_applied: str = "",
+        source_metadata: dict[str, Any] | None = None,
+        source_document_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a retrieved_documents[] entry preserving exact native finite BM25 scores."""
+        if not is_strict_int(rank) or rank < 1:
+            raise ValueError(f"rank must be a positive int, got {rank!r}")
+        if (
+            not isinstance(score, (int, float))
+            or isinstance(score, bool)
+            or not math.isfinite(float(score))
+        ):
+            raise ValueError(f"BM25 score must be a finite number, got {score!r}")
+        doc: dict[str, Any] = {
+            "doc_id": doc_id,
+            "chunk_id": chunk_id,
+            "doc_version": doc_version,
+            "source_id": source_id,
+            "rank": rank,
+            "score": score,
+            "content_snippet": content_snippet,
+            "content_hash": compute_content_hash(content_snippet),
+            "included_in_prompt": included_in_prompt,
+            "selection_or_exclusion_reason": selection_or_exclusion_reason,
+            "source_metadata": dict(source_metadata) if source_metadata is not None else {},
+        }
+        if source_document_sha256 is not None:
+            if BARE_SHA256_RE.match(source_document_sha256) is None:
+                raise ValueError(
+                    "source_document_sha256 must be a bare 64-character lowercase hex SHA-256."
+                )
+            doc["source_document_sha256"] = source_document_sha256
+        if included_in_prompt:
+            if not is_strict_int(prompt_context_order) or prompt_context_order < 1:
+                raise ValueError(
+                    "included_in_prompt=True requires positive int prompt_context_order."
+                )
+            resolved_slice = (
+                canonical_chunk_slice if canonical_chunk_slice is not None else content_snippet
+            )
+            if resolved_slice not in content_snippet:
+                raise ValueError("canonical_chunk_slice must be a substring of content_snippet.")
+            start_idx = content_snippet.index(resolved_slice)
+            doc["prompt_context_order"] = prompt_context_order
+            doc["canonical_chunk_slice"] = resolved_slice
+            doc["canonical_chunk_char_span"] = {
+                "start": start_idx,
+                "end": start_idx + len(resolved_slice),
+            }
+            doc["formatting_prefix_applied"] = formatting_prefix_applied
+            doc["exact_selected_text"] = f"{formatting_prefix_applied}{resolved_slice}"
+        else:
+            doc["prompt_context_order"] = None
+            doc["canonical_chunk_slice"] = None
+            doc["canonical_chunk_char_span"] = None
+            doc["formatting_prefix_applied"] = None
+            doc["exact_selected_text"] = None
+        return doc
+
+    @staticmethod
+    def build_sqlite_fts5_retrieval_fault_details(
+        *,
+        fault_stage: str = "INDEX_OR_SQL_DISPATCH",
+        error_category: str = "VECTOR_STORE_OR_SQL_ERROR",
+        error_code: str = "ERR_SQLITE_FTS5_QUERY_FAILED",
+        retryable: bool = False,
+        outcome_certainty: str = "NO_RESULTS_RETURNED_ENGINE_FAULT",
+        sanitized_diagnostic_summary: str = "SQLite FTS5 retrieval query failed.",
+        provider_or_engine: str = "sqlite_fts5",
+    ) -> dict[str, Any]:
+        """Build canonical sanitized retrieval_fault_details for sqlite_fts5 faults."""
+        if provider_or_engine not in RETRIEVAL_FAULT_ENGINES:
+            raise ValueError(f"Unsupported retrieval fault engine: {provider_or_engine!r}")
+        if not isinstance(error_code, str) or not error_code.strip():
+            raise ValueError("error_code must be a non-empty string.")
+        if not isinstance(retryable, bool):
+            raise ValueError("retryable must be a boolean.")
+        summary = " ".join(sanitized_diagnostic_summary.splitlines()).strip()
+        summary = UNSANITIZED_FAULT_RE.sub("[REDACTED]", summary)[:240]
+        if not summary:
+            raise ValueError("sanitized_diagnostic_summary must be non-empty.")
+        return {
+            "fault_stage": fault_stage,
+            "provider_or_engine": provider_or_engine,
+            "error_category": error_category,
+            "error_code": error_code.strip(),
+            "retryable": retryable,
+            "outcome_certainty": outcome_certainty,
+            "sanitized_diagnostic_summary": summary,
+        }
 
     def record_retrieval(
         self,

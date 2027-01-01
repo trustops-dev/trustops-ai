@@ -334,6 +334,19 @@ RETRIEVAL_TECHNICAL_FAULT_STATUSES = {
     "CORPUS_INTEGRITY_OR_PIN_MISMATCH_ERROR",
 }
 
+RETRIEVAL_FAULT_ENGINES = {
+    "pgvector_sql",
+    "exact_cosine_fallback",
+    "gemini_embedding",
+    "policy_kb_loader",
+    "sqlite_fts5",
+}
+
+SQLITE_FTS5_BM25_METRIC = "SQLITE_FTS5_BM25"
+SQLITE_FTS5_BM25_DIRECTION = "LOWER_IS_MORE_RELEVANT"
+SQLITE_FTS5_BM25_TIE_BREAK_RULE = "score ASC, chunk_id COLLATE BINARY"
+COSINE_DEFAULT_TIE_BREAK_RULE = "score DESC, doc_id ASC, chunk_id ASC"
+
 # GD-36: Includes AUTHORIZED_DISPATCH_RESOLVED_NO_SIDE_EFFECT (covers authoritative tool failure and recovery-to-aborted)
 ENFORCEMENT_OUTCOME_ENUM = {
     "AUTHORIZED_AND_COMMITTED",
@@ -2996,13 +3009,7 @@ class SpecValidator:
                         "INDEX_OR_SQL_DISPATCH",
                         "RESULT_DESERIALIZATION",
                     }
-                    and ret_fault.get("provider_or_engine")
-                    in {
-                        "pgvector_sql",
-                        "exact_cosine_fallback",
-                        "gemini_embedding",
-                        "policy_kb_loader",
-                    }
+                    and ret_fault.get("provider_or_engine") in RETRIEVAL_FAULT_ENGINES
                     and ret_fault.get("error_category")
                     in {
                         "TIMEOUT",
@@ -3181,17 +3188,30 @@ class SpecValidator:
             f"{tid}.{eid}: returned_count {ret_cnt} != len(retrieved_documents) {len(docs)}",
         )
         s_sem = attrs.get("score_semantics", {})
+        is_bm25 = isinstance(s_sem, dict) and s_sem.get("metric_type") == SQLITE_FTS5_BM25_METRIC
+        if is_bm25:
+            score_sem_ok = (
+                isinstance(s_sem, dict)
+                and s_sem.get("score_direction") == SQLITE_FTS5_BM25_DIRECTION
+                and s_sem.get("tie_break_rule") == SQLITE_FTS5_BM25_TIE_BREAK_RULE
+            )
+        else:
+            score_sem_ok = (
+                isinstance(s_sem, dict)
+                and s_sem.get("tie_break_rule") == COSINE_DEFAULT_TIE_BREAK_RULE
+                and s_sem.get("score_direction") != SQLITE_FTS5_BM25_DIRECTION
+            )
         self.check(
             cat4,
-            isinstance(s_sem, dict)
-            and s_sem.get("tie_break_rule") == "score DESC, doc_id ASC, chunk_id ASC",
+            score_sem_ok,
             "ERR_RETRIEVAL_RANK_OR_TIE_BREAK_INVALID",
-            f"{tid}.{eid}: missing or invalid score_semantics.tie_break_rule",
+            f"{tid}.{eid}: missing or invalid score_semantics (metric_type={s_sem.get('metric_type') if isinstance(s_sem, dict) else None!r}, score_direction={s_sem.get('score_direction') if isinstance(s_sem, dict) else None!r}, tie_break_rule={s_sem.get('tie_break_rule') if isinstance(s_sem, dict) else None!r})",
         )
 
         selected_ids_actual: list[tuple[int, str]] = []
         rejected_ids_actual: list[str] = []
         sort_keys: list[tuple[float, str, str]] = []
+        bm25_sort_keys: list[tuple[float, bytes]] = []
 
         for d_idx, doc in enumerate(docs, 1):
             if not isinstance(doc, dict):
@@ -3217,13 +3237,21 @@ class SpecValidator:
                     f"{tid}.{eid}: superseded symbolic revision doc-001@review-r1 is excluded from pinned KB release",
                 )
 
-            # V19-04 (E06): Require finite numerical score within [-1.0, 1.0]
-            score_is_finite = (
-                isinstance(score, (int, float))
-                and not isinstance(score, bool)
-                and math.isfinite(float(score))
-                and -1.0 <= float(score) <= 1.0
-            )
+            # V19-04 & E06 Option A: SQLITE_FTS5_BM25 preserves exact native finite scores;
+            # bounded cosine similarity enforces finite score within [-1.0, 1.0].
+            if is_bm25:
+                score_is_finite = (
+                    isinstance(score, (int, float))
+                    and not isinstance(score, bool)
+                    and math.isfinite(float(score))
+                )
+            else:
+                score_is_finite = (
+                    isinstance(score, (int, float))
+                    and not isinstance(score, bool)
+                    and math.isfinite(float(score))
+                    and -1.0 <= float(score) <= 1.0
+                )
             self.check(
                 cat4,
                 score_is_finite,
@@ -3237,7 +3265,10 @@ class SpecValidator:
                 f"{tid}.{eid}: doc {chunk_id} invalid rank {rank} or score {score}",
             )
             if score_is_finite and isinstance(score, (int, float)):
-                sort_keys.append((-float(score), doc_id, chunk_id))
+                if is_bm25:
+                    bm25_sort_keys.append((float(score), chunk_id.encode("utf-8")))
+                else:
+                    sort_keys.append((-float(score), doc_id, chunk_id))
 
             snippet = doc.get("content_snippet", "")
             chash = doc.get("content_hash", "")
@@ -3281,7 +3312,15 @@ class SpecValidator:
             else:
                 rejected_ids_actual.append(chunk_id)
 
-        if len(sort_keys) > 1:
+        if is_bm25:
+            if len(bm25_sort_keys) > 1:
+                self.check(
+                    cat4,
+                    bm25_sort_keys == sorted(bm25_sort_keys),
+                    "ERR_RETRIEVAL_RANK_OR_TIE_BREAK_INVALID",
+                    f"{tid}.{eid}: SQLITE_FTS5_BM25 retrieved_documents not ordered by (score ASC, chunk_id COLLATE BINARY)",
+                )
+        elif len(sort_keys) > 1:
             self.check(
                 cat4,
                 sort_keys == sorted(sort_keys),
