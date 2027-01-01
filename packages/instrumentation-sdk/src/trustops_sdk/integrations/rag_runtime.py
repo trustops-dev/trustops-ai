@@ -58,11 +58,69 @@ class RagRuntimeEmitter:
                 "status": "UNAVAILABLE_OFFLINE_MOCK",
                 "reason": "Offline deterministic mock has no remote provider build version.",
             },
+            "generation_parameters_enforcement": {
+                "status": "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK",
+                "reason": (
+                    "Declared operation-profile generation_parameters are preserved for schema "
+                    "parity; the deterministic mock neither samples nor enforces a token cap."
+                ),
+            },
             "latency_ms": {"status": latency_status, "reason": latency_reason},
             "retriever_scores": {
                 "status": retriever_scores_status,
                 "reason": retriever_scores_reason,
             },
+        }
+
+    @staticmethod
+    def build_offline_declared_generation_parameters(
+        *,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        max_output_tokens: int = 1024,
+        structured_output_schema: str = "RagGroundedAnswer_v1",
+    ) -> dict[str, Any]:
+        """Build declared-only generation_parameters for deterministic offline mock calls (Decision 2A)."""
+        return {
+            "temperature": temperature,
+            "top_p": top_p,
+            "max_output_tokens": max_output_tokens,
+            "structured_output_schema": structured_output_schema,
+            "parameter_enforcement_mode": "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK",
+        }
+
+    @staticmethod
+    def build_max_tokens_truncation_fault_details(
+        *,
+        provider: str,
+        error_code: str = "ERR_OUTPUT_TRUNCATED_MAX_TOKENS",
+        sanitized_diagnostic_summary: str = (
+            "Model generation reached configured max_output_tokens with partial output "
+            "and no transport interruption."
+        ),
+        http_status: int | None = None,
+        grpc_status_code: str | None = None,
+    ) -> dict[str, Any]:
+        """Build canonical Decision 1A provider_fault_details for controlled MAX_TOKENS truncation."""
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("provider must be a non-empty string.")
+        if not isinstance(error_code, str) or not error_code.strip():
+            raise ValueError("error_code must be a non-empty string.")
+        summary = " ".join(sanitized_diagnostic_summary.splitlines()).strip()
+        summary = UNSANITIZED_FAULT_RE.sub("[REDACTED]", summary)[:240]
+        if not summary:
+            raise ValueError("sanitized_diagnostic_summary must be non-empty.")
+        return {
+            "fault_stage": "RESPONSE_STREAM_OR_PARSE",
+            "provider": provider.strip(),
+            "error_category": "OUTPUT_TRUNCATED_MAX_TOKENS",
+            "error_code": error_code.strip(),
+            "http_status": http_status,
+            "grpc_status_code": grpc_status_code,
+            "retryable": False,
+            "outcome_certainty": "PARTIAL_OUTPUT_TRUNCATED",
+            "sanitized_diagnostic_summary": summary,
+            "request_transport_evidence": None,
         }
 
     @staticmethod
@@ -278,6 +336,14 @@ class RagRuntimeEmitter:
             ):
                 raise ValueError(
                     f"Offline provider {provider!r} must keep request_transport_evidence=None."
+                )
+            if (
+                isinstance(generation_parameters, dict)
+                and generation_parameters.get("parameter_enforcement_mode")
+                == "ENFORCED_BY_PROVIDER"
+            ):
+                raise ValueError(
+                    f"Offline provider {provider!r} cannot assert parameter_enforcement_mode='ENFORCED_BY_PROVIDER'."
                 )
         attrs: dict[str, Any] = {
             "model_call_id": model_call_id,

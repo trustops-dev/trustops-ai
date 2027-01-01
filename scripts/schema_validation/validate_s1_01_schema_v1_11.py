@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Standalone Reproducible Specification & Semantic Contract Validator for S1-01 (Draft v1.14)
-Target Specification: updated_schemas_v18.md + schema_v1_18_1_stub_contract_test_amendment.md + schema_v1_18_2_increment_2d_amendment.md + schema_v1_18_3_unknown_outcome_amendment.md
-Version: 1.14.0
+Standalone Reproducible Specification & Semantic Contract Validator for S1-01 (Draft v1.15)
+Target Specification: updated_schemas_v18.md + schema_v1_18_1_stub_contract_test_amendment.md + schema_v1_18_2_increment_2d_amendment.md + schema_v1_18_3_unknown_outcome_amendment.md + schema_v1_18_4_week4_rag_amendment.md
+Version: 1.15.0
 
 Enforces Three Validation Layers across all 13 JSON blocks and Specification Tables:
   - L1_STRUCTURAL_VALIDITY (cat1_envelope_and_syntax)
@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, TypeGuard
 
-VALIDATOR_VERSION = "1.14.0"
+VALIDATOR_VERSION = "1.15.0"
 BARE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 PREFIXED_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 # \A...\Z (not ^...$): `$` also matches before a trailing newline, which would let
@@ -355,6 +355,10 @@ OFFLINE_UNAVAILABLE_METADATA_STATUSES = {
     "NOT_APPLICABLE_OFFLINE_MOCK",
     "UNAVAILABLE_PROVIDER_OMITTED",
     "NOT_APPLICABLE",
+}
+PARAMETER_ENFORCEMENT_MODES_ENUM = {
+    "ENFORCED_BY_PROVIDER",
+    "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK",
 }
 
 # GD-36: Includes AUTHORIZED_DISPATCH_RESOLVED_NO_SIDE_EFFECT (covers authoritative tool failure and recovery-to-aborted)
@@ -3556,6 +3560,55 @@ class SpecValidator:
                     "ERR_METADATA_AVAILABILITY_MISSING",
                     f"{tid}.{eid}: offline provider {attrs.get('provider')!r} requires explicit unavailable metadata_availability['token_usage'] with non-empty reason",
                 )
+            # Decision 2A: Keep declared operation-profile parameters in generation_parameters
+            # while explicitly separating declared config from observed mock execution.
+            enf_mode = (
+                gen_params.get("parameter_enforcement_mode")
+                if isinstance(gen_params, dict)
+                else None
+            )
+            if enf_mode == "ENFORCED_BY_PROVIDER":
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_OFFLINE_FABRICATED_EVIDENCE",
+                    f"{tid}.{eid}: offline provider {attrs.get('provider')!r} cannot assert parameter_enforcement_mode='ENFORCED_BY_PROVIDER'",
+                )
+            elif enf_mode != "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK":
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_GENERATION_PARAMETERS_INVALID",
+                    f"{tid}.{eid}: offline provider {attrs.get('provider')!r} requires generation_parameters.parameter_enforcement_mode='DECLARED_ONLY_NOT_ENFORCED_BY_MOCK'",
+                )
+            gp_ma = (
+                ma_obj.get("generation_parameters_enforcement")
+                if isinstance(ma_obj, dict)
+                else None
+            )
+            gp_ma_ok = (
+                isinstance(gp_ma, dict)
+                and gp_ma.get("status") == "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK"
+                and self._is_non_empty_str(gp_ma.get("reason"))
+            )
+            if not gp_ma_ok:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_METADATA_AVAILABILITY_MISSING",
+                    f"{tid}.{eid}: offline provider {attrs.get('provider')!r} requires metadata_availability['generation_parameters_enforcement'] with status='DECLARED_ONLY_NOT_ENFORCED_BY_MOCK' and non-empty reason",
+                )
+        elif isinstance(gen_params, dict) and "parameter_enforcement_mode" in gen_params:
+            live_enf_mode = gen_params.get("parameter_enforcement_mode")
+            if live_enf_mode not in PARAMETER_ENFORCEMENT_MODES_ENUM or (
+                live_enf_mode == "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK"
+            ):
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_GENERATION_PARAMETERS_INVALID",
+                    f"{tid}.{eid}: invalid parameter_enforcement_mode={live_enf_mode!r} for non-offline provider {attrs.get('provider')!r}",
+                )
 
         # V19-06 (E02/E25): Enforce refusal and downstream consumption rules
         if ex_status == "REFUSED":
@@ -3671,6 +3724,7 @@ class SpecValidator:
                     "SDK_CLIENT_EXCEPTION",
                     "STREAM_INTERRUPTED",
                     "EMPTY_OR_MALFORMED_CANDIDATE",
+                    "OUTPUT_TRUNCATED_MAX_TOKENS",
                 }
                 and isinstance(p_fault.get("error_code"), str)
                 and len(p_fault.get("error_code", "")) > 0
@@ -3687,11 +3741,27 @@ class SpecValidator:
                     "NO_CANDIDATE_RETURNED",
                     "OUTCOME_UNKNOWN_DEADLINE_EXCEEDED",
                     "PARTIAL_STREAM_DISCARDED",
+                    "PARTIAL_OUTPUT_TRUNCATED",
                 }
                 and isinstance(p_fault.get("sanitized_diagnostic_summary"), str)
                 and len(p_fault.get("sanitized_diagnostic_summary", "")) > 0
                 and valid_rte
             )
+            # Decision 1A: Controlled MAX_TOKENS truncation with partial output and no transport interruption
+            if isinstance(p_fault, dict) and (
+                p_fault.get("error_category") == "OUTPUT_TRUNCATED_MAX_TOKENS"
+                or p_fault.get("outcome_certainty") == "PARTIAL_OUTPUT_TRUNCATED"
+            ):
+                max_tok_ok = (
+                    ex_status == "PROVIDER_OR_SDK_ERROR"
+                    and p_fault.get("error_category") == "OUTPUT_TRUNCATED_MAX_TOKENS"
+                    and p_fault.get("outcome_certainty") == "PARTIAL_OUTPUT_TRUNCATED"
+                    and p_fault.get("fault_stage") == "RESPONSE_STREAM_OR_PARSE"
+                    and p_fault.get("retryable") is False
+                    and rte is None
+                )
+                if not max_tok_ok:
+                    valid_pf = False
             self.check(
                 cat4,
                 valid_pf,

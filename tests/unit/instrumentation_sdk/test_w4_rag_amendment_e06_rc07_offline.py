@@ -17,17 +17,21 @@ from pathlib import Path
 from typing import Any
 
 from trustops_sdk import (
+    SDK_VERSION,
     RagRuntimeEmitter,
     SdkConfig,
     TrustOpsClient,
     compute_content_hash,
+    schema_validator,
     validate_trace_envelope,
 )
+from trustops_sdk.validate_s1_01_schema_v1_11 import VALIDATOR_VERSION
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-BM25_TIE_FIXTURE_PATH = (
-    REPO_ROOT / "tests" / "fixtures" / "traces" / "w4-amendment" / "rag-bm25-tie-ordering-pair.json"
-)
+W4_FIXTURE_DIR = REPO_ROOT / "tests" / "fixtures" / "traces" / "w4-amendment"
+BM25_TIE_FIXTURE_PATH = W4_FIXTURE_DIR / "rag-bm25-tie-ordering-pair.json"
+RC07_MAX_TOKENS_FIXTURE_PATH = W4_FIXTURE_DIR / "rag-rc07-max-tokens-and-failures-pair.json"
+OFFLINE_POLICY_FIXTURE_PATH = W4_FIXTURE_DIR / "rag-offline-execution-and-policy-pair.json"
 
 
 def _load_standalone_validator() -> Any:
@@ -759,6 +763,13 @@ def test_offline_execution_truthful_identity_and_no_fabricated_transport_or_usag
     mc_attrs["model_id"] = "offline-rag-mock-v1"
     mc_attrs["returned_model_version"] = None
     mc_attrs["token_usage"] = None
+    mc_attrs["generation_parameters"] = (
+        RagRuntimeEmitter.build_offline_declared_generation_parameters(
+            temperature=0.0,
+            top_p=1.0,
+            max_output_tokens=512,
+        )
+    )
 
     for fn in _both_validators():
         res = fn(copy.deepcopy(env))
@@ -907,3 +918,157 @@ def test_rag_policy_check_forbidden_and_not_applicable_enforcement_preserved() -
         res = fn(copy.deepcopy(env_rag_ges_bad))
         assert res.passed is False
         assert "ERR_ENFORCEMENT_SUMMARY_INVALID" in res.failure_codes
+
+
+def test_decision_1a_controlled_max_tokens_truncation_with_partial_output() -> None:
+    """Decision 1A: Controlled MAX_TOKENS truncation uses OUTPUT_TRUNCATED_MAX_TOKENS + PARTIAL_OUTPUT_TRUNCATED."""
+    partial_text = "Submit receipts within ten"
+    fault = RagRuntimeEmitter.build_max_tokens_truncation_fault_details(
+        provider="gemini",
+        http_status=200,
+    )
+    env_trunc = _build_rag_generation_trace(
+        model_exec_status="PROVIDER_OR_SDK_ERROR",
+        model_output_text=partial_text,
+        provider_fault_details=fault,
+        raw_model_candidate_text=partial_text,
+        delivered_response_text="Generation stopped at token limit before completing a grounded answer.",
+        response_mode="ERROR",
+        is_abstention=False,
+        trace_execution_status="FAILED",
+        last_rag_stage="ERROR",
+    )
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_trunc))
+        assert res.passed is True, res.failures
+
+    # Negative 1: MAX_TOKENS truncation must NOT fabricate transport interruption evidence
+    env_with_rte = copy.deepcopy(env_trunc)
+    env_with_rte["events"][1]["attributes"]["provider_fault_details"][
+        "request_transport_evidence"
+    ] = {
+        "request_attempt_id": "att_mt_1",
+        "sdk_method": "generate",
+        "endpoint_host": "generativelanguage.googleapis.com",
+        "transport_protocol": "HTTP_2_TLS",
+        "configured_deadline_ms": 5000,
+        "elapsed_ms_at_fault": 120,
+        "request_bytes_sent": 256,
+        "http_headers_received": True,
+        "response_bytes_received": 64,
+        "raw_exception_class": "None",
+        "causal_chain_summary": "fabricated",
+    }
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_with_rte))
+        assert res.passed is False
+        assert "ERR_PROVIDER_FAULT_INVALID" in res.failure_codes
+
+    # Negative 2: MAX_TOKENS truncation with retryable=True or wrong outcome_certainty rejected
+    env_bad_cert = copy.deepcopy(env_trunc)
+    env_bad_cert["events"][1]["attributes"]["provider_fault_details"]["outcome_certainty"] = (
+        "PARTIAL_STREAM_DISCARDED"
+    )
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_bad_cert))
+        assert res.passed is False
+        assert "ERR_PROVIDER_FAULT_INVALID" in res.failure_codes
+
+    # Negative 3: MAX_TOKENS truncation cannot be mislabeled as COMPLETED / ANSWER
+    env_bad_ans = copy.deepcopy(env_trunc)
+    env_bad_ans["execution_status"] = "COMPLETED"
+    env_bad_ans["last_rag_stage"] = "FINAL_RESPONSE"
+    env_bad_ans["events"][2]["attributes"]["response_mode"] = "ANSWER"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_bad_ans))
+        assert res.passed is False
+        assert "ERR_GENERATION_FAILURE_MISLABELED" in res.failure_codes
+
+
+def test_decision_2a_offline_declared_generation_parameters_separation() -> None:
+    """Decision 2A: Offline mock separates declared profile config from observed behavior."""
+    env = _build_rag_generation_trace()
+    env["versions"]["provider"] = "offline_deterministic_mock"
+    env["versions"]["configured_model_id"] = "offline-rag-mock-v1"
+    env["versions"]["model_version"] = "offline-rag-mock-v1"
+    env["versions"]["returned_model_version"] = None
+    env["metadata_availability"] = RagRuntimeEmitter.build_offline_metadata_availability()
+    mc_attrs = env["events"][1]["attributes"]
+    mc_attrs["provider"] = "offline_deterministic_mock"
+    mc_attrs["model_id"] = "offline-rag-mock-v1"
+    mc_attrs["returned_model_version"] = None
+    mc_attrs["token_usage"] = None
+    mc_attrs["generation_parameters"] = (
+        RagRuntimeEmitter.build_offline_declared_generation_parameters(max_output_tokens=512)
+    )
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env))
+        assert res.passed is True, res.failures
+
+    # Negative 1: offline mock asserting ENFORCED_BY_PROVIDER fails closed
+    env_enforced = copy.deepcopy(env)
+    env_enforced["events"][1]["attributes"]["generation_parameters"][
+        "parameter_enforcement_mode"
+    ] = "ENFORCED_BY_PROVIDER"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_enforced))
+        assert res.passed is False
+        assert "ERR_OFFLINE_FABRICATED_EVIDENCE" in res.failure_codes
+
+    # Negative 2: offline mock omitting parameter_enforcement_mode fails closed
+    env_no_mode = copy.deepcopy(env)
+    del env_no_mode["events"][1]["attributes"]["generation_parameters"][
+        "parameter_enforcement_mode"
+    ]
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_no_mode))
+        assert res.passed is False
+        assert "ERR_GENERATION_PARAMETERS_INVALID" in res.failure_codes
+
+    # Negative 3: offline mock omitting metadata_availability['generation_parameters_enforcement'] fails closed
+    env_no_ma = copy.deepcopy(env)
+    del env_no_ma["metadata_availability"]["generation_parameters_enforcement"]
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_no_ma))
+        assert res.passed is False
+        assert "ERR_METADATA_AVAILABILITY_MISSING" in res.failure_codes
+
+    # Negative 4: live provider asserting DECLARED_ONLY_NOT_ENFORCED_BY_MOCK fails closed
+    env_live_bad = _build_rag_generation_trace()
+    env_live_bad["events"][1]["attributes"]["generation_parameters"][
+        "parameter_enforcement_mode"
+    ] = "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_live_bad))
+        assert res.passed is False
+        assert "ERR_GENERATION_PARAMETERS_INVALID" in res.failure_codes
+
+
+def test_decision_3a_version_pins_and_committed_rc07_offline_fixtures() -> None:
+    """Decision 3A: Validator 1.15.0, SDK 0.5.3-week4-rag-amendment, wire 1.18.0-draft, wheel 0.1.0."""
+    assert VALIDATOR_VERSION == "1.15.0"
+    assert schema_validator.VALIDATOR_VERSION == "1.15.0"
+    assert SDK_VERSION == "0.5.3-week4-rag-amendment"
+    standalone = _load_standalone_validator()
+    assert standalone.VALIDATOR_VERSION == "1.15.0"
+
+    sdk_pyproject = (REPO_ROOT / "packages" / "instrumentation-sdk" / "pyproject.toml").read_text(
+        encoding="utf-8"
+    )
+    assert 'version = "0.1.0"' in sdk_pyproject
+
+    for fixture_path, expected_neg_code in (
+        (RC07_MAX_TOKENS_FIXTURE_PATH, "ERR_PROVIDER_FAULT_INVALID"),
+        (OFFLINE_POLICY_FIXTURE_PATH, "ERR_POLICY_CHECK_FORBIDDEN_FOR_RAG"),
+    ):
+        assert fixture_path.is_file(), f"Missing fixture: {fixture_path}"
+        pair = json.loads(fixture_path.read_text(encoding="utf-8"))
+        for fn in _both_validators():
+            pos_res = fn(copy.deepcopy(pair["positive_trace"]))
+            assert pos_res.passed is True, (
+                f"{fixture_path.name} positive failed: {pos_res.failures}"
+            )
+            assert pos_res.validator_version == "1.15.0"
+            neg_res = fn(copy.deepcopy(pair["negative_trace"]))
+            assert neg_res.passed is False
+            assert expected_neg_code in neg_res.failure_codes
