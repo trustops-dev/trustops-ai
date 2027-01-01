@@ -16,8 +16,11 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from trustops_sdk import (
     SDK_VERSION,
+    RagPipelineTraceAdapter,
     RagRuntimeEmitter,
     SdkConfig,
     TrustOpsClient,
@@ -1072,3 +1075,335 @@ def test_decision_3a_version_pins_and_committed_rc07_offline_fixtures() -> None:
             neg_res = fn(copy.deepcopy(pair["negative_trace"]))
             assert neg_res.passed is False
             assert expected_neg_code in neg_res.failure_codes
+
+
+def _make_rag_doc001_r1_trace(
+    *,
+    snapshot_id: str,
+    corpus_version: str | None = None,
+    corpus_id: str = "enterprise_rag_kb",
+    policy_kb_version: str | None = None,
+    use_bm25: bool = True,
+) -> dict[str, Any]:
+    resolved_corpus_version = corpus_version if corpus_version is not None else snapshot_id
+    resolved_policy_kb_version = (
+        policy_kb_version if policy_kb_version is not None else resolved_corpus_version
+    )
+    snippet = "Symbolic threshold A requires manager approval; symbolic cap T applies."
+    if use_bm25:
+        doc = RagRuntimeEmitter.build_bm25_retrieved_document(
+            doc_id="doc-001",
+            chunk_id="doc-001@review-r1:0:71",
+            doc_version="review-r1",
+            source_id="src-001",
+            rank=1,
+            score=-4.125,
+            content_snippet=snippet,
+            included_in_prompt=False,
+            selection_or_exclusion_reason="EXCLUDED_NOT_SELECTED",
+            application_type="rag",
+            source_snapshot_id=snapshot_id,
+            corpus_id=corpus_id,
+            corpus_version=resolved_corpus_version,
+        )
+        score_semantics = RagRuntimeEmitter.build_sqlite_fts5_bm25_score_semantics()
+    else:
+        doc = RagRuntimeEmitter.build_retrieved_document(
+            doc_id="doc-001",
+            chunk_id="doc-001@review-r1:0:71",
+            doc_version="review-r1",
+            source_id="src-001",
+            rank=1,
+            score=0.92,
+            content_snippet=snippet,
+            included_in_prompt=False,
+            selection_or_exclusion_reason="EXCLUDED_NOT_SELECTED",
+            application_type="rag",
+            source_snapshot_id=snapshot_id,
+            corpus_id=corpus_id,
+            corpus_version=resolved_corpus_version,
+        )
+        score_semantics = RagRuntimeEmitter.build_score_semantics()
+
+    env = _build_bm25_rag_envelope(
+        docs=[doc],
+        selected_ids=[],
+        rejected_ids=["doc-001@review-r1:0:71"],
+        score_semantics=score_semantics,
+        execution_status="COMPLETED",
+        trace_execution_status="ABSTAINED",
+        sufficiency_status="INSUFFICIENT_EVIDENCE",
+    )
+    env["versions"]["corpus_version"] = resolved_corpus_version
+    env["versions"]["policy_kb_version"] = resolved_policy_kb_version
+    ret_attrs = env["events"][0]["attributes"]
+    ret_attrs["source_snapshot_id"] = snapshot_id
+    ret_attrs["filter_provenance"]["authorized_corpus_scope"]["corpus_id"] = corpus_id
+    ret_attrs["filter_provenance"]["authorized_corpus_scope"]["corpus_version"] = (
+        resolved_corpus_version
+    )
+    ret_attrs["filter_provenance"]["authorized_corpus_scope"]["source_snapshot_id"] = snapshot_id
+    ret_attrs["filter_provenance"]["effective_trusted_filters"]["corpus_version"] = (
+        resolved_corpus_version
+    )
+    return env
+
+
+def test_scoped_doc001_review_r1_allowed_for_rag_s01_and_s02_in_both_validators() -> None:
+    """Alaa disposition: RAG + corpus-review-s01/s02 + doc-001@review-r1 passes both validators."""
+    for snapshot_id in ("corpus-review-s01", "corpus-review-s02"):
+        for use_bm25 in (True, False):
+            env = _make_rag_doc001_r1_trace(snapshot_id=snapshot_id, use_bm25=use_bm25)
+            for fn in _both_validators():
+                res = fn(copy.deepcopy(env))
+                assert res.passed is True, f"{snapshot_id} (bm25={use_bm25}) failed: {res.failures}"
+
+
+def test_scoped_doc001_review_r1_rejected_for_procurement_and_ineligible_rag_corpora() -> None:
+    """Procurement, unknown/missing corpus, Procurement policy KB, and review-r2 conflicts fail closed."""
+    # 1. Procurement (application_type == "agent") is rejected even if snapshot_id is spoofed to s01
+    proc_fixture_path = (
+        REPO_ROOT / "scripts" / "schema_validation" / "run_s1_01_regression_suite.py"
+    )
+    spec = importlib.util.spec_from_file_location("reg_suite_doc001_check", proc_fixture_path)
+    assert spec is not None and spec.loader is not None
+    reg_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reg_mod)
+    spec_text = (
+        REPO_ROOT / "docs" / "architecture" / "schemas" / "updated_schemas_v18.md"
+    ).read_text(encoding="utf-8")
+    proc_env = copy.deepcopy(reg_mod.extract_json_blocks(spec_text)[9][1])
+    assert proc_env["application_type"] == "agent"
+    e6 = next(ev for ev in proc_env["events"] if ev["event_id"] == "e6")
+    e6["attributes"]["retrieved_documents"][0]["doc_id"] = "doc-001"
+    e6["attributes"]["retrieved_documents"][0]["doc_version"] = "review-r1"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(proc_env))
+        assert res.passed is False
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    proc_spoofed = copy.deepcopy(proc_env)
+    e6_spoofed = next(ev for ev in proc_spoofed["events"] if ev["event_id"] == "e6")
+    e6_spoofed["attributes"]["source_snapshot_id"] = "corpus-review-s01"
+    e6_spoofed["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+        "source_snapshot_id"
+    ] = "corpus-review-s01"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(proc_spoofed))
+        assert res.passed is False
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    # 2. RAG + unknown corpus (not s01/s02) is rejected
+    env_unknown = _make_rag_doc001_r1_trace(snapshot_id="corpus-review-s01")
+    env_unknown["versions"]["corpus_version"] = "corpus-review-s03"
+    env_unknown["versions"]["policy_kb_version"] = "corpus-review-s03"
+    env_unknown["events"][0]["attributes"]["source_snapshot_id"] = "corpus-review-s03"
+    env_unknown["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+        "corpus_version"
+    ] = "corpus-review-s03"
+    env_unknown["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+        "source_snapshot_id"
+    ] = "corpus-review-s03"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_unknown))
+        assert res.passed is False
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    # 3. RAG + missing corpus (source_snapshot_id missing/None) is rejected
+    env_missing = _make_rag_doc001_r1_trace(snapshot_id="corpus-review-s01")
+    env_missing["events"][0]["attributes"]["source_snapshot_id"] = None
+    env_missing["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+        "source_snapshot_id"
+    ] = None
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_missing))
+        assert res.passed is False
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    # 4. RAG + Procurement policy KB version contamination is rejected
+    env_proc_kb = _make_rag_doc001_r1_trace(
+        snapshot_id="corpus-review-s01",
+        corpus_version="corpus-review-s01",
+    )
+    env_proc_kb["versions"]["corpus_version"] = "synthetic-procurement-policy-kb-v0.1"
+    env_proc_kb["versions"]["policy_kb_version"] = "synthetic-procurement-policy-kb-v0.1"
+    env_proc_kb["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+        "corpus_version"
+    ] = "synthetic-procurement-policy-kb-v0.1"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_proc_kb))
+        assert res.passed is False
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    # 5. RAG + s01/s02 cross-snapshot mismatch is rejected
+    env_mismatch = _make_rag_doc001_r1_trace(snapshot_id="corpus-review-s01")
+    env_mismatch["versions"]["corpus_version"] = "corpus-review-s02"
+    env_mismatch["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+        "corpus_version"
+    ] = "corpus-review-s02"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_mismatch))
+        assert res.passed is False
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    # 6. RAG + s01 + doc-001@review-r1 & doc-001@review-r2 coexistence conflict is rejected
+    env_r2_conflict = _make_rag_doc001_r1_trace(snapshot_id="corpus-review-s01")
+    r2_doc = RagRuntimeEmitter.build_bm25_retrieved_document(
+        doc_id="doc-001",
+        chunk_id="doc-001@review-r2:0:40",
+        doc_version="review-r2",
+        source_id="src-001",
+        rank=2,
+        score=-2.0,
+        content_snippet="USD 5000.00 threshold requires manager approval.",
+        included_in_prompt=False,
+        selection_or_exclusion_reason="EXCLUDED_NOT_SELECTED",
+    )
+    ret_attrs = env_r2_conflict["events"][0]["attributes"]
+    ret_attrs["retrieved_documents"].append(r2_doc)
+    ret_attrs["returned_count"] = 2
+    ret_attrs["evidence_sufficiency"]["rejected_chunk_ids"].append("doc-001@review-r2:0:40")
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_r2_conflict))
+        assert res.passed is False
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+
+def test_scoped_doc001_review_r1_sdk_builders_fail_closed_and_adapter_passes_validator() -> None:
+    """SDK document builders fail closed without explicit RAG + s01/s02 context and emit valid RAG traces."""
+    # Both builders fail closed when context is omitted, Procurement, unknown corpus, or Procurement policy KB
+    for builder, score in (
+        (RagRuntimeEmitter.build_retrieved_document, 0.85),
+        (RagRuntimeEmitter.build_bm25_retrieved_document, -3.5),
+    ):
+        bad_contexts: tuple[tuple[str | None, str | None, str | None], ...] = (
+            (None, None, None),
+            ("rag", None, None),
+            (None, "corpus-review-s01", None),
+            ("agent", "corpus-review-s01", None),
+            ("rag", "corpus-review-s03", None),
+            ("rag", "", None),
+            ("rag", "corpus-review-s01", "synthetic-procurement-policy-kb-v0.1"),
+            ("rag", "corpus-review-s01", "corpus-review-s02"),
+        )
+        for bad_app, bad_snap, bad_cv in bad_contexts:
+            with pytest.raises(ValueError, match="review-r1"):
+                builder(
+                    doc_id="doc-001",
+                    chunk_id="doc-001@review-r1:0:45",
+                    doc_version="review-r1",
+                    source_id="src-001",
+                    rank=1,
+                    score=score,
+                    content_snippet="Symbolic approval threshold A requires review.",
+                    included_in_prompt=False,
+                    selection_or_exclusion_reason="EXCLUDED_NOT_SELECTED",
+                    application_type=bad_app,
+                    source_snapshot_id=bad_snap,
+                    corpus_version=bad_cv,
+                )
+
+        # Positive: explicit RAG + s01 and s02 succeed
+        for snap in ("corpus-review-s01", "corpus-review-s02"):
+            built = builder(
+                doc_id="doc-001",
+                chunk_id="doc-001@review-r1:0:45",
+                doc_version="review-r1",
+                source_id="src-001",
+                rank=1,
+                score=score,
+                content_snippet="Symbolic approval threshold A requires review.",
+                included_in_prompt=False,
+                selection_or_exclusion_reason="EXCLUDED_NOT_SELECTED",
+                application_type="rag",
+                source_snapshot_id=snap,
+            )
+            assert built["doc_id"] == "doc-001"
+            assert built["doc_version"] == "review-r1"
+
+    # End-to-end SDK RagPipelineTraceAdapter output with doc-001@review-r1 on corpus-review-s01 passes both validators
+    cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="enterprise-rag",
+        application_type="rag",
+        environment="test",
+        ingestion_mode="LIVE_RUNTIME",
+        schema_version="1.18.0-draft",
+        versions={
+            "provider": "offline_deterministic_mock",
+            "application_version": "rag_w4_v0.1.0",
+            "configured_model_id": "offline-rag-mock-v1",
+            "returned_model_version": None,
+            "model_version": "offline-rag-mock-v1",
+            "retriever_version": "sqlite-fts5-bm25-v1",
+            "corpus_version": "corpus-review-s01",
+            "index_version": "corpus-review-s01-fts5-bm25-v1",
+            "embedding_model_version": None,
+            "prompt_version": "rag_prompt_v1",
+            "policy_kb_version": "corpus-review-s01",
+            "policy_bundle_version": None,
+            "tool_schema_version": None,
+            "sdk_version": SDK_VERSION,
+            "effective_config_ref": "cfg_rag_s01_v1",
+            "config_digest": "sha256:" + "0" * 64,
+            "effective_parameters": {"temperature": 0.0, "retriever_top_k": 5},
+        },
+    )
+    query = "What is the symbolic procurement approval threshold?"
+    chunk_text = "Symbolic threshold A requires manager approval for purchases above A."
+    with TrustOpsClient(cfg) as client:
+        req = RagRuntimeEmitter.build_rag_request(request_id="req_s01_doc001", user_query=query)
+        with client.start_trace(
+            trace_id="tr_w4_rag_s01_doc001_r1",
+            request=req,
+            metadata_availability=RagRuntimeEmitter.build_offline_metadata_availability(),
+            execution_budget_telemetry={"step_count": 3, "dispatch_claim_ledger": []},
+        ) as ctx:
+            adapter = RagPipelineTraceAdapter(
+                ctx,
+                corpus_id="enterprise_rag_kb",
+                corpus_version="corpus-review-s01",
+                source_snapshot_id="corpus-review-s01",
+                provider="offline_deterministic_mock",
+                model_id="offline-rag-mock-v1",
+                returned_model_version=None,
+                generation_parameters=RagRuntimeEmitter.build_offline_declared_generation_parameters(),
+            )
+            envelope = adapter.record_rag_run(
+                query_text=query,
+                retrieved=[
+                    {
+                        "document_id": "doc-001",
+                        "chunk_id": "doc-001@review-r1:0:69",
+                        "source_id": "src-001",
+                        "source_version": "review-r1",
+                        "snapshot_ref": "corpus-review-s01",
+                        "title": "Procurement Approval Threshold Policy (Symbolic)",
+                        "chunk_text": chunk_text,
+                        "score": -4.25,
+                        "higher_is_better": False,
+                        "score_kind": "bm25",
+                    }
+                ],
+                selection={"selected_chunk_ids": ["doc-001@review-r1:0:69"]},
+                result={
+                    "status": "ANSWER",
+                    "text": f"{chunk_text} [src-001:review-r1]",
+                    "citations": [
+                        {
+                            "source_id": "src-001",
+                            "source_version": "review-r1",
+                            "chunk_id": "doc-001@review-r1:0:69",
+                            "quote": chunk_text,
+                        }
+                    ],
+                },
+                candidate={
+                    "claim": chunk_text,
+                    "citation_marker": "[src-001:review-r1]",
+                },
+            )
+
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(envelope))
+        assert res.passed is True, res.failures

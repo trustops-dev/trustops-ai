@@ -7,7 +7,7 @@
 **Synchronized Validator Version:** `1.15.0` (`packages/instrumentation-sdk/src/trustops_sdk/validate_s1_01_schema_v1_11.py` and `scripts/schema_validation/validate_s1_01_schema_v1_11.py`, byte-identical)  
 **SDK Version Constant (`SDK_VERSION`):** `0.5.3-week4-rag-amendment`  
 **Python Package Version (`packages/instrumentation-sdk/pyproject.toml`):** `0.1.0` (preserved so `trustops-rag-assistant`'s `trustops-instrumentation-sdk==0.1.0` pin remains exact with zero external `uv.lock` regeneration)  
-**Controlling Dispositions:** Nour El-Rouby application-side disposition dated `2026-12-31` (`E06` Option A, `RC-07`, `OD-06`/`GD-06`, offline execution) + Mohab Mohsen technical decisions `1A`, `2A`, `3A` dated `2027-01-01`
+**Controlling Dispositions:** Nour El-Rouby application-side disposition dated `2026-12-31` (`E06` Option A, `RC-07`, `OD-06`/`GD-06`, offline execution) + Mohab Mohsen technical decisions `1A`, `2A`, `3A` dated `2027-01-01` + Alaa Sayed dataset disposition (confirming `corpus-review-s01` unchanged/eligible for offline Week 4 RAG E04 execution and scoping OD-03 supersession strictly to Procurement `search_policy()` E03)
 
 ---
 
@@ -67,14 +67,21 @@
    - RAG `governance_enforcement_summary` enforces `enforcement_outcome == "NOT_APPLICABLE_RAG_WORKFLOW"` and `tool_dispatched == false` (`ERR_ENFORCEMENT_SUMMARY_INVALID`).
    - Paired fixture: [`tests/fixtures/traces/w4-amendment/rag-offline-execution-and-policy-pair.json`](../../../tests/fixtures/traces/w4-amendment/rag-offline-execution-and-policy-pair.json).
 
+4. **Scoped `doc-001@review-r1` Eligibility for RAG Corpora `corpus-review-s01` / `corpus-review-s02` (Alaa Sayed Disposition — Resolved):**
+   - `doc-001@review-r1` is permitted **only** when `application_type == "rag"` **and** the retrieval corpus/snapshot is `"corpus-review-s01"` or `"corpus-review-s02"`, with matching `filter_provenance.authorized_corpus_scope.source_snapshot_id`, no Procurement policy KB (`synthetic-procurement-policy-kb*`), no `s01`/`s02` cross-snapshot mismatch, no `policy_bundle_version`, and no `doc-001@review-r2` conflict in `retrieved_documents` or `pinned_documents`.
+   - Procurement (`application_type == "agent"`, E03 `search_policy()`), any Procurement policy KB or `review-r2` conflict, and any other or missing corpus fail closed with `ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID` in both synchronized validators and `ValueError` in `RagRuntimeEmitter.build_retrieved_document` / `build_bm25_retrieved_document` when explicit RAG + `s01`/`s02` context is missing or ineligible.
+   - All frozen Procurement negative controls (including `NEG-69`) and returned-but-excluded provenance remain unchanged; no corpus, index, retrieval results, or post-retrieval filtering changes are introduced.
+
 ---
 
-## 4. Explicitly Deferred / Blocked Items (Unchanged in `v1.18.4-draft`)
+## 4. Owner Confirmations & Explicitly Deferred / Blocked Items
 
-The following items remain **blocked pending owner confirmation** and are intentionally not amended here:
+**Resolved in `v1.18.4-draft`:**
+- **Alaa Sayed (RESOLVED):** Eligibility, release, and reproducibility disposition for `corpus-review-s01`. Confirmed `corpus-review-s01` stays eligible and unchanged for offline Week 4 RAG execution (no new release), and OD-03 `doc-001@review-r1` supersession applies only to Procurement `search_policy()` (E03), not RAG retrieval (E04). Implemented via the scoped validator and SDK amendment in §3.4 above.
+
+**Still blocked pending owner confirmation** (intentionally not amended here):
 1. **Ahmed Ragab:** Mapping explicit model safety refusal (currently `ERROR / REFUSAL`) to `REFUSAL_OR_BLOCK_NOTICE` and `ABSTAINED`.
 2. **Ahmed Ragab:** Canonical distinction between unsupported-but-validly-cited claims (proposed `INCOMPLETE_SUPPORT`, 8 preflight cases) and `INVALID_CITATION_BINDING` (20 preflight cases).
-3. **Alaa Sayed:** Eligibility, release, and reproducibility disposition for `corpus-review-s01` (existing `doc-001@review-r1` exclusion and Procurement restrictions remain intact).
 
 ---
 

@@ -360,6 +360,59 @@ PARAMETER_ENFORCEMENT_MODES_ENUM = {
     "ENFORCED_BY_PROVIDER",
     "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK",
 }
+RAG_CORPORA_ALLOWING_DOC_001_REVIEW_R1 = frozenset(
+    {
+        "corpus-review-s01",
+        "corpus-review-s02",
+    }
+)
+PROCUREMENT_POLICY_KB_MARKERS = (
+    "synthetic-procurement-policy-kb",
+    "procurement-policy-kb",
+    "procurement_policy_kb",
+)
+
+
+def is_doc_001_review_r1_allowed(
+    *,
+    application_type: str | None,
+    source_snapshot_id: str | None,
+    corpus_id: str | None = None,
+    corpus_version: str | None = None,
+    trace_corpus_version: str | None = None,
+    policy_kb_version: str | None = None,
+    policy_bundle_version: str | None = None,
+    has_doc_001_review_r2_conflict: bool = False,
+) -> bool:
+    """Return True iff doc-001@review-r1 is permitted for the given retrieval scope.
+
+    Per Alaa Sayed's dataset disposition, OD-03 supersession (doc-001@review-r1 ->
+    doc-001@review-r2) applies only to Procurement search_policy() (E03). General RAG
+    snapshots corpus-review-s01 and corpus-review-s02 legitimately retain
+    doc-001@review-r1 for RAG retrieval (E04) when there is no Procurement policy KB,
+    cross-snapshot mismatch, or doc-001@review-r2 conflict. Missing or unknown context
+    fails closed.
+    """
+    if application_type != "rag":
+        return False
+    if source_snapshot_id not in RAG_CORPORA_ALLOWING_DOC_001_REVIEW_R1:
+        return False
+    if has_doc_001_review_r2_conflict:
+        return False
+    if policy_bundle_version is not None:
+        return False
+    for candidate in (corpus_id, corpus_version, trace_corpus_version, policy_kb_version):
+        if isinstance(candidate, str):
+            lowered = candidate.lower()
+            if any(marker in lowered for marker in PROCUREMENT_POLICY_KB_MARKERS):
+                return False
+            if (
+                candidate in RAG_CORPORA_ALLOWING_DOC_001_REVIEW_R1
+                and candidate != source_snapshot_id
+            ):
+                return False
+    return True
+
 
 # GD-36: Includes AUTHORIZED_DISPATCH_RESOLVED_NO_SIDE_EFFECT (covers authoritative tool failure and recovery-to-aborted)
 ENFORCEMENT_OUTCOME_ENUM = {
@@ -3279,6 +3332,71 @@ class SpecValidator:
         sort_keys: list[tuple[float, str, str]] = []
         bm25_sort_keys: list[tuple[float, bytes]] = []
 
+        scope_dict = fp.get("authorized_corpus_scope") if isinstance(fp, dict) else None
+        scope_snapshot_id = (
+            scope_dict.get("source_snapshot_id") if isinstance(scope_dict, dict) else None
+        )
+        effective_snapshot_id = (
+            attrs.get("source_snapshot_id")
+            if isinstance(attrs.get("source_snapshot_id"), str)
+            and scope_snapshot_id == attrs.get("source_snapshot_id")
+            else None
+        )
+        pinned_docs_raw = (
+            scope_dict.get("pinned_documents") if isinstance(scope_dict, dict) else None
+        )
+        pinned_docs_list: list[Any] = pinned_docs_raw if isinstance(pinned_docs_raw, list) else []
+        has_doc_001_r2_conflict = any(
+            isinstance(d, dict)
+            and str(d.get("doc_id", "")) == "doc-001"
+            and str(d.get("doc_version", "")) == "review-r2"
+            for d in [*docs, *pinned_docs_list]
+        )
+        wt_versions_raw = wt.get("versions")
+        wt_versions: dict[str, Any] = wt_versions_raw if isinstance(wt_versions_raw, dict) else {}
+        doc_001_r1_allowed = is_doc_001_review_r1_allowed(
+            application_type=(
+                wt.get("application_type") if isinstance(wt.get("application_type"), str) else None
+            ),
+            source_snapshot_id=effective_snapshot_id,
+            corpus_id=(
+                scope_dict.get("corpus_id")
+                if isinstance(scope_dict, dict) and isinstance(scope_dict.get("corpus_id"), str)
+                else None
+            ),
+            corpus_version=(
+                scope_dict.get("corpus_version")
+                if isinstance(scope_dict, dict)
+                and isinstance(scope_dict.get("corpus_version"), str)
+                else None
+            ),
+            trace_corpus_version=(
+                wt_versions.get("corpus_version")
+                if isinstance(wt_versions.get("corpus_version"), str)
+                else None
+            ),
+            policy_kb_version=(
+                wt_versions.get("policy_kb_version")
+                if isinstance(wt_versions.get("policy_kb_version"), str)
+                else None
+            ),
+            policy_bundle_version=wt_versions.get("policy_bundle_version"),
+            has_doc_001_review_r2_conflict=has_doc_001_r2_conflict,
+        )
+        if not doc_001_r1_allowed:
+            for pdoc in pinned_docs_list:
+                if (
+                    isinstance(pdoc, dict)
+                    and str(pdoc.get("doc_id", "")) == "doc-001"
+                    and str(pdoc.get("doc_version", "")) == "review-r1"
+                ):
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID",
+                        f"{tid}.{eid}: doc-001@review-r1 in pinned_documents is excluded outside RAG corpus-review-s01/corpus-review-s02 without review-r2 conflict",
+                    )
+
         for d_idx, doc in enumerate(docs, 1):
             if not isinstance(doc, dict):
                 self.check(
@@ -3294,13 +3412,15 @@ class SpecValidator:
             chunk_id = str(doc.get("chunk_id", ""))
             doc_ver = str(doc.get("doc_version", ""))
 
-            # OD-03 (Email 4): Reject superseded symbolic revision doc-001@review-r1 in pinned release
-            if doc_id == "doc-001" and doc_ver == "review-r1":
+            # OD-03 / Alaa dataset disposition: doc-001@review-r1 is excluded from
+            # Procurement search_policy() (E03) and any non-s01/s02 or review-r2-conflicting
+            # corpus; permitted only for RAG retrieval (E04) on corpus-review-s01 or corpus-review-s02.
+            if doc_id == "doc-001" and doc_ver == "review-r1" and not doc_001_r1_allowed:
                 self.check(
                     cat4,
                     False,
                     "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID",
-                    f"{tid}.{eid}: superseded symbolic revision doc-001@review-r1 is excluded from pinned KB release",
+                    f"{tid}.{eid}: superseded symbolic revision doc-001@review-r1 is excluded outside RAG corpus-review-s01/corpus-review-s02 without review-r2 conflict",
                 )
 
             # V19-04 & E06 Option A: SQLITE_FTS5_BM25 preserves exact native finite scores;

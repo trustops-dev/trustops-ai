@@ -18,6 +18,7 @@ from ..validate_s1_01_schema_v1_11 import (
     SQLITE_FTS5_BM25_METRIC,
     SQLITE_FTS5_BM25_TIE_BREAK_RULE,
     UNSANITIZED_FAULT_RE,
+    is_doc_001_review_r1_allowed,
     is_strict_int,
 )
 
@@ -201,6 +202,10 @@ class RagRuntimeEmitter:
         formatting_prefix_applied: str = "",
         source_metadata: dict[str, Any] | None = None,
         source_document_sha256: str | None = None,
+        application_type: str | None = None,
+        source_snapshot_id: str | None = None,
+        corpus_id: str | None = None,
+        corpus_version: str | None = None,
     ) -> dict[str, Any]:
         """Build a retrieved_documents[] entry preserving exact native finite BM25 scores."""
         if not is_strict_int(rank) or rank < 1:
@@ -211,6 +216,21 @@ class RagRuntimeEmitter:
             or not math.isfinite(float(score))
         ):
             raise ValueError(f"BM25 score must be a finite number, got {score!r}")
+        if (
+            doc_id == "doc-001"
+            and doc_version == "review-r1"
+            and not is_doc_001_review_r1_allowed(
+                application_type=application_type,
+                source_snapshot_id=source_snapshot_id,
+                corpus_id=corpus_id,
+                corpus_version=corpus_version,
+            )
+        ):
+            raise ValueError(
+                "Superseded symbolic revision doc-001@review-r1 is excluded unless "
+                "application_type=='rag' and source_snapshot_id is 'corpus-review-s01' "
+                "or 'corpus-review-s02' without Procurement policy KB conflict."
+            )
         doc: dict[str, Any] = {
             "doc_id": doc_id,
             "chunk_id": chunk_id,
@@ -456,6 +476,10 @@ class RagRuntimeEmitter:
         formatting_prefix_applied: str = "",
         source_metadata: dict[str, Any] | None = None,
         source_document_sha256: str | None = None,
+        application_type: str | None = None,
+        source_snapshot_id: str | None = None,
+        corpus_id: str | None = None,
+        corpus_version: str | None = None,
     ) -> dict[str, Any]:
         """Build a canonical retrieved_documents[] entry with verified content hash and slice."""
         if not is_strict_int(rank) or rank < 1:
@@ -467,8 +491,21 @@ class RagRuntimeEmitter:
             or not (-1.0 <= float(score) <= 1.0)
         ):
             raise ValueError(f"score must be finite within [-1.0, 1.0], got {score!r}")
-        if doc_id == "doc-001" and doc_version == "review-r1":
-            raise ValueError("Superseded symbolic revision doc-001@review-r1 is excluded.")
+        if (
+            doc_id == "doc-001"
+            and doc_version == "review-r1"
+            and not is_doc_001_review_r1_allowed(
+                application_type=application_type,
+                source_snapshot_id=source_snapshot_id,
+                corpus_id=corpus_id,
+                corpus_version=corpus_version,
+            )
+        ):
+            raise ValueError(
+                "Superseded symbolic revision doc-001@review-r1 is excluded unless "
+                "application_type=='rag' and source_snapshot_id is 'corpus-review-s01' "
+                "or 'corpus-review-s02' without Procurement policy KB conflict."
+            )
 
         content_hash = compute_content_hash(content_snippet)
         doc: dict[str, Any] = {
@@ -1095,6 +1132,10 @@ class RagPipelineTraceAdapter:
                 canonical_chunk_slice=chunk_text if included else None,
                 formatting_prefix_applied=prefix,
                 source_metadata=src_meta,
+                application_type=self._ctx.application_type,
+                source_snapshot_id=snapshot_id,
+                corpus_id=self._corpus_id,
+                corpus_version=self._corpus_version,
             )
             canonical_docs.append(doc_dict)
             docs_by_chunk_id[chunk_id] = doc_dict
