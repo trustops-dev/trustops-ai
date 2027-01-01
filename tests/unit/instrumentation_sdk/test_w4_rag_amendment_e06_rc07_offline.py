@@ -190,7 +190,7 @@ def _build_bm25_rag_envelope(
                     response_mode="ABSTENTION",
                     delivered_response_text="The available sources do not substantiate an answer.",
                     is_abstention=True,
-                    abstention_details={"reason_code": "INCOMPLETE_SUPPORT"},
+                    abstention_details={"abstention_reason_code": "INCOMPLETE_SUPPORT"},
                 )
             else:
                 rag.record_final_response(
@@ -1406,4 +1406,447 @@ def test_scoped_doc001_review_r1_sdk_builders_fail_closed_and_adapter_passes_val
 
     for fn in _both_validators():
         res = fn(copy.deepcopy(envelope))
+        assert res.passed is True, res.failures
+
+
+def test_scoped_doc001_review_r1_conflicting_pinned_revisions_rejected() -> None:
+    """Task 1: Conflicting pinned_documents revisions and pinned coexistence fail closed."""
+    r1_sha = hashlib.sha256(b"doc-001@review-r1 canonical source bytes").hexdigest()
+    r2_sha = hashlib.sha256(b"doc-001@review-r2 canonical source bytes").hexdigest()
+
+    # Positive control: RAG + corpus-review-s01 with consistent doc-001@review-r1 pin passes
+    env_ok = _make_rag_doc001_r1_trace(snapshot_id="corpus-review-s01")
+    env_ok["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+        "pinned_documents"
+    ] = [
+        {
+            "doc_id": "doc-001",
+            "doc_version": "review-r1",
+            "source_document_sha256": r1_sha,
+        }
+    ]
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_ok))
+        assert res.passed is True, res.failures
+
+    # Negative 1: doc-001@review-r1 retrieved while pinned_documents pins doc-001@review-r2
+    env_pin_r2 = copy.deepcopy(env_ok)
+    env_pin_r2["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+        "pinned_documents"
+    ] = [
+        {
+            "doc_id": "doc-001",
+            "doc_version": "review-r2",
+            "source_document_sha256": r2_sha,
+        }
+    ]
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_pin_r2))
+        assert res.passed is False
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    # Negative 2: prohibited coexistence of doc-001@review-r1 and doc-001@review-r2 in pinned_documents
+    env_pin_both = copy.deepcopy(env_ok)
+    env_pin_both["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+        "pinned_documents"
+    ] = [
+        {
+            "doc_id": "doc-001",
+            "doc_version": "review-r1",
+            "source_document_sha256": r1_sha,
+        },
+        {
+            "doc_id": "doc-001",
+            "doc_version": "review-r2",
+            "source_document_sha256": r2_sha,
+        },
+    ]
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_pin_both))
+        assert res.passed is False
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    # Negative 3: doc-001@review-r1 pinned on Procurement (even when retrieved_documents has review-r2)
+    proc_fixture_path = (
+        REPO_ROOT / "scripts" / "schema_validation" / "run_s1_01_regression_suite.py"
+    )
+    spec = importlib.util.spec_from_file_location("reg_suite_pin_check", proc_fixture_path)
+    assert spec is not None and spec.loader is not None
+    reg_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reg_mod)
+    spec_text = (
+        REPO_ROOT / "docs" / "architecture" / "schemas" / "updated_schemas_v18.md"
+    ).read_text(encoding="utf-8")
+    proc_env = copy.deepcopy(reg_mod.extract_json_blocks(spec_text)[9][1])
+    e6 = next(ev for ev in proc_env["events"] if ev["event_id"] == "e6")
+    e6["attributes"]["filter_provenance"]["authorized_corpus_scope"]["pinned_documents"] = [
+        {
+            "doc_id": "doc-001",
+            "doc_version": "review-r1",
+            "source_document_sha256": r1_sha,
+        }
+    ]
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(proc_env))
+        assert res.passed is False
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+
+def test_rag_pipeline_trace_adapter_native_bm25_tie_ordering_and_offline_truthfulness() -> None:
+    """Task 2: RagPipelineTraceAdapter supports native SQLite FTS5 BM25 end-to-end with tie-ordering."""
+    # Deliberately unsorted input including an exact score tie where ASCII 'B' (66) < 'a' (97)
+    raw_items = [
+        {
+            "document_id": "doc-005",
+            "chunk_id": "doc-005@review-r1:0:52",
+            "source_id": "src-005",
+            "source_version": "review-r1",
+            "snapshot_ref": "corpus-review-s01",
+            "title": "General Travel Policy",
+            "chunk_text": "Domestic travel requires standard pre-trip approval.",
+            "score": -1.25,
+            "higher_is_better": False,
+            "score_kind": "sqlite_fts5_bm25",
+        },
+        {
+            "document_id": "doc-003",
+            "chunk_id": "doc-003@review-r1:0:55#a",
+            "source_id": "src-003",
+            "source_version": "review-r1",
+            "snapshot_ref": "corpus-review-s01",
+            "title": "Emergency Leave Policy (a)",
+            "chunk_text": "Emergency leave requires same-day manager notification.",
+            "score": -3.427189,
+            "higher_is_better": False,
+            "score_kind": "sqlite_fts5_bm25",
+        },
+        {
+            "document_id": "doc-003",
+            "chunk_id": "doc-003@review-r1:0:55#B",
+            "source_id": "src-003",
+            "source_version": "review-r1",
+            "snapshot_ref": "corpus-review-s01",
+            "title": "Emergency Leave Policy (B)",
+            "chunk_text": "Emergency leave requires same-day manager notification.",
+            "score": -3.427189,
+            "higher_is_better": False,
+            "score_kind": "sqlite_fts5_bm25",
+        },
+        {
+            "document_id": "doc-001",
+            "chunk_id": "doc-001@review-r1:0:69",
+            "source_id": "src-001",
+            "source_version": "review-r1",
+            "snapshot_ref": "corpus-review-s01",
+            "title": "Symbolic Procurement Policy",
+            "chunk_text": "Symbolic threshold A requires manager approval for purchases above A.",
+            "score": -5.842103,
+            "higher_is_better": False,
+            "score_kind": "sqlite_fts5_bm25",
+        },
+    ]
+
+    # Confirm ordering matches live SQLite ORDER BY score, chunk_id COLLATE BINARY
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE hits (score REAL, chunk_id TEXT)")
+        conn.executemany(
+            "INSERT INTO hits VALUES (?, ?)",
+            [(item["score"], item["chunk_id"]) for item in raw_items],
+        )
+        expected_sqlite_order = [
+            (float(r[0]), str(r[1]))
+            for r in conn.execute(
+                "SELECT score, chunk_id FROM hits ORDER BY score, chunk_id COLLATE BINARY"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+    cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="enterprise-rag",
+        application_type="rag",
+        environment="test",
+        ingestion_mode="LIVE_RUNTIME",
+        schema_version="1.18.0-draft",
+        versions={
+            "provider": "offline_deterministic_mock",
+            "application_version": "rag_w4_v0.1.0",
+            "configured_model_id": "offline-rag-mock-v1",
+            "returned_model_version": None,
+            "model_version": "offline-rag-mock-v1",
+            "retriever_version": "sqlite-fts5-bm25-v1",
+            "corpus_version": "corpus-review-s01",
+            "index_version": "corpus-review-s01-fts5-bm25-v1",
+            "embedding_model_version": None,
+            "prompt_version": "rag_prompt_v1",
+            "policy_kb_version": "corpus-review-s01",
+            "policy_bundle_version": None,
+            "tool_schema_version": None,
+            "sdk_version": SDK_VERSION,
+            "effective_config_ref": "cfg_rag_bm25_v1",
+            "config_digest": "sha256:" + "0" * 64,
+            "effective_parameters": {"temperature": 0.0, "retriever_top_k": 5},
+        },
+    )
+    query = "What is the symbolic procurement approval threshold?"
+    selected_text = "Symbolic threshold A requires manager approval for purchases above A."
+    with TrustOpsClient(cfg) as client:
+        req = RagRuntimeEmitter.build_rag_request(request_id="req_adapter_bm25_1", user_query=query)
+        with client.start_trace(
+            trace_id="tr_w4_adapter_bm25_answer_01",
+            request=req,
+            execution_budget_telemetry={"dispatch_claim_ledger": []},
+        ) as ctx:
+            # Provider, model_id, offline parameter enforcement, and offline metadata_availability
+            # are derived truthfully from trace_context.versions without fabrication.
+            adapter = RagPipelineTraceAdapter(
+                ctx,
+                corpus_id="enterprise_rag_kb",
+                corpus_version="corpus-review-s01",
+                source_snapshot_id="corpus-review-s01",
+                retriever_type="sqlite_fts5_bm25",
+            )
+            envelope = adapter.record_rag_run(
+                query_text=query,
+                retrieved=raw_items,
+                selection={"selected_chunk_ids": ["doc-001@review-r1:0:69"]},
+                result={
+                    "status": "ANSWER",
+                    "text": f"{selected_text} [src-001:review-r1]",
+                    "citations": [
+                        {
+                            "source_id": "src-001",
+                            "source_version": "review-r1",
+                            "chunk_id": "doc-001@review-r1:0:69",
+                            "quote": selected_text,
+                        }
+                    ],
+                },
+                candidate={
+                    "claim": selected_text,
+                    "citation_marker": "[src-001:review-r1]",
+                },
+            )
+
+    ret_attrs = envelope["events"][0]["attributes"]
+    assert ret_attrs["score_semantics"]["metric_type"] == "SQLITE_FTS5_BM25"
+    assert ret_attrs["score_semantics"]["score_direction"] == "LOWER_IS_MORE_RELEVANT"
+    assert ret_attrs["score_semantics"]["tie_break_rule"] == "score ASC, chunk_id COLLATE BINARY"
+
+    emitted_docs = ret_attrs["retrieved_documents"]
+    assert [(d["score"], d["chunk_id"]) for d in emitted_docs] == expected_sqlite_order
+    assert [d["rank"] for d in emitted_docs] == [1, 2, 3, 4]
+    assert emitted_docs[0]["score"] == -5.842103
+    assert emitted_docs[1]["score"] == -3.427189
+    assert emitted_docs[1]["chunk_id"] == "doc-003@review-r1:0:55#B"
+    assert emitted_docs[2]["chunk_id"] == "doc-003@review-r1:0:55#a"
+    assert emitted_docs[3]["score"] == -1.25
+
+    mc_attrs = envelope["events"][1]["attributes"]
+    assert mc_attrs["provider"] == "offline_deterministic_mock"
+    assert mc_attrs["model_id"] == "offline-rag-mock-v1"
+    assert mc_attrs["token_usage"] is None
+    assert mc_attrs["returned_model_version"] is None
+    assert (
+        mc_attrs["generation_parameters"]["parameter_enforcement_mode"]
+        == "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK"
+    )
+    assert (
+        envelope["metadata_availability"]["generation_parameters_enforcement"]["status"]
+        == "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK"
+    )
+
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(envelope))
+        assert res.passed is True, res.failures
+
+
+def test_rag_pipeline_trace_adapter_bm25_fault_abstention_key_and_cosine_preserved() -> None:
+    """Task 2: sqlite_fts5 fault engine, abstention_reason_code key, offline guards, and cosine preservation."""
+    offline_cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="enterprise-rag",
+        application_type="rag",
+        environment="test",
+        ingestion_mode="LIVE_RUNTIME",
+        schema_version="1.18.0-draft",
+        versions={
+            "provider": "offline_deterministic_mock",
+            "application_version": "rag_w4_v0.1.0",
+            "configured_model_id": "offline-rag-mock-v1",
+            "returned_model_version": None,
+            "model_version": "offline-rag-mock-v1",
+            "retriever_version": "sqlite-fts5-bm25-v1",
+            "corpus_version": "corpus-review-s01",
+            "index_version": "corpus-review-s01-fts5-bm25-v1",
+            "embedding_model_version": None,
+            "prompt_version": "rag_prompt_v1",
+            "policy_kb_version": "corpus-review-s01",
+            "policy_bundle_version": None,
+            "tool_schema_version": None,
+            "sdk_version": SDK_VERSION,
+            "effective_config_ref": "cfg_rag_bm25_v1",
+            "config_digest": "sha256:" + "0" * 64,
+            "effective_parameters": {"temperature": 0.0, "retriever_top_k": 5},
+        },
+    )
+
+    # 1. BM25 retrieval fault uses sqlite_fts5 engine and SQLITE_FTS5_BM25 score_semantics
+    with TrustOpsClient(offline_cfg) as client:
+        req = RagRuntimeEmitter.build_rag_request(
+            request_id="req_bm25_fault", user_query="What is the leave policy?"
+        )
+        with client.start_trace(
+            trace_id="tr_w4_adapter_bm25_fault_01",
+            request=req,
+            execution_budget_telemetry={"dispatch_claim_ledger": []},
+        ) as ctx:
+            adapter = RagPipelineTraceAdapter(
+                ctx,
+                corpus_version="corpus-review-s01",
+                source_snapshot_id="corpus-review-s01",
+                retriever_type="sqlite_fts5_bm25",
+            )
+            fault_env = adapter.record_rag_run(
+                query_text="What is the leave policy?",
+                retrieved=(),
+                selection=None,
+                result={
+                    "status": "ERROR",
+                    "text": "Retrieval failed; an evidence-based answer could not be prepared.",
+                },
+                retrieval_error_category="PROVIDER_OR_SDK_ERROR",
+            )
+
+    fault_ret = fault_env["events"][0]["attributes"]
+    assert fault_ret["score_semantics"]["metric_type"] == "SQLITE_FTS5_BM25"
+    assert fault_ret["retrieval_fault_details"]["provider_or_engine"] == "sqlite_fts5"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(fault_env))
+        assert res.passed is True, res.failures
+
+    # 2. Abstention emits abstention_reason_code (not reason_code) and validates cleanly
+    with TrustOpsClient(offline_cfg) as client:
+        req = RagRuntimeEmitter.build_rag_request(
+            request_id="req_bm25_abs", user_query="What is the executive bonus policy?"
+        )
+        with client.start_trace(
+            trace_id="tr_w4_adapter_bm25_abs_01",
+            request=req,
+            execution_budget_telemetry={"dispatch_claim_ledger": []},
+        ) as ctx:
+            adapter = RagPipelineTraceAdapter(
+                ctx,
+                corpus_version="corpus-review-s01",
+                source_snapshot_id="corpus-review-s01",
+                retriever_type="sqlite_fts5_bm25",
+            )
+            abs_env = adapter.record_rag_run(
+                query_text="What is the executive bonus policy?",
+                retrieved=(),
+                selection={"selected_chunk_ids": [], "reason": "NO_RELEVANT_EVIDENCE"},
+                result={
+                    "status": "ABSTENTION",
+                    "text": "The available sources do not substantiate an answer.",
+                    "reason": "NO_RELEVANT_EVIDENCE",
+                    "missing_information": "Executive bonus policy",
+                },
+            )
+
+    abs_details = abs_env["events"][-1]["attributes"]["abstention_details"]
+    assert abs_details["abstention_reason_code"] == "NO_RELEVANT_EVIDENCE"
+    assert "reason_code" not in abs_details
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(abs_env))
+        assert res.passed is True, res.failures
+
+    # 3. Offline truthfulness guards reject fabricated returned_model_version, token_usage, or ENFORCED_BY_PROVIDER
+    with TrustOpsClient(offline_cfg) as client:
+        req = RagRuntimeEmitter.build_rag_request(request_id="req_bad_off", user_query="test")
+        with client.start_trace(trace_id="tr_w4_adapter_bad_off_1", request=req) as ctx:
+            with pytest.raises(ValueError, match="returned_model_version"):
+                RagPipelineTraceAdapter(ctx, returned_model_version="fake-v1")
+            with pytest.raises(ValueError, match="ENFORCED_BY_PROVIDER"):
+                RagPipelineTraceAdapter(
+                    ctx,
+                    generation_parameters={
+                        "temperature": 0.0,
+                        "parameter_enforcement_mode": "ENFORCED_BY_PROVIDER",
+                    },
+                )
+            bad_adapter = RagPipelineTraceAdapter(ctx, retriever_type="sqlite_fts5_bm25")
+            with pytest.raises(ValueError, match="token_usage"):
+                bad_adapter.record_rag_run(
+                    query_text="test",
+                    retrieved=(),
+                    selection=None,
+                    result={"status": "ABSTENTION", "text": "No evidence."},
+                    token_usage={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                )
+
+    # 4. Existing cosine / pgvector path remains completely unchanged
+    cosine_cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="enterprise-rag",
+        application_type="rag",
+        environment="test",
+        ingestion_mode="LIVE_RUNTIME",
+        schema_version="1.18.0-draft",
+        versions={
+            "provider": "gemini",
+            "application_version": "rag_w4_v0.1.0",
+            "configured_model_id": "gemini-3.8-flash",
+            "returned_model_version": "gemini-3.8-flash-001",
+            "model_version": "gemini-3.8-flash",
+            "retriever_version": "pgvector_v1",
+            "corpus_version": "corp_v1",
+            "index_version": "idx_pgvector_v1",
+            "embedding_model_version": "gemini-embedding-001",
+            "prompt_version": "rag_prompt_v1",
+            "policy_kb_version": "corp_v1",
+            "policy_bundle_version": None,
+            "tool_schema_version": None,
+            "sdk_version": SDK_VERSION,
+            "effective_config_ref": "cfg_rag_v1",
+            "config_digest": "sha256:" + "0" * 64,
+            "effective_parameters": {"temperature": 0.0, "retriever_top_k": 5},
+        },
+    )
+    with TrustOpsClient(cosine_cfg) as client:
+        req = RagRuntimeEmitter.build_rag_request(
+            request_id="req_pgv_fault", user_query="When is a receipt due?"
+        )
+        with client.start_trace(
+            trace_id="tr_w4_adapter_pgv_fault_01",
+            request=req,
+            metadata_availability={
+                "token_usage": {"status": "NOT_APPLICABLE", "reason": "NO_MODEL_CALL_EXECUTED"},
+            },
+            execution_budget_telemetry={"dispatch_claim_ledger": []},
+        ) as ctx:
+            pgv_adapter = RagPipelineTraceAdapter(
+                ctx,
+                corpus_version="corp_v1",
+                source_snapshot_id="snapshot-01",
+                retriever_type="pgvector",
+            )
+            pgv_env = pgv_adapter.record_rag_run(
+                query_text="When is a receipt due?",
+                retrieved=(),
+                selection=None,
+                result={
+                    "status": "ERROR",
+                    "text": "Retrieval failed; an evidence-based answer could not be prepared.",
+                },
+                retrieval_error_category="TIMEOUT",
+            )
+
+    pgv_ret = pgv_env["events"][0]["attributes"]
+    assert pgv_ret["score_semantics"]["metric_type"] == "COSINE_SIMILARITY"
+    assert pgv_ret["score_semantics"]["score_direction"] == "HIGHER_IS_MORE_RELEVANT"
+    assert pgv_ret["retrieval_fault_details"]["provider_or_engine"] == "pgvector_sql"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(pgv_env))
         assert res.passed is True, res.failures

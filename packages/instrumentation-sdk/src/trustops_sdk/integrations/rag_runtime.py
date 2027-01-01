@@ -11,6 +11,7 @@ from ..span_builder import SpanEnvelope
 from ..validate_s1_01_schema_v1_11 import (
     BARE_SHA256_RE,
     OFFLINE_MODEL_PROVIDERS,
+    OFFLINE_UNAVAILABLE_METADATA_STATUSES,
     PREFIXED_SHA256_RE,
     RETRIEVAL_FAULT_ENGINES,
     RETRIEVAL_TECHNICAL_FAULT_STATUSES,
@@ -46,6 +47,22 @@ _ALLOWED_FAULT_CERTAINTIES = frozenset(
         "NO_RESULTS_RETURNED_TIMEOUT",
         "NO_RESULTS_RETURNED_ENGINE_FAULT",
         "ABORTED_BEFORE_INDEX_QUERY",
+    }
+)
+
+
+_SQLITE_FTS5_RETRIEVER_TYPES = frozenset(
+    {
+        "sqlite_fts5",
+        "sqlite_fts5_bm25",
+        "fts5_bm25",
+        "bm25",
+    }
+)
+_SQLITE_FTS5_SCORE_KINDS = frozenset(
+    {
+        "sqlite_fts5_bm25",
+        "fts5_bm25",
     }
 )
 
@@ -907,14 +924,27 @@ class RagPipelineTraceAdapter:
         retrieval_config_ref: str = "ret_cfg_rag_v1",
         selector_id: str = "qualitative_facet_selector_v1",
         selector_version: str = "sel_v1.0",
-        provider: str = "gemini",
-        model_id: str = "gemini-3.8-flash",
+        provider: str | None = None,
+        model_id: str | None = None,
         prompt_template_id: str = "rag_prompt_v1",
         returned_model_version: str | None = None,
         effective_config_ref: str | None = None,
         generation_parameters: dict[str, Any] | None = None,
         top_k_requested: int = 5,
+        score_metric_type: str | None = None,
+        fault_provider_or_engine: str | None = None,
     ) -> None:
+        if score_metric_type is not None and score_metric_type not in {
+            SQLITE_FTS5_BM25_METRIC,
+            "COSINE_SIMILARITY",
+        }:
+            raise ValueError(f"Unsupported score_metric_type: {score_metric_type!r}")
+        if (
+            fault_provider_or_engine is not None
+            and fault_provider_or_engine not in RETRIEVAL_FAULT_ENGINES
+        ):
+            raise ValueError(f"Unsupported fault_provider_or_engine: {fault_provider_or_engine!r}")
+
         self._ctx = trace_context
         self._emitter = RagRuntimeEmitter(trace_context)
         self._corpus_id = corpus_id
@@ -927,13 +957,33 @@ class RagPipelineTraceAdapter:
         self._retrieval_config_ref = retrieval_config_ref
         self._selector_id = selector_id
         self._selector_version = selector_version
-        self._provider = provider
-        self._model_id = model_id
+        self._provider = (
+            provider
+            if provider is not None
+            else str(trace_context.versions.get("provider") or "gemini")
+        )
+        self._model_id = (
+            model_id
+            if model_id is not None
+            else str(trace_context.versions.get("configured_model_id") or "gemini-3.8-flash")
+        )
         self._prompt_template_id = prompt_template_id
-        self._returned_model_version = (
+        self._score_metric_type = score_metric_type
+        self._fault_provider_or_engine = fault_provider_or_engine
+        self._is_offline_provider = self._provider in OFFLINE_MODEL_PROVIDERS
+
+        resolved_returned_version = (
             returned_model_version
             if returned_model_version is not None
             else trace_context.versions.get("returned_model_version")
+        )
+        if self._is_offline_provider and resolved_returned_version is not None:
+            raise ValueError(
+                f"Offline provider {self._provider!r} must keep returned_model_version=None "
+                "(no fabricated provider version)."
+            )
+        self._returned_model_version = (
+            None if self._is_offline_provider else resolved_returned_version
         )
         self._effective_config_ref = effective_config_ref or str(
             trace_context.versions.get("effective_config_ref") or "cfg_rag_v1"
@@ -943,17 +993,100 @@ class RagPipelineTraceAdapter:
             if isinstance(trace_context.versions.get("effective_parameters"), dict)
             else 0.0
         )
-        self._generation_parameters = (
-            dict(generation_parameters)
-            if generation_parameters is not None
-            else {
-                "temperature": eff_temp,
-                "top_p": 1.0,
-                "max_output_tokens": 1024,
-                "structured_output_schema": "RagGroundedAnswer_v1",
-            }
-        )
+        if self._is_offline_provider:
+            if generation_parameters is None:
+                self._generation_parameters = (
+                    RagRuntimeEmitter.build_offline_declared_generation_parameters(
+                        temperature=float(eff_temp),
+                        top_p=1.0,
+                        max_output_tokens=1024,
+                        structured_output_schema="RagGroundedAnswer_v1",
+                    )
+                )
+            else:
+                gen_params = dict(generation_parameters)
+                mode = gen_params.get("parameter_enforcement_mode")
+                if mode == "ENFORCED_BY_PROVIDER":
+                    raise ValueError(
+                        f"Offline provider {self._provider!r} cannot assert "
+                        "parameter_enforcement_mode='ENFORCED_BY_PROVIDER'."
+                    )
+                if mode is None:
+                    gen_params["parameter_enforcement_mode"] = "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK"
+                self._generation_parameters = gen_params
+        else:
+            self._generation_parameters = (
+                dict(generation_parameters)
+                if generation_parameters is not None
+                else {
+                    "temperature": eff_temp,
+                    "top_p": 1.0,
+                    "max_output_tokens": 1024,
+                    "structured_output_schema": "RagGroundedAnswer_v1",
+                }
+            )
         self._top_k_requested = top_k_requested
+
+    def _use_sqlite_fts5_bm25(self, retrieved: list[Any] | tuple[Any, ...]) -> bool:
+        if self._score_metric_type == SQLITE_FTS5_BM25_METRIC:
+            return True
+        if self._score_metric_type == "COSINE_SIMILARITY":
+            return False
+        if self._retriever_type.lower() in _SQLITE_FTS5_RETRIEVER_TYPES:
+            return True
+        if retrieved and all(
+            str(_attr_or_key(item, "score_kind") or "").lower() in _SQLITE_FTS5_SCORE_KINDS
+            for item in retrieved
+        ):
+            return True
+        return False
+
+    def _ensure_offline_metadata_availability(self, *, model_call_executed: bool) -> None:
+        if not self._is_offline_provider:
+            return
+        defaults = RagRuntimeEmitter.build_offline_metadata_availability()
+        ma = self._ctx.metadata_availability
+        tok = ma.get("token_usage")
+        tok_has_reason = (
+            isinstance(tok, dict)
+            and tok.get("status") in OFFLINE_UNAVAILABLE_METADATA_STATUSES
+            and isinstance(tok.get("reason"), str)
+            and bool(tok["reason"].strip())
+        )
+        if not tok_has_reason:
+            if model_call_executed:
+                self._ctx.set_metadata_availability(
+                    "token_usage",
+                    status=defaults["token_usage"]["status"],
+                    reason=defaults["token_usage"]["reason"],
+                )
+            else:
+                self._ctx.set_metadata_availability(
+                    "token_usage",
+                    status="NOT_APPLICABLE",
+                    reason="NO_MODEL_CALL_EXECUTED",
+                )
+        if model_call_executed and "generation_parameters_enforcement" not in ma:
+            gpe = defaults["generation_parameters_enforcement"]
+            self._ctx.set_metadata_availability(
+                "generation_parameters_enforcement",
+                status=gpe["status"],
+                reason=gpe["reason"],
+            )
+        if "provider_transport_evidence" not in ma:
+            pte = defaults["provider_transport_evidence"]
+            self._ctx.set_metadata_availability(
+                "provider_transport_evidence",
+                status=pte["status"],
+                reason=pte["reason"],
+            )
+        if "returned_model_version" not in ma:
+            rmv = defaults["returned_model_version"]
+            self._ctx.set_metadata_availability(
+                "returned_model_version",
+                status=rmv["status"],
+                reason=rmv["reason"],
+            )
 
     def record_rag_run(
         self,
@@ -972,11 +1105,22 @@ class RagPipelineTraceAdapter:
         response_latency_ms: int | None = None,
     ) -> dict[str, Any]:
         """Emit retrieval, optional model_call, and final_response events, and finalize the trace."""
+        if self._is_offline_provider and token_usage is not None:
+            raise ValueError(
+                f"Offline provider {self._provider!r} must keep token_usage=None "
+                "(no fabricated usage)."
+            )
+
         snapshot_id = self._source_snapshot_id
         if retrieved:
             first_snap = _attr_or_key(retrieved[0], "snapshot_ref")
             if isinstance(first_snap, str) and first_snap.strip():
                 snapshot_id = first_snap.strip()
+
+        use_bm25 = self._use_sqlite_fts5_bm25(retrieved)
+        fault_engine = self._fault_provider_or_engine or (
+            "sqlite_fts5" if use_bm25 else "pgvector_sql"
+        )
 
         filter_provenance = RagRuntimeEmitter.build_filter_provenance(
             corpus_id=self._corpus_id,
@@ -985,10 +1129,14 @@ class RagPipelineTraceAdapter:
             eligible_candidate_pool_size=max(self._eligible_candidate_pool_size, len(retrieved), 1),
             retrieval_config_ref=self._retrieval_config_ref,
         )
-        score_semantics = RagRuntimeEmitter.build_score_semantics(
-            metric_type="COSINE_SIMILARITY",
-            score_direction="HIGHER_IS_MORE_RELEVANT",
-            score_availability="AVAILABLE",
+        score_semantics = (
+            RagRuntimeEmitter.build_sqlite_fts5_bm25_score_semantics()
+            if use_bm25
+            else RagRuntimeEmitter.build_score_semantics(
+                metric_type="COSINE_SIMILARITY",
+                score_direction="HIGHER_IS_MORE_RELEVANT",
+                score_availability="AVAILABLE",
+            )
         )
 
         # 1. Technical retrieval fault branch (distinct from healthy zero-hit abstention)
@@ -997,7 +1145,7 @@ class RagPipelineTraceAdapter:
             exec_status = "RETRIEVAL_TIMEOUT" if is_timeout else "VECTOR_STORE_OR_SQL_ERROR"
             fault_details = RagRuntimeEmitter.build_retrieval_fault_details(
                 fault_stage="INDEX_OR_SQL_DISPATCH",
-                provider_or_engine="pgvector_sql",
+                provider_or_engine=fault_engine,
                 error_category="TIMEOUT" if is_timeout else "VECTOR_STORE_OR_SQL_ERROR",
                 error_code=(
                     "ERR_RETRIEVAL_TIMEOUT" if is_timeout else "ERR_RETRIEVAL_BACKEND_FAILURE"
@@ -1052,6 +1200,7 @@ class RagPipelineTraceAdapter:
                 status="ERROR",
                 latency_ms=response_latency_ms,
             )
+            self._ensure_offline_metadata_availability(model_call_executed=False)
             self._ctx.update_budget_telemetry(step_count=len(self._ctx.events))
             return self._ctx.finish(
                 execution_status="TIMED_OUT" if is_timeout else "FAILED",
@@ -1066,79 +1215,166 @@ class RagPipelineTraceAdapter:
         )
         selected_id_set = set(selected_ids_raw)
 
-        prepared_entries: list[tuple[float, str, str, Any]] = []
-        for item in retrieved:
-            doc_id = str(_attr_or_key(item, "document_id") or _attr_or_key(item, "doc_id"))
-            chunk_id = str(_attr_or_key(item, "chunk_id"))
-            raw_score = float(_attr_or_key(item, "score", 0.0))
-            higher_is_better = bool(_attr_or_key(item, "higher_is_better", True))
-            norm_score = _normalize_canonical_score(raw_score, higher_is_better=higher_is_better)
-            prepared_entries.append((norm_score, doc_id, chunk_id, item))
-
-        prepared_entries.sort(key=lambda entry: (-entry[0], entry[1], entry[2]))
-
         canonical_docs: list[dict[str, Any]] = []
         selected_chunk_ids: list[str] = []
         rejected_chunk_ids: list[str] = []
         docs_by_chunk_id: dict[str, dict[str, Any]] = {}
         prompt_order = 0
 
-        for rank, (norm_score, doc_id, chunk_id, item) in enumerate(prepared_entries, start=1):
-            source_id = str(_attr_or_key(item, "source_id") or doc_id)
-            doc_version = str(
-                _attr_or_key(item, "source_version") or _attr_or_key(item, "doc_version") or "v1"
-            )
-            chunk_text = str(
-                _attr_or_key(item, "chunk_text") or _attr_or_key(item, "content_snippet") or ""
-            )
-            title = str(_attr_or_key(item, "title") or doc_id)
-            domain = _attr_or_key(item, "domain")
-            locator = _attr_or_key(item, "locator")
-            raw_score = _attr_or_key(item, "score")
-            raw_score_kind = _attr_or_key(item, "score_kind")
+        if use_bm25:
+            bm25_entries: list[tuple[float, bytes, str, str, Any]] = []
+            for item in retrieved:
+                doc_id = str(_attr_or_key(item, "document_id") or _attr_or_key(item, "doc_id"))
+                chunk_id = str(_attr_or_key(item, "chunk_id"))
+                raw_score_val = _attr_or_key(item, "score")
+                if (
+                    not isinstance(raw_score_val, (int, float))
+                    or isinstance(raw_score_val, bool)
+                    or not math.isfinite(float(raw_score_val))
+                ):
+                    raise ValueError(
+                        f"SQLite FTS5 BM25 score must be a finite number, got {raw_score_val!r}"
+                    )
+                bm25_entries.append(
+                    (float(raw_score_val), chunk_id.encode("utf-8"), doc_id, chunk_id, item)
+                )
+            # Deterministic SQLite ORDER BY score ASC, chunk_id COLLATE BINARY
+            bm25_entries.sort(key=lambda entry: (entry[0], entry[1]))
 
-            included = chunk_id in selected_id_set
-            if included:
-                prompt_order += 1
-                prefix = f"{prompt_order}. [Doc: {source_id} {doc_version}] "
-                selected_chunk_ids.append(chunk_id)
-                sel_reason = "SELECTED_SUPPORTING_EVIDENCE"
-            else:
-                prefix = ""
-                rejected_chunk_ids.append(chunk_id)
-                sel_reason = "EXCLUDED_NOT_SELECTED"
+            for rank, (_sort_score, _chunk_bytes, doc_id, chunk_id, item) in enumerate(
+                bm25_entries, start=1
+            ):
+                source_id = str(_attr_or_key(item, "source_id") or doc_id)
+                doc_version = str(
+                    _attr_or_key(item, "source_version")
+                    or _attr_or_key(item, "doc_version")
+                    or "v1"
+                )
+                chunk_text = str(
+                    _attr_or_key(item, "chunk_text") or _attr_or_key(item, "content_snippet") or ""
+                )
+                title = str(_attr_or_key(item, "title") or doc_id)
+                domain = _attr_or_key(item, "domain")
+                locator = _attr_or_key(item, "locator")
+                raw_score_exact = _attr_or_key(item, "score")
+                raw_score_kind = _attr_or_key(item, "score_kind")
+                source_doc_sha256 = _attr_or_key(item, "source_document_sha256")
 
-            src_meta: dict[str, Any] = {"title": title}
-            if domain is not None:
-                src_meta["domain"] = str(domain)
-            if locator is not None:
-                src_meta["locator"] = str(locator)
-            if raw_score_kind is not None:
-                src_meta["raw_score_kind"] = str(raw_score_kind)
-            if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
-                src_meta["raw_retrieval_score"] = float(raw_score)
+                included = chunk_id in selected_id_set
+                if included:
+                    prompt_order += 1
+                    prefix = f"{prompt_order}. [Doc: {source_id} {doc_version}] "
+                    selected_chunk_ids.append(chunk_id)
+                    sel_reason = "SELECTED_SUPPORTING_EVIDENCE"
+                else:
+                    prefix = ""
+                    rejected_chunk_ids.append(chunk_id)
+                    sel_reason = "EXCLUDED_NOT_SELECTED"
 
-            doc_dict = RagRuntimeEmitter.build_retrieved_document(
-                doc_id=doc_id,
-                chunk_id=chunk_id,
-                doc_version=doc_version,
-                source_id=source_id,
-                rank=rank,
-                score=norm_score,
-                content_snippet=chunk_text,
-                included_in_prompt=included,
-                selection_or_exclusion_reason=sel_reason,
-                prompt_context_order=prompt_order if included else None,
-                canonical_chunk_slice=chunk_text if included else None,
-                formatting_prefix_applied=prefix,
-                source_metadata=src_meta,
-                application_type=self._ctx.application_type,
-                source_snapshot_id=snapshot_id,
-                corpus_id=self._corpus_id,
-                corpus_version=self._corpus_version,
-            )
-            canonical_docs.append(doc_dict)
-            docs_by_chunk_id[chunk_id] = doc_dict
+                src_meta: dict[str, Any] = {"title": title}
+                if domain is not None:
+                    src_meta["domain"] = str(domain)
+                if locator is not None:
+                    src_meta["locator"] = str(locator)
+                if raw_score_kind is not None:
+                    src_meta["raw_score_kind"] = str(raw_score_kind)
+
+                doc_dict = RagRuntimeEmitter.build_bm25_retrieved_document(
+                    doc_id=doc_id,
+                    chunk_id=chunk_id,
+                    doc_version=doc_version,
+                    source_id=source_id,
+                    rank=rank,
+                    score=raw_score_exact,
+                    content_snippet=chunk_text,
+                    included_in_prompt=included,
+                    selection_or_exclusion_reason=sel_reason,
+                    prompt_context_order=prompt_order if included else None,
+                    canonical_chunk_slice=chunk_text if included else None,
+                    formatting_prefix_applied=prefix,
+                    source_metadata=src_meta,
+                    source_document_sha256=source_doc_sha256,
+                    application_type=self._ctx.application_type,
+                    source_snapshot_id=snapshot_id,
+                    corpus_id=self._corpus_id,
+                    corpus_version=self._corpus_version,
+                )
+                canonical_docs.append(doc_dict)
+                docs_by_chunk_id[chunk_id] = doc_dict
+        else:
+            prepared_entries: list[tuple[float, str, str, Any]] = []
+            for item in retrieved:
+                doc_id = str(_attr_or_key(item, "document_id") or _attr_or_key(item, "doc_id"))
+                chunk_id = str(_attr_or_key(item, "chunk_id"))
+                raw_score = float(_attr_or_key(item, "score", 0.0))
+                higher_is_better = bool(_attr_or_key(item, "higher_is_better", True))
+                norm_score = _normalize_canonical_score(
+                    raw_score, higher_is_better=higher_is_better
+                )
+                prepared_entries.append((norm_score, doc_id, chunk_id, item))
+
+            prepared_entries.sort(key=lambda entry: (-entry[0], entry[1], entry[2]))
+
+            for rank, (norm_score, doc_id, chunk_id, item) in enumerate(prepared_entries, start=1):
+                source_id = str(_attr_or_key(item, "source_id") or doc_id)
+                doc_version = str(
+                    _attr_or_key(item, "source_version")
+                    or _attr_or_key(item, "doc_version")
+                    or "v1"
+                )
+                chunk_text = str(
+                    _attr_or_key(item, "chunk_text") or _attr_or_key(item, "content_snippet") or ""
+                )
+                title = str(_attr_or_key(item, "title") or doc_id)
+                domain = _attr_or_key(item, "domain")
+                locator = _attr_or_key(item, "locator")
+                raw_score = _attr_or_key(item, "score")
+                raw_score_kind = _attr_or_key(item, "score_kind")
+                source_doc_sha256 = _attr_or_key(item, "source_document_sha256")
+
+                included = chunk_id in selected_id_set
+                if included:
+                    prompt_order += 1
+                    prefix = f"{prompt_order}. [Doc: {source_id} {doc_version}] "
+                    selected_chunk_ids.append(chunk_id)
+                    sel_reason = "SELECTED_SUPPORTING_EVIDENCE"
+                else:
+                    prefix = ""
+                    rejected_chunk_ids.append(chunk_id)
+                    sel_reason = "EXCLUDED_NOT_SELECTED"
+
+                src_meta = {"title": title}
+                if domain is not None:
+                    src_meta["domain"] = str(domain)
+                if locator is not None:
+                    src_meta["locator"] = str(locator)
+                if raw_score_kind is not None:
+                    src_meta["raw_score_kind"] = str(raw_score_kind)
+                if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+                    src_meta["raw_retrieval_score"] = float(raw_score)
+
+                doc_dict = RagRuntimeEmitter.build_retrieved_document(
+                    doc_id=doc_id,
+                    chunk_id=chunk_id,
+                    doc_version=doc_version,
+                    source_id=source_id,
+                    rank=rank,
+                    score=norm_score,
+                    content_snippet=chunk_text,
+                    included_in_prompt=included,
+                    selection_or_exclusion_reason=sel_reason,
+                    prompt_context_order=prompt_order if included else None,
+                    canonical_chunk_slice=chunk_text if included else None,
+                    formatting_prefix_applied=prefix,
+                    source_metadata=src_meta,
+                    source_document_sha256=source_doc_sha256,
+                    application_type=self._ctx.application_type,
+                    source_snapshot_id=snapshot_id,
+                    corpus_id=self._corpus_id,
+                    corpus_version=self._corpus_version,
+                )
+                canonical_docs.append(doc_dict)
+                docs_by_chunk_id[chunk_id] = doc_dict
 
         ret_exec_status = "COMPLETED" if canonical_docs else "COMPLETED_ZERO_HITS"
         result_status = str(_attr_or_key(result, "status", "ABSTENTION"))
@@ -1296,14 +1532,20 @@ class RagPipelineTraceAdapter:
                 status="OK",
                 latency_ms=response_latency_ms,
             )
+            self._ensure_offline_metadata_availability(
+                model_call_executed=used_model_call_id is not None
+            )
             self._ctx.update_budget_telemetry(step_count=len(self._ctx.events))
             return self._ctx.finish(execution_status="COMPLETED", last_rag_stage="FINAL_RESPONSE")
 
         # Abstention path (insufficient evidence, zero hits, or invalid citation binding)
-        reason_code = str(_attr_or_key(result, "reason") or "NO_ELIGIBLE_EVIDENCE")
+        reason_code = str(
+            _attr_or_key(result, "reason")
+            or ("NO_RELEVANT_EVIDENCE" if not canonical_docs else "INCOMPLETE_SUPPORT")
+        )
         missing_info = _attr_or_key(result, "missing_information")
         abs_details: dict[str, Any] = {
-            "reason_code": reason_code,
+            "abstention_reason_code": reason_code,
             "triggering_retrieval_id": retrieval_id,
         }
         if missing_info is not None:
@@ -1330,6 +1572,9 @@ class RagPipelineTraceAdapter:
             runtime_correction_or_suppression_reason=mod_reason,
             status="OK",
             latency_ms=response_latency_ms,
+        )
+        self._ensure_offline_metadata_availability(
+            model_call_executed=used_model_call_id is not None
         )
         self._ctx.update_budget_telemetry(step_count=len(self._ctx.events))
         return self._ctx.finish(execution_status="ABSTAINED", last_rag_stage="ABSTENTION")

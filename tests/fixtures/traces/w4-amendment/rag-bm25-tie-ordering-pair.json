@@ -212,7 +212,7 @@
           "raw_model_candidate_text": null,
           "is_abstention": true,
           "abstention_details": {
-            "reason_code": "INCOMPLETE_SUPPORT"
+            "abstention_reason_code": "INCOMPLETE_SUPPORT"
           },
           "visible_citations": [],
           "claim_to_source_spans": [],
@@ -437,7 +437,7 @@
           "raw_model_candidate_text": null,
           "is_abstention": true,
           "abstention_details": {
-            "reason_code": "INCOMPLETE_SUPPORT"
+            "abstention_reason_code": "INCOMPLETE_SUPPORT"
           },
           "visible_citations": [],
           "claim_to_source_spans": [],
