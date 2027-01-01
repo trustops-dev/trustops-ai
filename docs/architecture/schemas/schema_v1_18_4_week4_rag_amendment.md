@@ -26,8 +26,9 @@
    - `retrieval_fault_details.provider_or_engine` admits `"sqlite_fts5"` alongside `"pgvector_sql"`, `"exact_cosine_fallback"`, `"gemini_embedding"`, and `"policy_kb_loader"`.
 5. **Preserved Bounded Cosine Behavior & Frozen Controls:**
    - All non-BM25 retrieval events retain `score_direction != "LOWER_IS_MORE_RELEVANT"`, `tie_break_rule == "score DESC, doc_id ASC, chunk_id ASC"`, finite `score in [-1.0, 1.0]`, descending `(-score, doc_id, chunk_id)` ordering, and all 113 frozen baseline regression controls (`2,788` baseline assertions).
-6. **Paired Tie-Ordering Fixture:**
-   - Committed at [`tests/fixtures/traces/w4-amendment/rag-bm25-tie-ordering-pair.json`](../../../tests/fixtures/traces/w4-amendment/rag-bm25-tie-ordering-pair.json), verified against live SQLite `ORDER BY score, chunk_id COLLATE BINARY`.
+6. **SDK Adapter Support & Paired Tie-Ordering Fixture:**
+   - `RagPipelineTraceAdapter` supports native SQLite FTS5 BM25 end-to-end (`SQLITE_FTS5_BM25`, `LOWER_IS_MORE_RELEVANT`, ascending `(float(score), chunk_id.encode("utf-8"))` ordering, exact native scores/ranks via `build_bm25_retrieved_document` with zero normalization, `sqlite_fts5` fault engine, truthful offline provider/parameter metadata, and canonical `abstention_details.abstention_reason_code`), while preserving the existing cosine/pgvector path unchanged.
+   - Committed paired fixture at [`tests/fixtures/traces/w4-amendment/rag-bm25-tie-ordering-pair.json`](../../../tests/fixtures/traces/w4-amendment/rag-bm25-tie-ordering-pair.json), verified against live SQLite `ORDER BY score, chunk_id COLLATE BINARY`.
 
 ---
 
@@ -74,14 +75,31 @@
 
 ---
 
-## 4. Owner Confirmations & Explicitly Deferred / Blocked Items
+## 4. Owner Dispositions, Blocked Items & Remaining Limitations
 
-**Resolved in `v1.18.4-draft`:**
-- **Alaa Sayed (RESOLVED):** Eligibility, release, and reproducibility disposition for `corpus-review-s01`. Confirmed `corpus-review-s01` stays eligible and unchanged for offline Week 4 RAG execution (no new release), and OD-03 `doc-001@review-r1` supersession applies only to Procurement `search_policy()` (E03), not RAG retrieval (E04). Implemented via the scoped validator and SDK amendment in §3.4 above.
+### 4.1 Recorded & Implemented Owner Dispositions
+1. **Mohamed Elnaggar (Governance — Recorded):**
+   - `OD-03` applies strictly to the synthetic Procurement policy (`search_policy()`, E03) and does not establish a separate RAG policy.
+   - `OD-06` / `GD-06` sequencing allows offline canonical RAG instrumentation to proceed independently of operative governance activation once shared schema/SDK/corpus prerequisites are merged.
+   - All governance holds remain active: `G01` stays `HOLD` at USD 0, `OD-03` stays runtime-disabled, operative governance remains inactive, and `STUB_CONTRACT_TEST` does not constitute real enforcement acceptance.
+2. **Alaa Sayed (Dataset — Resolved per Owner Confirmation):**
+   - Confirmed `corpus-review-s01` remains eligible and unchanged for offline Week 4 RAG execution (no new corpus release), and OD-03 `doc-001@review-r1` supersession applies only to Procurement `search_policy()` (E03), not RAG retrieval (E04).
+   - Implemented in both synchronized validator copies (`v1.15.0`) and `rag_runtime.py` (`build_retrieved_document`, `build_bm25_retrieved_document`, `RagPipelineTraceAdapter`), keeping Procurement restrictions, frozen `NEG-69`, conflicting `pinned_documents` / `review-r2` coexistence rejection, and returned-but-excluded provenance intact.
+3. **Mohab Mohsen (Shared Schema, SDK & Validator — Decisions `1A`, `2A`, `3A` Implemented):**
+   - **`MAX_TOKENS` truncation faults (Decision `1A`, Implemented):** `provider_fault_details.error_category == "OUTPUT_TRUNCATED_MAX_TOKENS"` + `outcome_certainty == "PARTIAL_OUTPUT_TRUNCATED"` with `execution_status == "PROVIDER_OR_SDK_ERROR"`, `fault_stage == "RESPONSE_STREAM_OR_PARSE"`, `retryable == false`, `request_transport_evidence == null`, and preserved partial output (`build_max_tokens_truncation_fault_details`, paired fixture `rag-rc07-max-tokens-and-failures-pair.json`).
+   - **Unenforced offline generation parameters (Decision `2A`, Implemented):** Declared operation-profile configuration stays separated from observed mock execution via `generation_parameters.parameter_enforcement_mode == "DECLARED_ONLY_NOT_ENFORCED_BY_MOCK"` and `metadata_availability["generation_parameters_enforcement"]` (`build_offline_declared_generation_parameters`, `build_offline_metadata_availability`, `RagPipelineTraceAdapter`, paired fixture `rag-offline-execution-and-policy-pair.json`).
+   - **Version pins (Decision `3A`, Implemented):** Wire `schema_version == "1.18.0-draft"`, synchronized validator `1.15.0`, `SDK_VERSION == "0.5.3-week4-rag-amendment"`, and wheel `version == "0.1.0"`.
 
-**Still blocked pending owner confirmation** (intentionally not amended here):
-1. **Ahmed Ragab:** Mapping explicit model safety refusal (currently `ERROR / REFUSAL`) to `REFUSAL_OR_BLOCK_NOTICE` and `ABSTAINED`.
-2. **Ahmed Ragab:** Canonical distinction between unsupported-but-validly-cited claims (proposed `INCOMPLETE_SUPPORT`, 8 preflight cases) and `INVALID_CITATION_BINDING` (20 preflight cases).
+### 4.2 Still Open / Blocked (No Recorded Confirmation in Repo or PR #73)
+The following evaluator/taxonomy items remain **OPEN / BLOCKED** and are intentionally **not** marked resolved or amended until Ahmed Ragab's written confirmation and exact mappings are recorded in the repository or PR thread:
+1. **Ahmed Ragab (OPEN / BLOCKED):** Mapping explicit model safety refusal (currently `ERROR / REFUSAL` in W4.3) to `REFUSAL_OR_BLOCK_NOTICE` and `ABSTAINED` versus technical generation failure (`ERROR`), including preserving original diagnostics for RCA and ensuring compliant safety abstentions do not automatically count as reliability failures.
+2. **Ahmed Ragab (OPEN / BLOCKED):** Canonical evaluator/taxonomy distinction between unsupported-but-validly-cited claims (proposed `INCOMPLETE_SUPPORT`, 8 preflight cases) and `INVALID_CITATION_BINDING` (20 preflight cases).
+
+### 4.3 Remaining Limitations
+- **Offline deterministic mock behavior:** Offline execution does not perform real model sampling or enforce provider token limits; declared generation parameters are metadata-only (`DECLARED_ONLY_NOT_ENFORCED_BY_MOCK`), and `token_usage`, `returned_model_version`, and `request_transport_evidence` remain explicitly `null`.
+- **Application-side instrumentation boundary:** Application changes in `apps/rag-assistant` and `apps/procurement-agent` are outside this PR and remain Nour El-Rouby's scope against the merged baseline.
+- **Database E2E prerequisite:** Live PostgreSQL 17 E2E vertical-slice execution skips locally when `DATABASE_URL` is unset (verified in GitHub Actions PostgreSQL 17 CI job).
+- **Governance & live-provider holds:** `G01` stays `HOLD` at USD 0; `OD-03` stays runtime-disabled; operative `ONLINE_PRE_TOOL` governance remains inactive (deferred to S2-04 / S3-03); `STUB_CONTRACT_TEST` is isolated contract testing and not real enforcement acceptance.
 
 ---
 
