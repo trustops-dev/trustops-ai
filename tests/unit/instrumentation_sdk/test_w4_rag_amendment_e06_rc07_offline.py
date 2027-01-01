@@ -382,3 +382,365 @@ def test_e06_paired_tie_ordering_fixture_passes_positive_and_rejects_negative() 
         neg_res = fn(copy.deepcopy(neg_trace))
         assert neg_res.passed is False
         assert "ERR_RETRIEVAL_RANK_OR_TIE_BREAK_INVALID" in neg_res.failure_codes
+
+
+def _build_rag_generation_trace(
+    *,
+    model_exec_status: str = "COMPLETED",
+    model_output_text: str | None = "Submit receipts within ten days. [src-1:v1]",
+    provider_fault_details: dict[str, Any] | None = None,
+    raw_model_candidate_text: str | None = "Submit receipts within ten days. [src-1:v1]",
+    delivered_response_text: str = "Submit receipts within ten days. [src-1:v1]",
+    response_mode: str = "ANSWER",
+    is_abstention: bool = False,
+    trace_execution_status: str = "COMPLETED",
+    last_rag_stage: str = "FINAL_RESPONSE",
+    emit_final_response: bool = True,
+    link_generating_call_id: str | None = "mc_rag_rc07_1",
+) -> dict[str, Any]:
+    snippet = "Submit receipts within ten days."
+    prefix = "1. [Doc: src-1 v1] "
+    doc = RagRuntimeEmitter.build_bm25_retrieved_document(
+        doc_id="doc-rc07",
+        chunk_id="doc-rc07@v1:0:32",
+        doc_version="v1",
+        source_id="src-1",
+        rank=1,
+        score=-2.75,
+        content_snippet=snippet,
+        included_in_prompt=True,
+        selection_or_exclusion_reason="SELECTED_SUPPORTING_EVIDENCE",
+        prompt_context_order=1,
+        canonical_chunk_slice=snippet,
+        formatting_prefix_applied=prefix,
+    )
+    query = "When are receipts due?"
+    cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="enterprise-rag",
+        application_type="rag",
+        environment="test",
+        ingestion_mode="LIVE_RUNTIME",
+        schema_version="1.18.0-draft",
+        versions={
+            "provider": "gemini",
+            "application_version": "rag_w4_v0.1.0",
+            "configured_model_id": "gemini-3.8-flash",
+            "returned_model_version": "gemini-3.8-flash-001",
+            "model_version": "gemini-3.8-flash",
+            "retriever_version": "sqlite-fts5-bm25-v1",
+            "corpus_version": "corp_w4_v1",
+            "index_version": "corp_w4_v1-fts5-bm25-v1",
+            "embedding_model_version": None,
+            "prompt_version": "rag_prompt_v1",
+            "policy_kb_version": "corp_w4_v1",
+            "policy_bundle_version": None,
+            "tool_schema_version": None,
+            "sdk_version": "0.5.2-week3-stub-contract-test",
+            "effective_config_ref": "cfg_rag_rc07_v1",
+            "config_digest": "sha256:" + "0" * 64,
+            "effective_parameters": {"temperature": 0.0, "retriever_top_k": 5},
+        },
+    )
+    with TrustOpsClient(cfg) as client:
+        with client.start_trace(
+            trace_id="tr_w4_rc07_gen_01",
+            request={
+                "request_id": "req_rc07_01",
+                "request_revision": "rev_1",
+                "user_query": query,
+                "synthetic_data": True,
+                "structured_input": None,
+                "session_metadata": {"actor_id": "emp_01", "actor_role": "Engineer"},
+                "normalization_provenance": {
+                    "normalizer_version": "req_norm_v1.0",
+                    "normalization_status": "VALID_QUERY_NORMALIZED",
+                    "raw_to_normalized_field_links": [
+                        {
+                            "field_name": "effective_query",
+                            "raw_substring": query,
+                            "raw_char_span": {"start": 0, "end": len(query)},
+                            "normalized_value": query,
+                            "derivation_mode": "EXTRACTED_FROM_QUERY_SPAN",
+                        }
+                    ],
+                    "validation_findings": [],
+                },
+            },
+            metadata_availability={
+                "token_usage": {
+                    "status": "UNAVAILABLE_PROVIDER_OMITTED",
+                    "reason": "Provider did not return usage metadata.",
+                },
+            },
+            execution_budget_telemetry={"step_count": 3, "dispatch_claim_ledger": []},
+        ) as ctx:
+            rag = RagRuntimeEmitter(ctx)
+            rag.record_retrieval(
+                retrieval_id="ret_rc07_1",
+                query_text=query,
+                effective_query=query,
+                retriever_type="sqlite_fts5_bm25",
+                source_snapshot_id="snap_w4_v1",
+                top_k_requested=5,
+                returned_count=1,
+                execution_status="COMPLETED",
+                retrieved_documents=[doc],
+                score_semantics=RagRuntimeEmitter.build_sqlite_fts5_bm25_score_semantics(),
+                filter_provenance={
+                    "filter_resolution_status": "EXPLICIT_NO_FILTER_ALL_ELIGIBLE",
+                    "requested_model_filters": None,
+                    "effective_trusted_filters": {
+                        "corpus_partition": "enterprise_rag_kb",
+                        "doc_status": "ACTIVE",
+                        "corpus_version": "corp_w4_v1",
+                        "metadata_predicates": {},
+                    },
+                    "authorized_corpus_scope": {
+                        "corpus_id": "enterprise_rag_kb",
+                        "corpus_version": "corp_w4_v1",
+                        "source_snapshot_id": "snap_w4_v1",
+                        "eligible_candidate_pool_size": 7,
+                    },
+                    "eligibility_decision": {
+                        "status": "ELIGIBLE_SCOPE_VERIFIED",
+                        "ineligible_candidates_excluded_count": 0,
+                        "decision_basis": "Active eligible chunks searched.",
+                    },
+                    "retrieval_config_ref": "ret_cfg_bm25_v1",
+                },
+                evidence_sufficiency={
+                    "sufficiency_status": "SUFFICIENT_EVIDENCE",
+                    "configured_score_cutoff": None,
+                    "required_query_facets": ["receipt_deadline"],
+                    "supported_facets": ["receipt_deadline"],
+                    "missing_or_unsupported_facets": [],
+                    "unresolved_conflicts": [],
+                    "selected_document_count": 1,
+                    "sufficiency_rationale": "Single matching receipt rule.",
+                    "selector_id": "qualitative_facet_selector_v1",
+                    "selector_version": "sel_v1.0",
+                    "selected_chunk_ids": [doc["chunk_id"]],
+                    "rejected_chunk_ids": [],
+                },
+            )
+            rag.record_model_call(
+                model_call_id="mc_rag_rc07_1",
+                provider="gemini",
+                model_id="gemini-3.8-flash",
+                prompt_template_id="rag_prompt_v1",
+                selected_context_ref={
+                    "retrieval_id": "ret_rc07_1",
+                    "selected_chunk_ids": [doc["chunk_id"]],
+                    "context_formatting_rule": "VERBATIM_CONCAT",
+                    "rendered_context_block": doc["exact_selected_text"],
+                },
+                rendered_prompt_or_messages=[
+                    {"role": "system", "content": "Answer from context."},
+                    {
+                        "role": "user",
+                        "content": f"Context:\n{doc['exact_selected_text']}\nQ: {query}",
+                    },
+                ],
+                output_text=model_output_text,
+                token_usage=None,
+                returned_model_version="gemini-3.8-flash-001",
+                effective_config_ref="cfg_rag_rc07_v1",
+                operation_profile_id="rag_grounded_answer_v1",
+                generation_parameters={
+                    "temperature": 0.0,
+                    "top_p": 1.0,
+                    "max_output_tokens": 512,
+                    "structured_output_schema": "RagGroundedAnswer_v1",
+                },
+                execution_status=model_exec_status,
+                provider_fault_details=provider_fault_details,
+            )
+            if emit_final_response:
+                rag.record_final_response(
+                    generating_model_call_id=link_generating_call_id,
+                    response_mode=response_mode,
+                    delivered_response_text=delivered_response_text,
+                    raw_model_candidate_text=raw_model_candidate_text,
+                    is_abstention=is_abstention,
+                    visible_citations=(
+                        [
+                            {
+                                "citation_id": "cit_rc07_1",
+                                "visible_citation_label": "[src-1:v1]",
+                                "cited_doc_id": doc["doc_id"],
+                                "cited_doc_version": doc["doc_version"],
+                                "cited_chunk_id": doc["chunk_id"],
+                                "present_in_selected_context": True,
+                                "cited_source_id": doc["source_id"],
+                                "cited_content_hash": doc["content_hash"],
+                                "cited_snapshot_id": "snap_w4_v1",
+                            }
+                        ]
+                        if response_mode == "ANSWER"
+                        else []
+                    ),
+                    status="OK" if response_mode == "ANSWER" else "ERROR",
+                )
+            return ctx.finish(
+                execution_status=trace_execution_status,
+                last_rag_stage=last_rag_stage,
+            )
+
+
+def test_rc07_sdk_removes_delivered_text_fallback_and_preserves_explicit_null() -> None:
+    """Confirm RagRuntimeEmitter.record_final_response never copies delivered_response_text into raw_model_candidate_text."""
+    env = _build_rag_generation_trace(
+        model_exec_status="PROVIDER_OR_SDK_ERROR",
+        model_output_text=None,
+        provider_fault_details={
+            "fault_stage": "RESPONSE_STREAM_OR_PARSE",
+            "provider": "gemini",
+            "error_category": "EMPTY_OR_MALFORMED_CANDIDATE",
+            "error_code": "ERR_EMPTY_ENVELOPE",
+            "http_status": 200,
+            "grpc_status_code": None,
+            "retryable": False,
+            "outcome_certainty": "NO_CANDIDATE_RETURNED",
+            "sanitized_diagnostic_summary": "Provider returned an empty candidate envelope.",
+            "request_transport_evidence": None,
+        },
+        raw_model_candidate_text=None,
+        delivered_response_text="Generation failed; an evidence-based answer could not be prepared.",
+        response_mode="ERROR",
+        is_abstention=False,
+        trace_execution_status="FAILED",
+        last_rag_stage="ERROR",
+    )
+    fr_attrs = env["events"][-1]["attributes"]
+    assert fr_attrs["generating_model_call_id"] == "mc_rag_rc07_1"
+    assert "raw_model_candidate_text" in fr_attrs
+    assert fr_attrs["raw_model_candidate_text"] is None
+    assert fr_attrs["delivered_response_text"] != fr_attrs["raw_model_candidate_text"]
+
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env))
+        assert res.passed is True, res.failures
+
+
+def test_rc07_malformed_and_timeout_generation_failures_preserve_raw_output_and_error_status() -> (
+    None
+):
+    # 1. Malformed output with observed raw text preserved & linked to generating model_call
+    malformed_raw = '{"claim": "incomplete json'
+    env_malformed = _build_rag_generation_trace(
+        model_exec_status="PROVIDER_OR_SDK_ERROR",
+        model_output_text=malformed_raw,
+        provider_fault_details={
+            "fault_stage": "SDK_ADAPTER_DESERIALIZATION",
+            "provider": "gemini",
+            "error_category": "EMPTY_OR_MALFORMED_CANDIDATE",
+            "error_code": "ERR_MALFORMED_JSON_CANDIDATE",
+            "http_status": 200,
+            "grpc_status_code": None,
+            "retryable": False,
+            "outcome_certainty": "PARTIAL_STREAM_DISCARDED",
+            "sanitized_diagnostic_summary": "Candidate JSON failed schema deserialization.",
+            "request_transport_evidence": None,
+        },
+        raw_model_candidate_text=malformed_raw,
+        delivered_response_text="Generation failed; an evidence-based answer could not be prepared.",
+        response_mode="ERROR",
+        is_abstention=False,
+        trace_execution_status="FAILED",
+        last_rag_stage="ERROR",
+    )
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_malformed))
+        assert res.passed is True, res.failures
+
+    # 2. Timeout generation failure with explicit null raw output and TIMED_OUT status
+    env_timeout = _build_rag_generation_trace(
+        model_exec_status="TIMEOUT_OUTCOME_UNKNOWN",
+        model_output_text=None,
+        provider_fault_details={
+            "fault_stage": "TRANSPORT_DISPATCH",
+            "provider": "gemini",
+            "error_category": "TIMEOUT",
+            "error_code": "ERR_PROVIDER_DEADLINE_EXCEEDED",
+            "http_status": None,
+            "grpc_status_code": "DEADLINE_EXCEEDED",
+            "retryable": True,
+            "outcome_certainty": "OUTCOME_UNKNOWN_DEADLINE_EXCEEDED",
+            "sanitized_diagnostic_summary": "Generation call exceeded configured deadline.",
+            "request_transport_evidence": None,
+        },
+        raw_model_candidate_text=None,
+        delivered_response_text="Generation timed out before a grounded answer could be delivered.",
+        response_mode="ERROR",
+        is_abstention=False,
+        trace_execution_status="TIMED_OUT",
+        last_rag_stage="ERROR",
+    )
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_timeout))
+        assert res.passed is True, res.failures
+
+    # 3. Genuine pre-delivery halt (zero final_response events) is valid when status is FAILED
+    env_pre_halt = _build_rag_generation_trace(
+        model_exec_status="TIMEOUT_OUTCOME_UNKNOWN",
+        model_output_text=None,
+        provider_fault_details=env_timeout["events"][1]["attributes"]["provider_fault_details"],
+        trace_execution_status="TIMED_OUT",
+        last_rag_stage="ERROR",
+        emit_final_response=False,
+    )
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_pre_halt))
+        assert res.passed is True, res.failures
+
+    # Negative 1: duplicate final_response rejected
+    env_dup = copy.deepcopy(env_malformed)
+    dup_fr = copy.deepcopy(env_dup["events"][-1])
+    dup_fr["event_id"] = "evt_dup_fr"
+    dup_fr["sequence_number"] = 4
+    dup_fr["parent_event_id"] = env_dup["events"][-1]["event_id"]
+    env_dup["events"].append(dup_fr)
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_dup))
+        assert res.passed is False
+        assert "ERR_DUPLICATE_FINAL_RESPONSE" in res.failure_codes
+
+    # Negative 2: COMPLETED trace with zero final_response events rejected
+    env_missing_fr = _build_rag_generation_trace(
+        trace_execution_status="COMPLETED",
+        last_rag_stage="GENERATION_COMPLETED",
+        emit_final_response=False,
+    )
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_missing_fr))
+        assert res.passed is False
+        assert "ERR_MISSING_FINAL_RESPONSE" in res.failure_codes
+
+    # Negative 3: unresolved generating_model_call_id rejected
+    env_bad_link = copy.deepcopy(env_malformed)
+    env_bad_link["events"][-1]["attributes"]["generating_model_call_id"] = "mc_does_not_exist"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_bad_link))
+        assert res.passed is False
+        assert "ERR_FINAL_RESPONSE_MODEL_CALL_UNRESOLVED" in res.failure_codes
+
+    # Negative 4: fabricated raw_model_candidate_text (delivered-text fallback when output_text is None) rejected
+    env_fallback_fab = copy.deepcopy(env_timeout)
+    env_fallback_fab["events"][-1]["attributes"]["raw_model_candidate_text"] = env_fallback_fab[
+        "events"
+    ][-1]["attributes"]["delivered_response_text"]
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_fallback_fab))
+        assert res.passed is False
+        assert "ERR_RAW_CANDIDATE_MISMATCH" in res.failure_codes
+
+    # Negative 5: mislabeling generation failure as COMPLETED / ANSWER rejected
+    env_mislabeled = copy.deepcopy(env_malformed)
+    env_mislabeled["execution_status"] = "COMPLETED"
+    env_mislabeled["last_rag_stage"] = "FINAL_RESPONSE"
+    env_mislabeled["events"][-1]["attributes"]["response_mode"] = "ANSWER"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_mislabeled))
+        assert res.passed is False
+        assert "ERR_GENERATION_FAILURE_MISLABELED" in res.failure_codes

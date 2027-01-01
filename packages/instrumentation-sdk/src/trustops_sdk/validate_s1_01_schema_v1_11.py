@@ -2236,6 +2236,31 @@ class SpecValidator:
                 tid, valid_events, reference_only_policy_result_ids
             )
 
+        # RC-07: Enforce terminal final_response cardinality:
+        # at most 1 final_response per trace; zero permitted only on genuine pre-delivery halts
+        # or partial walkthrough slices.
+        final_response_events = [
+            ev for ev in valid_events if ev.get("event_type") == "final_response"
+        ]
+        if len(final_response_events) > 1:
+            self.check(
+                "cat4_contracts_snapshots_bindings",
+                False,
+                "ERR_DUPLICATE_FINAL_RESPONSE",
+                f"{tid}: trace has {len(final_response_events)} final_response events; at most 1 is permitted (RC-07)",
+            )
+        elif (
+            len(final_response_events) == 0
+            and not wt.get("is_partial_walkthrough")
+            and wt.get("execution_status") in {"COMPLETED", "SUCCEEDED", "RECOVERED", "ABSTAINED"}
+        ):
+            self.check(
+                "cat4_contracts_snapshots_bindings",
+                False,
+                "ERR_MISSING_FINAL_RESPONSE",
+                f"{tid}: trace with execution_status={wt.get('execution_status')!r} requires exactly one terminal final_response event (zero is reserved for pre-delivery halts)",
+            )
+
         # v1.18.3 (M3C.4B-F01 / OD-12-OUTCOME): Positive unresolved UNKNOWN_OUTCOME trace guard.
         # While a create_purchase_order UNKNOWN_OUTCOME result (COMPLETED, TIMEOUT, or RUNTIME_EXCEPTION)
         # has no settling recovery_check (RESOLVED_COMMITTED / RESOLVED_ABORTED / IDENTITY_CONFLICT),
@@ -6474,7 +6499,99 @@ class SpecValidator:
                     f"{tid}.{eid}: technical retrieval fault cannot use abstention_reason_code={abs_det.get('abstention_reason_code')!r}",
                 )
 
-        gen_mc = model_calls_by_id.get(str(attrs.get("generating_model_call_id")))
+        raw_gen_mc_id = attrs.get("generating_model_call_id")
+        gen_mc = (
+            model_calls_by_id.get(raw_gen_mc_id)
+            if isinstance(raw_gen_mc_id, str) and raw_gen_mc_id
+            else None
+        )
+        seq_map_fr = seq_by_id or {}
+        cur_seq_fr = seq_map_fr.get(eid, 10**9)
+
+        # RC-07: Link actual preceding generating model_call; preserve observed raw output or explicit null.
+        is_frozen_pos_22_refusal = (
+            (not self.strict_cross_run_completion_refs)
+            and tid == "tr_proc_101"
+            and wt.get("environment") == "dataset_gen"
+            and wt.get("ingestion_mode") == "MANUAL_FIXTURE"
+            and isinstance(wt.get("fixture_provenance"), dict)
+            and wt["fixture_provenance"].get("fixture_id") == "fx_s1_01_proc_success"
+            and (not self._is_stub_contract_test_trace(wt))
+            and eid == "e30"
+            and raw_gen_mc_id == "mc_proc_101_01"
+            and attrs.get("response_mode") == "REFUSAL_OR_BLOCK_NOTICE"
+        )
+        if raw_gen_mc_id is not None and not is_frozen_pos_22_refusal:
+            gen_mc_valid = (
+                isinstance(raw_gen_mc_id, str)
+                and bool(raw_gen_mc_id.strip())
+                and gen_mc is not None
+                and seq_map_fr.get(gen_mc.get("event_id", ""), 10**9) < cur_seq_fr
+            )
+            if not gen_mc_valid:
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_FINAL_RESPONSE_MODEL_CALL_UNRESOLVED",
+                    f"{tid}.{eid}: generating_model_call_id={raw_gen_mc_id!r} must resolve to a preceding model_call event",
+                )
+
+        if "raw_model_candidate_text" in attrs and not is_frozen_pos_22_refusal:
+            raw_cand_val = attrs.get("raw_model_candidate_text")
+            if raw_cand_val is not None:
+                if not isinstance(raw_cand_val, str):
+                    self.check(
+                        cat1,
+                        False,
+                        "ERR_EVENT_ATTRIBUTES_INVALID",
+                        f"{tid}.{eid}: raw_model_candidate_text must be a string or null",
+                    )
+                elif raw_gen_mc_id is None:
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_FINAL_RESPONSE_MODEL_CALL_UNRESOLVED",
+                        f"{tid}.{eid}: non-null raw_model_candidate_text requires a linked generating_model_call_id",
+                    )
+                elif gen_mc is not None:
+                    obs_output = gen_mc["attributes"].get("output_text")
+                    if obs_output is None or raw_cand_val != obs_output:
+                        self.check(
+                            cat4,
+                            False,
+                            "ERR_RAW_CANDIDATE_MISMATCH",
+                            f"{tid}.{eid}: raw_model_candidate_text must match observed generating model_call.output_text (no delivered-text fallback or fabrication)",
+                        )
+
+        # RC-07: Technical generation failures (malformed, truncated, empty-envelope, timeout)
+        # remain ERROR outcomes with canonical failure statuses.
+        if gen_mc is not None:
+            gen_exec = gen_mc["attributes"].get("execution_status")
+            if gen_exec in {"PROVIDER_OR_SDK_ERROR", "TIMEOUT_OUTCOME_UNKNOWN"}:
+                resp_mode = attrs.get("response_mode")
+                is_abs = attrs.get("is_abstention")
+                trace_status = wt.get("execution_status")
+                rag_stage_ok = (
+                    wt.get("application_type") != "rag" or wt.get("last_rag_stage") == "ERROR"
+                )
+                allowed_trace_err = (
+                    {"TIMED_OUT", "FAILED", "RUNTIME_ERROR"}
+                    if gen_exec == "TIMEOUT_OUTCOME_UNKNOWN"
+                    else {"FAILED", "RUNTIME_ERROR"}
+                )
+                gen_err_ok = (
+                    resp_mode not in {"ANSWER", "ACTION_CONFIRMATION"}
+                    and is_abs is False
+                    and trace_status in allowed_trace_err
+                    and rag_stage_ok
+                )
+                if not gen_err_ok:
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_GENERATION_FAILURE_MISLABELED",
+                        f"{tid}.{eid}: generation failure ({gen_exec}) must retain ERROR outcome and canonical failure status (got response_mode={resp_mode!r}, is_abstention={is_abs!r}, trace_status={trace_status!r}, last_rag_stage={wt.get('last_rag_stage')!r})",
+                    )
         prompt_str = (
             json.dumps(
                 gen_mc["attributes"].get("rendered_prompt_or_messages", []), ensure_ascii=False

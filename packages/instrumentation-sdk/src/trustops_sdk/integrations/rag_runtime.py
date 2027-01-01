@@ -278,17 +278,16 @@ class RagRuntimeEmitter:
         event_id: str | None = None,
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Record the terminal RAG response or abstention with explicit citation/span fields."""
-        raw_candidate = (
-            raw_model_candidate_text
-            if raw_model_candidate_text is not None
-            else (delivered_response_text if generating_model_call_id is not None else None)
-        )
+        """Record the terminal RAG response or abstention with explicit citation/span fields.
+
+        RC-07: Preserves observed raw_model_candidate_text verbatim and uses explicit None
+        when absent (never falls back to delivered_response_text).
+        """
         attrs: dict[str, Any] = {
             "generating_model_call_id": generating_model_call_id,
             "response_mode": response_mode,
             "delivered_response_text": delivered_response_text,
-            "raw_model_candidate_text": raw_candidate,
+            "raw_model_candidate_text": raw_model_candidate_text,
             "is_abstention": is_abstention,
             "abstention_details": abstention_details,
             "visible_citations": visible_citations if visible_citations is not None else [],
