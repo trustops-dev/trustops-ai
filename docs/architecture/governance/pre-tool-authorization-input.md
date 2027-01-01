@@ -61,7 +61,7 @@ The `approval` evidence block still takes `decided`, `event_agrees_with_record` 
 | Mohab | The approval record needs `policy_version`. Will it carry the approval rule version? |
 | Mohab | The schema text says the snapshot has 19 keys; the validator requires 20 (`policy_id_resolution_status` is the extra one). Which is right? |
 | Nour | Which increment after 2D can pass the values marked "No" to the gate hook? The agreed Week 3 scope of 2D excludes operative governance, and this does not change it |
-| Nour | Can a request revision ever get a new `request_id`? The engine requires the order's `request_id` to equal the root request id |
+| Nour | Can a request revision ever get a new `request_id`? The engine requires the order's `request_id` to equal the root request id. **Answered (Nour, 2027-01-01): no.** Revisions of the same logical request keep the root request id, and the revision is carried separately; a new root request id is used only for a genuinely new request. This is what the engine requires. Nour adds revision, replay and identity-binding regression tests in the integration increment |
 | Nour | The workflow labels its checks `STUB_CONTRACT_TEST`. It needs `ONLINE_PRE_TOOL` when the real engine is the gate |
 
 ## Tests
