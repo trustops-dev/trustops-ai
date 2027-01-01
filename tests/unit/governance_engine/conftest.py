@@ -160,6 +160,7 @@ def sample_authorization() -> dict[str, Any]:
         "proposal_id": "prop_po_01",
         "attempt_id": "att_prop_po_01_01",
         "validation_id": "val_po_01",
+        "proposal_event_id": "e30",
         "root_request_id": "req_9001",
         "request_snapshot": {
             "request_revision": "rev_001",

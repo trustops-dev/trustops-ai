@@ -5,11 +5,11 @@ copies are claims. Each one is compared, field by field, with the record resolve
 and the source record is compared with the attempt itself. Any difference is a finding, and any
 finding makes the check fail closed. A record that did not resolve is ``EVIDENCE_UNRESOLVED``.
 
-Not yet wired into ``authorize``: the input that names the records, and where they are read
-from, wait for the platform owner (GD-24).
+``authorize`` runs them through ``attempt_findings`` on the records ``evidence_resolution`` looked
+up through the platform's resolver (GD-24).
 """
 
-from .approval_evidence import ApprovalSources
+from .approval_evidence import ApprovalSources, DerivedApproval
 from .approval_records import ApprovalEvent, ApprovalSource, ProposalEvent
 from .authorization_context import (
     ApprovalRecord,
@@ -32,10 +32,41 @@ from .binding_findings import (
 )
 from .canonical import digest
 from .evidence import ApprovalEvidence, SupplierEvidence
+from .evidence_resolution import AttemptEvidence
 from .pre_tool_check import CheckInput
 from .source_records import CalculationResult, RequestRecord, Resolved, SupplierResult
 
 SUPPLIER_MISMATCH = "ERR_SNAPSHOT_SUPPLIER_EVIDENCE_MISMATCH"
+
+
+def attempt_findings(
+    evidence: AttemptEvidence,
+    derived: DerivedApproval | None,
+    check_input: CheckInput,
+    context: AuthorizationContext,
+    required: bool | None,
+    active_rule_version: str | None,
+) -> tuple[str, ...]:
+    """EC-01 to EC-04 and EC-07 for one attempt, each code once, in a fixed order.
+
+    ``check_input`` holds the application's copies, not the source evidence. ``derived`` is
+    None exactly when no approval was looked up; its own findings are included. EC-03 needs the
+    decision event, so an undecided approval (no event) is judged by the policy alone.
+    """
+    found = [
+        *supplier_findings(evidence.supplier.resolved, check_input, context),
+        *calculation_findings(
+            evidence.calculation.resolved, check_input, context, required, active_rule_version
+        ),
+    ]
+    sources = evidence.approval_sources
+    if sources is not None:
+        found += approval_copy_findings(sources, check_input, context)
+    if derived is not None:
+        found += derived.findings
+    found += request_findings(evidence.request.resolved, evidence.proposal.resolved, context)
+    found += proposal_findings(evidence.proposal.resolved, check_input, context)
+    return tuple(dict.fromkeys(found))
 
 
 def supplier_evidence(source: SupplierResult) -> SupplierEvidence:

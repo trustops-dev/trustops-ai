@@ -68,7 +68,7 @@ Governance depends only on `packages/contracts` and cannot import the platform o
 | Compare claims with resolved evidence, compute policy results, raise findings | Governance engine (pure functions) | Unit-testable with no database |
 | Re-run the same comparison over stored traces for post-run policy evaluation | Governance, using the same functions | Gives post-run results that do not depend on what was recorded at check time |
 
-Proposed addition to the governance package: `ports/evidence_resolver.py` and `policy/evidence_consistency.py`. Neither is in the approved repository tree, so Mohab's agreement is needed (GD-24).
+Addition to the governance package: `ports/evidence_resolver.py` and `policy/evidence_consistency.py`. Neither is in the approved repository tree; Mohab agreed both on 2027-01-01 (GD-24). The records and the wiring into `authorize` are in [evidence-source-records.md](evidence-source-records.md).
 
 An unresolved, ambiguous or duplicated reference is a finding (`EVIDENCE_UNRESOLVED`); governance never guesses which record was meant.
 

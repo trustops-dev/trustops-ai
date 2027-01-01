@@ -24,7 +24,7 @@ from .binding_findings import (
 from .evidence import ApprovalBinding, ApprovalEvidence, ApprovalStatus, DecisionOrder
 from .loader import Configuration
 from .results import PolicyResult
-from .source_records import Resolved
+from .source_records import DIAGNOSTICS, Resolution, Resolved
 
 
 @dataclass(frozen=True)
@@ -64,6 +64,28 @@ def derive_approval(
     )
     findings = _record_findings(event, record, proposal, active_rule_version)
     return DerivedApproval(evidence, findings, diagnostic)
+
+
+def derive_undecided(record: Resolved[ApprovalSource]) -> DerivedApproval:
+    """An approval the run has no decision event for: only an undecided record can be judged.
+
+    A pending, denied, cancelled or stale record fails the policy on its status alone, before
+    any order, agreement or approver is read. A granted record without its decision event is
+    unresolved: a grant is never accepted from the registry alone.
+    """
+    source = record.record
+    if source is None:
+        return _unresolved(record.diagnostic)
+    if source.status == ApprovalStatus.APPROVED:
+        return _unresolved(DIAGNOSTICS[Resolution.MISSING])
+    evidence = ApprovalEvidence(
+        status=source.status.value,
+        bound=_binding(source),
+        decision_order=DecisionOrder.UNORDERABLE,
+        record_agrees=False,
+        approver_eligible=False,
+    )
+    return DerivedApproval(evidence, ())
 
 
 def _unresolved(diagnostic: str | None) -> DerivedApproval:

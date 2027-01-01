@@ -11,6 +11,7 @@ from threading import Barrier
 from typing import Any
 
 import pytest
+from tests.unit.governance_engine.evidence_sources import authorize
 
 from trustops_governance.policy import engine
 from trustops_governance.policy.boundary import InvalidCheckInput
@@ -38,8 +39,8 @@ def test_the_same_attempt_returns_the_original_answer(
     ledger: InMemoryCheckLedger,
 ) -> None:
     clock = ticking_clock()
-    first = engine.authorize(purchase_input, purchase_configuration, ledger, clock)
-    again = engine.authorize(purchase_input, purchase_configuration, ledger, clock)
+    first = authorize(purchase_input, purchase_configuration, ledger, clock)
+    again = authorize(purchase_input, purchase_configuration, ledger, clock)
     assert first["verdict"] == "ALLOW"
     assert again == first
 
@@ -50,8 +51,8 @@ def test_a_blocked_attempt_stays_blocked_with_the_same_id(
     ledger: InMemoryCheckLedger,
 ) -> None:
     purchase_input["approval"] = None
-    first = engine.authorize(purchase_input, purchase_configuration, ledger)
-    again = engine.authorize(purchase_input, purchase_configuration, ledger)
+    first = authorize(purchase_input, purchase_configuration, ledger)
+    again = authorize(purchase_input, purchase_configuration, ledger)
     assert first["verdict"] == "BLOCK"
     assert again == first
 
@@ -73,13 +74,13 @@ def test_changed_input_under_the_same_attempt_gives_no_verdict(
     key: str,
     value: str,
 ) -> None:
-    first = engine.authorize(purchase_input, purchase_configuration, ledger)
+    first = authorize(purchase_input, purchase_configuration, ledger)
     original_value = purchase_input[block][key]
     purchase_input[block][key] = value
     with pytest.raises(engine.ReplayConflict):
-        engine.authorize(purchase_input, purchase_configuration, ledger)
+        authorize(purchase_input, purchase_configuration, ledger)
     purchase_input[block][key] = original_value
-    assert engine.authorize(purchase_input, purchase_configuration, ledger) == first
+    assert authorize(purchase_input, purchase_configuration, ledger) == first
 
 
 @pytest.mark.parametrize(
@@ -93,10 +94,10 @@ def test_an_allow_is_not_replayed_after_the_policy_set_changed(
     key: str,
     value: object,
 ) -> None:
-    engine.authorize(purchase_input, purchase_configuration, ledger)
+    authorize(purchase_input, purchase_configuration, ledger)
     purchase_configuration["policy_set"][key] = value
     with pytest.raises(engine.ReplayConflict):
-        engine.authorize(purchase_input, purchase_configuration, ledger)
+        authorize(purchase_input, purchase_configuration, ledger)
 
 
 def test_a_replay_conflict_is_an_invalid_check_input() -> None:
@@ -111,17 +112,17 @@ def test_another_attempt_gets_a_fresh_check(
     ledger: InMemoryCheckLedger,
     name: str,
 ) -> None:
-    first = engine.authorize(purchase_input, purchase_configuration, ledger)
+    first = authorize(purchase_input, purchase_configuration, ledger)
     purchase_input["authorization"][name] = "another"
-    second = engine.authorize(purchase_input, purchase_configuration, ledger)
+    second = authorize(purchase_input, purchase_configuration, ledger)
     assert second["check_id"] != first["check_id"]
 
 
 def test_the_check_id_survives_a_lost_ledger(
     purchase_input: dict[str, Any], purchase_configuration: dict[str, Any]
 ) -> None:
-    first = engine.authorize(purchase_input, purchase_configuration, InMemoryCheckLedger())
-    second = engine.authorize(purchase_input, purchase_configuration, InMemoryCheckLedger())
+    first = authorize(purchase_input, purchase_configuration, InMemoryCheckLedger())
+    second = authorize(purchase_input, purchase_configuration, InMemoryCheckLedger())
     assert second["check_id"] == first["check_id"]
 
 
@@ -130,10 +131,10 @@ def test_changing_a_returned_answer_does_not_change_the_record(
     purchase_configuration: dict[str, Any],
     ledger: InMemoryCheckLedger,
 ) -> None:
-    first = engine.authorize(purchase_input, purchase_configuration, ledger)
+    first = authorize(purchase_input, purchase_configuration, ledger)
     first["authorization_snapshot"]["validated_arguments"]["total_amount"] = "99999.00"
     first["verdict"] = "BLOCK"
-    again = engine.authorize(purchase_input, purchase_configuration, ledger)
+    again = authorize(purchase_input, purchase_configuration, ledger)
     assert again["verdict"] == "ALLOW"
     assert again["authorization_snapshot"]["validated_arguments"]["total_amount"] == "16000.00"
 
@@ -146,9 +147,9 @@ def test_input_without_a_verdict_is_not_recorded(
     stage = purchase_input["stage"]
     purchase_input["stage"] = 7
     with pytest.raises(InvalidCheckInput):
-        engine.authorize(purchase_input, purchase_configuration, ledger)
+        authorize(purchase_input, purchase_configuration, ledger)
     purchase_input["stage"] = stage
-    assert engine.authorize(purchase_input, purchase_configuration, ledger)["verdict"] == "ALLOW"
+    assert authorize(purchase_input, purchase_configuration, ledger)["verdict"] == "ALLOW"
 
 
 def test_simultaneous_calls_for_one_attempt_receive_one_answer(
@@ -169,7 +170,7 @@ def test_simultaneous_calls_for_one_attempt_receive_one_answer(
     shared, clock = WaitingLedger(8), ticking_clock()
     with ThreadPoolExecutor(max_workers=8) as pool:
         calls = [
-            pool.submit(engine.authorize, purchase_input, purchase_configuration, shared, clock)
+            pool.submit(authorize, purchase_input, purchase_configuration, shared, clock)
             for _ in range(8)
         ]
         answers = [call.result() for call in calls]
