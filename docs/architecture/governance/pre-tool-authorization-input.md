@@ -8,7 +8,7 @@
 
 `check_input` is the dictionary `engine.check` already takes (`proposal`, `stage`, `approval`, `supplier`) plus one block, `authorization`.
 
-`resolver` implements the port `trustops_governance.ports.evidence_resolver.EvidenceResolver` (GD-24): `lookup(kind, reference)` returns every record of that kind filed under exactly that reference, unjudged, or raises `EvidenceSourceUnavailable` when the source cannot be read. The platform implements it; in Week 4 it is an in-memory adapter over synthetic fixtures, with no database. `approver_directory` is the directory file ([evidence source records §4](evidence-source-records.md)), loaded by the caller; it has its own acceptance record.
+`resolver` implements the port `trustops_governance.ports.evidence_resolver.EvidenceResolver` (GD-24): `lookup(kind, reference)` returns every record of that kind filed under exactly that reference, unjudged, or raises `EvidenceSourceUnavailable` when the source cannot be read or a record cannot be built from it ([evidence source records §8](evidence-source-records.md)). The platform implements it; in Week 4 it is an in-memory adapter over synthetic fixtures, with no database. `approver_directory` is the directory file ([evidence source records §4](evidence-source-records.md)), loaded by the caller; it has its own acceptance record.
 
 ## What comes back
 

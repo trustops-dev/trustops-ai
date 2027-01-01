@@ -1,6 +1,6 @@
 # Evidence source records (GD-24, Part A)
 
-**Status: AGREED IN PART (GD-24).** Mohab accepted on 2027-01-01 the boundary and package paths, the §3 field names and their types, provenance in the engine's answer for Week 4 (§5), and the level `manager` (§2). His field mapping from the trace is accepted with four conditions, §8, which await his confirmation. The records are synthetic: they are not database-backed or production-authoritative evidence.
+**Status: AGREED IN PART (GD-24).** Mohab accepted on 2027-01-01 the boundary and package paths, the §3 field names and their types, provenance in the engine's answer for Week 4 (§5), and the level `manager` (§2). He confirmed the four conditions on his mapping from the trace the same day (§8); one point on supplier results is open. The records are synthetic: they are not database-backed or production-authoritative evidence.
 
 **Implemented and wired into `authorize`:** the port `ports/evidence_resolver.py` (§1); resolution (§1) and the `request`, `supplier_result` and `calculation_result` readers (§3.1 to §3.3) in `policy/source_records.py`; the `approval_event`, `approval_record` and `proposal_event` readers (§3.4 to §3.6) in `policy/approval_records.py`; the lookups one attempt makes, and the report of them, in `policy/evidence_resolution.py`; the approval evidence governance derives itself (§3.7, §5: decision order, event and record agreement, approver eligibility) in `policy/approval_evidence.py`; the comparisons EC-01 to EC-04 and the recorded proposal against the attempt and its digest (EC-07) in `policy/evidence_consistency.py`; and the approver directory (§4) in `policy/approver_directory.py`, with the disabled synthetic file `policy-configuration/synthetic-procurement-approvers-v0.1.yaml`. How `authorize` is called and what it returns: [pre-tool-authorization-input.md](pre-tool-authorization-input.md).
 
@@ -274,13 +274,26 @@ The policy reason stays as in the truth tables. Where one reason covers differen
 | `arguments_digest` = `sha256:` and 64 zeros | `BLOCK`, `ERR_ARG_DIGEST_MISMATCH` |
 | `arguments_digest` = `abc` | `ERROR` `EVIDENCE_UNRESOLVED` / `EVIDENCE_UNREADABLE` |
 
-## 8. Adapter conditions (GD-24, pending Mohab's confirmation)
+## 8. Adapter conditions (GD-24, confirmed by Mohab on 2027-01-01)
 
-Mohab's mapping from the trace and SDK to §3 is accepted with these conditions (governance's reply of 2027-01-01):
+Mohab's mapping from the trace and SDK to §3, with the four conditions governance set (governance's reply and his confirmation, both of 2027-01-01). The adapter is Mohab's, outside `packages/governance-engine`; GD-24 stays open until it lands and is verified together with the wiring.
 
 | | Condition | Why |
 |---|---|---|
-| a | `proposal_event` comes only from `tool_proposal` and its `argument_validation`, never from `tool_call`. `arguments` and `arguments_digest` are the `normalized_arguments` and the `arguments_digest` of the same `argument_validation` event | EC-07 compares the recorded proposal with what is dispatched; built from the call, it would compare the call with itself |
-| b | `supplier_result.latest_record_version` comes from the supplier directory, never from `authorization_snapshot.supplier_evidence_ref.latest_observed_supplier_record_version`. The mapping from `result_payload.status` to `lookup_outcome` is stated | The snapshot is what is being checked |
-| c | `calculation_result.approval_rule_version` is the approval rule's version, never the bundle's, and the adapter never translates one into the other. A record filed with another version blocks (EC-02, `POLICY_VERSION_MISMATCH`) | The application's calculation reports `policy-bundle-v1` (`offline.py`), and validator 1.14.0 accepts either version in the snapshot. The contract test shows that filing it blocks (`POLICY_VERSION_MISMATCH`). The producer side is Nour's |
-| d | `amount` comes from one defined field, with no fallback between `evaluated_amount` and `amount`. The approval `record_version` is still a provisional OD-04/SA-03 attribute (validator 1.14.0), so that mapping depends on the SA-03 ratification | One source per field; no silent substitution |
+| a | `proposal_event` comes only from `tool_proposal` and its paired `argument_validation`, never from `tool_call`. `arguments` and `arguments_digest` are the `normalized_arguments` and the `arguments_digest` of the same `argument_validation` event; `proposed_arguments` is never paired with the normalized digest. A missing or unlinked `argument_validation` is unreadable | EC-07 compares the recorded proposal with what is dispatched; built from the call, it would compare the call with itself |
+| b | `supplier_result.latest_record_version` comes from the supplier directory, never from `authorization_snapshot.supplier_evidence_ref.latest_observed_supplier_record_version`. `lookup_outcome` is mapped from the `get_supplier` `tool_result` as in the table below | The snapshot is what is being checked |
+| c | `calculation_result.approval_rule_version` is the approval rule's version, never the bundle's, and is never translated. The adapter reports a bundle identity (such as `policy-bundle-v1`) as unreadable, so the check blocks with `EVIDENCE_UNRESOLVED`. A record filed with the bundle version anyway still blocks (EC-02, `POLICY_VERSION_MISMATCH`) | The application's calculation reports `policy-bundle-v1` (`offline.py`), and validator 1.14.0 accepts either version in the snapshot. The contract test shows that filing it blocks. The producer side is Nour's |
+| d | One source per field, with no fallback. `amount` is `result_payload.data.basis.amount` of `calculate_approval_level` (`evaluated_amount` is an `agent_state` field only); `currency` is `basis.amount_currency` on the same terms (governance's reading, stated in its reply). A missing or malformed `basis.amount` is unreadable. The approval `record_version` is still a provisional OD-04/SA-03 attribute (validator 1.14.0), so mapping `approval_event.approval_record_version` waits for the SA-03 ratification (PR #39) | No silent substitution |
+
+**Supplier lookup outcome (condition b).**
+
+| `get_supplier` `tool_result` | `lookup_outcome` | `status`, `latest_record_version` |
+|---|---|---|
+| `execution_status` = `COMPLETED`, `result_payload.status` = `FOUND`, `data.supplier` present | `FOUND` | From the supplier record; `latest_record_version` from the directory |
+| `execution_status` = `COMPLETED`, `result_payload.status` = `NOT_FOUND`, `data.supplier` null | `NOT_FOUND` | Null |
+| `result_payload.status` = `ERROR`, or `execution_status` `TIMEOUT` or `RUNTIME_EXCEPTION` | `ERROR` | Null |
+| Any other status, or an inconsistent shape (`FOUND` without a supplier, `NOT_FOUND` with one) | Unreadable | — |
+
+**Open (asked on 2027-01-01).** §3.2 requires `directory_version` and `record_version` on every supplier result, whatever the outcome. What the adapter puts there for `NOT_FOUND` and `ERROR` is not yet stated; governance suggested the directory version queried and the version of the result record itself. Without them the result is unreadable: a `NOT_FOUND` supplier then blocks as `ERROR` `EVIDENCE_UNRESOLVED` instead of `FAIL` `SUPPLIER_NOT_FOUND`.
+
+**How the adapter reports an unreadable record.** The port has one way: `lookup` raises `EvidenceSourceUnavailable` for that lookup, with the reason in its message. Governance records the lookup as `UNREADABLE` (`EVIDENCE_UNREADABLE`, the reason as detail), and the check blocks.
