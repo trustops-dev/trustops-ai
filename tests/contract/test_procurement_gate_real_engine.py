@@ -179,7 +179,7 @@ def run_application(
     monkeypatch: pytest.MonkeyPatch, *, enabled: bool, bypass: bool
 ) -> tuple[Any, Any, dict[str, Any]]:
     """The application's own approved scenario, with the engine as its gate."""
-    request = offline._purchase_request("Laptops", 4, "6000.00", "USD", "SUP-088")
+    request = offline._purchase_request("Laptops", 4, "6000.00", "USD", "SUP-088", "Team laptops")
     tools = offline._tools_for(request, "approved")
     answers: list[dict[str, Any]] = []
     gate = real_gate(configuration(enabled=enabled), answers, bypass=bypass)
