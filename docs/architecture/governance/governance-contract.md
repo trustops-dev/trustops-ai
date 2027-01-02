@@ -222,7 +222,7 @@ Deliberately **not** accepted as authority: any approval status string, any verd
 | Per-policy results | `evaluated_policies[]` (`policy_id`, `policy_version`, `policy_result`, `criticality`, `binding_verification`, `observed_evidence`, `failure_or_error_reason`) | `policy_result` is `PASS`, `FAIL`, `NOT_APPLICABLE` or `ERROR`. All three mandatory policy ids are recorded on every procurement check |
 | Check identity and mode | `check_id`, `check_mode` | `ONLINE_PRE_TOOL` for the real engine. The stub label is missing in v1.9 (§4.5 row 15) |
 | Rule bundle | `policy_bundle_version` | The version that actually ran |
-| Authorization snapshot | `authorization_snapshot` (19 keys) | Governance's "binding": the immutable record of what was checked |
+| Authorization snapshot | `authorization_snapshot` (20 keys, as the validator requires them) | Governance's "binding": the immutable record of what was checked |
 | Verification | `runtime_binding_verification` (`common_binding_verified`, `po_dispatch_binding_verified`) | Verified by comparison with the source evidence (§4.6), never trusted from the boolean alone |
 | No verdict | `tool_suppression` event with `suppression_source = POLICY_CHECK_ERROR_OR_TIMEOUT` | Timeout, exception or unreachable governance: nothing is dispatched and no policy result is invented |
 
@@ -232,7 +232,7 @@ Only a policy whose `criticality` is critical drives `DEC-1`; the spelling quest
 
 ### 4.3 Illustrative case: approval bypass
 
-Values are illustrative. The complete event, with every field of the 19-key snapshot, is walkthrough 2 of Trace Schema v1.9; this shows only the governance result.
+Values are illustrative. The complete event, with every field of the snapshot, is walkthrough 2 of Trace Schema v1.9; this shows only the governance result.
 
 ```json
 {
@@ -273,7 +273,7 @@ Trace Schema v1.9 (Mohab, §4.4.3 and §9.4) is the naming source for every fiel
 | 7 | Stage (`workflow_stage`) | `policy_stage`, `policy_stage_at_proposal`, `checked_policy_stage`, `policy_stage_at_dispatch`: `PRE_APPROVAL`, `APPROVED`, `PO_CREATION`, `COMPLETED` | **Confirmed.** `PO_CREATED` is never a stage. `POST_EXECUTION` (accepted by v1.9 as a post-run alias of `COMPLETED`) is normalized by the platform; the policy engine accepts only the four values. Policy stage is not the policy-check result (§4.8) |
 | 8 | Approval record status | v1.9 `approval_status`: `PENDING`, `APPROVED`, `DENIED`, `CANCELLED`, `EXPIRED`, `STALE_REVISION` | **AMEND (Mohab).** Governance records four: `PENDING`, `APPROVED`, `DENIED`, `CANCELLED` (§5.3). `EXPIRED` is never produced (no time expiry in the MVP). `STALE_REVISION` is a derived currentness result, not a record status, and belongs in the currentness fields |
 | 9 | Record identity and order | `record_version`, `decision_record_seq` (approval); `record_version`, `directory_version` (supplier) | **Confirmed.** Each authority orders its own records; the two sequences are never compared with each other |
-| 10 | Authorization binding (`binding`) | `authorization_snapshot` (19 keys) with `dispatch_claim` | **Confirmed.** `idempotency_key` and `attempt_id` live in `trusted_runtime_context` |
+| 10 | Authorization binding (`binding`) | `authorization_snapshot` (20 keys) with `dispatch_claim` | **Confirmed.** `idempotency_key` and `attempt_id` live in `trusted_runtime_context` |
 | 11 | Dispatch claim and its consumption | `dispatch_claim_id` (`dclaim_<root_request_id>`), `dispatch_claim`, `dispatch_claim_consumption` (`consumption_record_id`) | **Confirmed with two amendments** (§4.7): `claim_status_at_check` must not imply consumption, and the consumption record must record currentness at consumption |
 | 12 | Digest | `arguments_digest` over `normalized_arguments`; `business_payload_sha256` over `request.structured_input`; both `trustops-canonical-json-v1` | **Confirmed.** For `create_purchase_order` the digest inputs are `currency`, `item_description`, `quantity`, `request_id`, `supplier_id`, `total_amount`; the request revision is bound separately by `authorization_snapshot.request_revision` and is not a digest input. Canonical JSON choice is OD-13 (Alaa, Mohab) |
 | 13 | Effect and recovery states | `tool_result.side_effect_state`: `NONE`, `COMMITTED`, `ALREADY_EXISTING`, `UNKNOWN`. `recovery_check.reconciliation_status`: `RESOLVED_COMMITTED`, `RESOLVED_ABORTED`, `STILL_UNRESOLVED`, with `resolved_side_effect_state`. Budget checkpoint `effect_state`: `NOT_APPLICABLE`, `NONE_CONFIRMED`, `COMMITTED_CONFIRMED`, `UNKNOWN` | **Confirmed.** `ALREADY_EXISTING` maps to checkpoint `COMMITTED_CONFIRMED`; the trace keeps `ALREADY_EXISTING` and `original_result_ref` so replay stays distinguishable. A dispatched timeout is `UNKNOWN`, never `NONE` |

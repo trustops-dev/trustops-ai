@@ -967,6 +967,12 @@ requires-dist = [
 name = "trustops-procurement-agent"
 version = "0.1.0"
 source = { editable = "apps/procurement-agent" }
+dependencies = [
+    { name = "trustops-instrumentation-sdk" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "trustops-instrumentation-sdk", editable = "packages/instrumentation-sdk", specifier = "==0.1.0" }]
 
 [[package]]
 name = "trustops-rag-assistant"
