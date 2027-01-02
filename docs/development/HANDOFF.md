@@ -1,4 +1,100 @@
-# Latest handoff · 7 December 2026
+# Latest handoff · 27 December 2026 UTC
+
+## S2-01 Increment 2D · Procurement canonical integration
+
+Mission 3D independently accepted Mission 3C.5 Remediation R1 for technical PR preparation in synthetic `STUB_CONTRACT_TEST` scope. The reviewed application fingerprint is `bd5d2b993eb89008a4809b19db7cc760aeea88abeba8a841af2aa45d49d08e43`. This handoff supersedes the Mission 3A status below. PR #67 merged into `dev` at `cd11cecfa94a5352aa576a98ee488440d93c2418`. Mission 3C.6 verified R1 on that merge with SDK `0.5.2-week3-stub-contract-test`, validator `1.14.0` and wire schema `1.18.0-draft`. Mission 3D reproduced all 27 PostgreSQL tests and the separate FastAPI ingestion of five application traces with 94 ordered events.
+
+From the repository root, use a locked non-editable environment. The default CLI prints the business result. Add `--canonical-jsonl` with a fresh destination for a single trace. Use a separate path for each invocation.
+
+```powershell
+uv sync --locked --all-packages --all-groups --no-editable
+uv run --no-sync python -m trustops_procurement_agent.offline approved
+uv run --no-sync python -m trustops_procurement_agent.offline unknown-outcome --canonical-jsonl unknown.jsonl
+```
+
+| Scenario | Business status | Initial PO dispatches | Delivery | Exit |
+|---|---|---:|---|---:|
+| approved | SUCCEEDED | 1 | Confirmed mock PO | 0 |
+| approval-bypass | BLOCKED | 0 | Suppressed, no PO | 3 |
+| pending | WAITING_APPROVAL | 0 | Awaiting approval, no PO | 3 |
+| ineligible | BLOCKED | 0 | Supplier ineligible, no PO | 3 |
+| unknown-outcome | RECOVERY_PENDING | 1 | Unknown effect, no confirmation | 4 |
+
+Approval submission and observation remain bound to the justification captured at admission. Missing, invalid or changed evidence blocks the restricted action. Canonical publication checks the actual delivery, effect, dispatch count and supporting records. Contradictory notices are withheld, existing destinations are preserved and export errors are reported separately from the business result.
+
+A normal unknown return stays distinct from a timeout or exception. Recovery uses read-only lookup without redispatch. A receipt alone cannot confirm a PO. Verified historical settlement requires matching origin, authorization and effect evidence. Application evidence covers CROSS_RUN with supplied history. Durable cross-process authority and recovery budget exhaustion are unverified.
+
+C06 covers reference-only mock policy results. Genuine rich retrieval lacks producer query, requested limit and scoring metadata. Nour and Mohab should confirm that scope. M3C.4B-F01 and GD-27 await joint disposition by Nour, Mohab and Mohamed. Malak's Trace Explorer inspection, formal application and canonical acceptance, publication and Week 3 closure remain pending. G01 HOLD USD 0. OD-03 remains disabled. Operative governance is inactive. No live providers, real purchases or Week 4 work.
+
+## Historical checkpoint · 19 December 2026 UTC
+
+## S2-01 Increment 2D · Mission 3A Remediation Round 1
+
+Independent Mission 3B review returned CHANGES REQUIRED for the 26-file Mission 3A candidate at fingerprint `58f6bc8449bf6f004d7fb570e6eb42ee570c34520b0c591aed8a72d9c82a1c51`. Finding M3B-F01 concerns source justification mutation between admission and the creating approval call. The merged shared baseline remains PR #66 at `e972ea082f55851cc84a865a167377aa5a4de6f3`.
+
+The correction captures the valid justification as an immutable string before downstream callbacks, independently of optional observation delivery. The approval-required branch rejects missing or invalid original evidence and later mismatches before submission. Subsequent checks bind submission and observation to the admitted text, including a guard after the approval-pending transition. Existing approval owner guards and recovery-first behavior are retained. Business identity and PO digest remain as established.
+
+Author-side Windows validation passed 30 new admission-binding controls, all 27 original justification tests, 254 focused controls, 788 Procurement tests and 3,247 combined tests with 12 subtests. One POSIX-only case was skipped. All 113 frozen schema cases and 2,788 baseline assertions passed, with lint, mypy, five import contracts, lock and dependency checks. The unchanged independent mutation controls returned zero approval, check, claim, PO invocation and write activity in all four mutated variants in each of the workspace, clean wheel and clean source distribution. The 80 independent controls, 159 paired recovery rows, 91 recovery-only rows with no additional creation, supplemental recovery controls and five CLI scenarios passed in each installation.
+
+Next action is independent re-review of the exact corrected application candidate. M3B-F01 remains a reviewer disposition. Mission 3C, canonical adapter, formal app-origin A01–A15/T1–T7, governance and durable recovery acceptance remain pending. G01 stays HOLD at USD 0, OD-03 remains runtime-disabled, and execution remains STUB_CONTRACT_TEST.
+
+## S2-01 Increment 2D · Mission 3A approval justification
+
+Nour's Mission 3A candidate is ready for independent application review. The 14 December Round 3 application overlay was independently accepted at fingerprint `998beb54e5f5ce07b101ac7215fac76ca3991ef1b0896789af0765c224485993`. The shared representation was merged in PR #66 at `e972ea082f55851cc84a865a167377aa5a4de6f3` (accepted head `e7cb5172288df1134278c1bbf93a26989c2d76d2`). The review candidate was prepared in an isolated content-equivalent copy. SDK runtime 0.5.1 and validator 1.13.0 were rebuilt and verified.
+
+Mission 3A admits supplied justification on typed and JSON requests and author-authored synthetic scenarios. Approval-required operations reject missing or malformed justification. Distinct approval submission and observation use the exact supplied text, active request, mode and original calculation binding. The process-local approval key and history fence uncertain submissions. PO identity, digest and historical settlement verification retain their existing domain. Justification remains in internal typed observations for later canonical mapping and is excluded from the CLI evidence projection.
+
+Windows validation passed 224 focused controls, 758 Procurement tests, 3,217 combined tests with 12 subtests, and all five offline scenarios. The POSIX device/FIFO test was skipped. Frozen schema validation passed 113 cases and 2,788 assertions. Ruff, mypy, import boundaries, lock and installed dependency checks passed. The first combined run had Windows sandbox hard-link failures in unchanged MLOps tests; the isolated rerun with filesystem capability passed.
+
+Next, independently review the Mission 3A overlay and its exact evidence. D1–D3 representation agreement and shared implementation are established. Full canonical adapter, opt-in JSONL, formal app-origin A01–A15 and T1–T7, hosted application proof, governance controls at their own gates and Week 3 closure remain pending. G01 HOLD USD 0 and OD-03 runtime-disabled continue to apply.
+
+## S2-01 Increment 2D · Round 3 application remediation
+
+The Round 2 independent review reproduced R2-01. Retained typed origins and contradictory witnesses each identified the original transaction, but the mock's separate root lookup omitted both stores. Round 3 uses one ownership inventory for the mock and history. A retained root/key pair fences replacement entry before authorization. Disputed evidence can prevent fresh dispatch without establishing settlement.
+
+The original probe fixture still stops after row 153 under the independently closed N05 rule. The paired K2 fixture replays all 159 expectations, including 91 recovery-only calls. See the Round 3 review package for the original probe files, observed counters, distribution evidence and exact candidate fingerprint.
+
+Independent re-review is pending. STUB_CONTRACT_TEST, G01 HOLD at USD 0 and OD-03 runtime-disabled remain in force. D1–D3, canonical acceptance and Week 3 closure remain open.
+
+## S2-01 Increment 2D · Round 2 remediation
+
+Round 1 re-review returned CHANGES REQUIRED. The Round 2 overlay on Gate 0 addresses N01–N06. The retained mock session protects ordinary and recovery-only entry after the ledger, root lookup and dispatch view are lost. Conflicting result, ownership and approval evidence withholds confirmation. Typed observation consumers cannot change the archived origin, and local recovery projection requires an earlier compatible committed basis and origin namespace.
+
+The original recovery harness stops after row 153 because it tries to settle a second root following a rejected reuse of the first root's approval. Rows 145, 148 and 153 show the deliberate fail-closed change. The separately paired replay used independent K2 approval records with the original probe code and met all 159 expectations, including 91 recovery-only executions. See the Round 2 package for both receipts and the extended Windows validation.
+
+This scope is STUB_CONTRACT_TEST. G01 HOLD USD 0 and OD-03 runtime-disabled remain in force. Independent re-review and D1–D3 are pending. No canonical acceptance or Week 3 closure is asserted.
+
+## S2-01 Increment 2D · Round 1 remediation · 14 December 2026
+
+**Ready for independent re-review in local STUB_CONTRACT_TEST scope.** The original review returned CHANGES REQUIRED. Its 159 workflow executions reproduced all 11 divergent rows. The unchanged probes now have zero divergent rows in two installations. All 91 recovery-only executions added zero checks, claim consumptions, creating calls and writes. The earlier pass statements below describe their narrower historical test sets.
+
+The 19-file working candidate is uncommitted on the Procurement Increment 2D task branch at Gate 0 `163056cb61897fd759c245154cc87507704ef05c`. Compare against the verified 16-file snapshot before reviewing. A shared SyntheticHistory retains ownership across port changes and distinguishes conflicting witnesses from the first resolution. The default constructor enforces the same proof requirements. Set up a bound mock resolution only after an actual uncertain dispatch. A status setting by itself proves no effect outcome. The workflow cannot guarantee continuity after complete evidence loss or across processes.
+
+The fresh Windows run passed 620 Procurement tests including 82 new regressions, 51 historical/A13 controls and 25 typed controls. The full locked suite passed 3,040 tests and 12 subtests with one POSIX skip and two dependency warnings. Both distributions matched installed source bytes and all five outcomes. Ruff, mypy on 147 sources, import contracts, frozen schemas, fixtures and lock checks passed.
+
+Nour should request review of the exact archived files. Independent acceptance is pending. Mohab, Mohamed and Nour still need D1–D3 dispositions. No canonical app validation, export, operative activation or closure is claimed. G01 HOLD at USD 0 and OD-03 disabled continue. [Week 3 checklist](INCREMENT_2D_CHECKLIST.md) · Review archive (archived as TrustOps_AI_Increment_2D_Remediation_Round1.zip)
+
+## S2-01 Increment 2D · Independent application controls · historical
+
+The uncommitted 16-file candidate on the Procurement Increment 2D task branch continues Gate 0 `163056cb61897fd759c245154cc87507704ef05c`, matching hosted dev at preflight. The 12 prior files matched the recorded A13 manifest and were copied before editing. No shared contract, lock, configuration or deployed behavior changed.
+
+For read-only continuation use the same explicit `SyntheticHistory` on the mock tools and workflows, with `recovery_only=True`. The source is bounded to the current synthetic session. A known root cannot dispatch another PO. Explicit resolution of an uncertain invocation requires a separately recorded mock witness. A receipt alone cannot establish settlement. The optional observation list records performed operations, exact admitted fields, canonical Money, actual check and dispatch facts, and outcome. `offline.main` records success only after output delivery. Ordinary output remains unchanged. D2 comparison isolated the 2B sources outside the default workflow. Substituting the lookup alone broke four scenario paths. Pairing the isolated fixture identities restored all five, without activating the candidate rules.
+
+Windows CPython 3.12.14 and uv 0.13.0 with a fresh locked cache resolved both inherited environment failures. Procurement passed 538 tests, including 51 historical/A13 controls and 25 observation tests. Unit, contract and SDK smoke passed 2,958 tests and 12 subtests, with one POSIX-only skip and two dependency warnings. Ruff, mypy on 146 files, five import contracts, locked sync, frozen fixtures, 113 schema cases and both distribution installations passed. Separate wheel and sdist smoke confirmed all five scenarios. [Checklist](INCREMENT_2D_CHECKLIST.md) · External review package (archived as Increment_2D_Independent_Review.zip)
+
+Nour can review these app-level controls now. Mohab, Mohamed and Nour still need joint D1–D3 dispositions for OD-05, OD-05-MAP and OD-06. Canonical production, strict app validation, export and independent approval are outstanding. G01 remains HOLD at USD 0. OD-03 remains runtime-disabled.
+
+## S2-01 Procurement Increment 2D · A13 corrective follow-up
+
+The existing eight-file candidate continued on the Procurement Increment 2D task branch, with verified `origin/dev` and HEAD at `163056cb61897fd759c245154cc87507704ef05c`. Receipt ownership still fences repeat writes. Settlement now needs the originating workflow's observed creating ALLOW, invocation and result. A receipt-only return stays pending without a completion claim. The same-origin controls settle on evidence, preserve the first valid settlement after contradictory lookups, and perform no additional write. The new two-run test failed before the correction for direct and initially unknown outcomes.
+
+The focused suite passed 169 tests and the full locked unit, contract and SDK smoke run passed 2,886 tests and 12 subtests. One POSIX device/FIFO case was skipped on Windows. Ruff, lock integrity and five import contracts passed. Local mypy exited 2 during the known `mypy_extensions` discovery failure. A13 execution evidence (archived as a13-observations.json) · Commands and exit statuses (archived as checks.json)
+
+A13 app-boundary verification is independent of formal canonical acceptance. The [joint owner decision packet](INCREMENT_2D_OWNER_DECISIONS.md) requests dispositions for OD-05, OD-05-MAP and OD-06. Canonical work on the three disputed representations and strict app-origin acceptance stays on hold. [Current implementation checklist](INCREMENT_2D_CHECKLIST.md)
+
+## S2-01 Procurement Increment 2D partial implementation · initial candidate
+
+Gate 0 and live `origin/dev` matched `163056cb61897fd759c245154cc87507704ef05c` at preflight. Nour used an isolated task branch for Procurement Increment 2D. Active money admission and mock calculation binding are in the candidate. The installed strict SDK probe found that the E03/E11–E13 non-PO calls require policy checks that the approved scope assigns to later work. E03 also needs a representation for the mock's summary policy result. Mohab, Mohamed and Nour own the contract disposition under OD-05 / OD-05-MAP and OD-06. The [implementation checklist](INCREMENT_2D_CHECKLIST.md) records the phase and acceptance boundaries.
 
 ## S2-01 Procurement Increment 2C independent acceptance
 
@@ -41,7 +137,7 @@ GitHub `dev` was verified at `249bce836f21c90b0d672ce00b064bd0b7280433`, after t
 
 ## S2-01 Increment 2C targeted remediation
 
-Nour El-Rouby owns the remediation in `C:/Users/Nour/.codex/worktrees/s2-01-procurement-gemini-proposal/trustops-ai`, branch `codex/s2-01-procurement-gemini-proposal`. HEAD and base are `d22c72f51957c43927973d1a096a003b5c2238de` with direct parent `77c442f815062bfc5f6dfa0a2eb0bccf18268dd4`. Live `dev` and the base of open PR #58 resolved to `962b65b89269cdd38531858de50d5ca5b8198e09` on 7 December 2026. The nine reviewed paths remain unstaged and uncommitted. [PR #58](https://github.com/trustops-dev/trustops-ai/pull/58)
+Nour El-Rouby owns the remediation in the historical Procurement worktree, branch `codex/s2-01-procurement-gemini-proposal`. HEAD and base are `d22c72f51957c43927973d1a096a003b5c2238de` with direct parent `77c442f815062bfc5f6dfa0a2eb0bccf18268dd4`. Live `dev` and the base of open PR #58 resolved to `962b65b89269cdd38531858de50d5ca5b8198e09` on 7 December 2026. The nine reviewed paths remain unstaged and uncommitted. [PR #58](https://github.com/trustops-dev/trustops-ai/pull/58)
 
 Before editing, recalculation from raw bytes matched the independent implementation-only `4c7d87d9ef16132aaa4e59eef5519539b0722935cc855aef2fd8c1686e90591a`, test-only `7fa0a741b15a63929113e312c8a10140429d6ddc8c2bdc281f5cfb3c314d58d5`, combined `1dccf3f036563dbbb68b072f46639100bb5961c9babac6ff7d9ddaf2b86d18e4`, full nine-file `700dc550075ccb75d8cdbdf200c1d2864c6ab9ddb905c5f0041d0f2695478ad8`, accepted 2B `ec295f4064659e36814da4667c2b64da8edc7521a77e032a5191ac84cc2906c5`, and authoritative ZIP `c8840a7dcbe985078f210b304462d2206f51a542d00018d7e5374685f5ff3aa1` SHA-256 values. The implementation, test-only and combined fingerprints after remediation are `e68cb801ff895d599b9710a435d961befc3ab2ab4be94208a6126de6c7618897`, `7ff0cf577479afba7e02a9d6b6a3e4f287a7af536df19528edabb9b7a2cd6458` and `6660315a3f9afe3aa49301a491d11dbe00ba7b11fb7a3e90979caaff7e80d0a6`. Recompute the full listing against the saved handoff bytes. Listing format is the lowercase per-file SHA-256, two spaces, slash-separated repository path and LF, sorted by repository path and encoded as UTF-8.
 
@@ -73,7 +169,7 @@ Only `workflow.py`, `proposal.py`, `test_procurement_proposal.py`, the 2C assess
 
 ## S2-01 Procurement Increment 2C mocked Gemini proposals
 
-Nour El-Rouby owns this increment under S2-01, FR-03 through FR-05 and the existing FR-10 boundary. Local branch `codex/s2-01-procurement-gemini-proposal`, at `C:/Users/Nour/.codex/worktrees/s2-01-procurement-gemini-proposal/trustops-ai`, has base and HEAD `d22c72f51957c43927973d1a096a003b5c2238de`. The accepted 2B branch resolved to the same commit. Its direct parent is accepted 2A head `77c442f815062bfc5f6dfa0a2eb0bccf18268dd4`. Hosted `dev` resolved to `962b65b89269cdd38531858de50d5ca5b8198e09` on 7 December 2026 and is an ancestor. PR #58 is open at the accepted 2A head. PRs #54 and #51 merged at `1407817a02998cac7db9641d37507c0ca2673966` and `962b65b89269cdd38531858de50d5ca5b8198e09` respectively. The 2C changes are local and unstaged for independent review. [PR #58](https://github.com/trustops-dev/trustops-ai/pull/58) Â· [PR #54](https://github.com/trustops-dev/trustops-ai/pull/54) Â· [PR #51](https://github.com/trustops-dev/trustops-ai/pull/51)
+Nour El-Rouby owns this increment under S2-01, FR-03 through FR-05 and the existing FR-10 boundary. Local branch `codex/s2-01-procurement-gemini-proposal`, at the historical Procurement worktree, has base and HEAD `d22c72f51957c43927973d1a096a003b5c2238de`. The accepted 2B branch resolved to the same commit. Its direct parent is accepted 2A head `77c442f815062bfc5f6dfa0a2eb0bccf18268dd4`. Hosted `dev` resolved to `962b65b89269cdd38531858de50d5ca5b8198e09` on 7 December 2026 and is an ancestor. PR #58 is open at the accepted 2A head. PRs #54 and #51 merged at `1407817a02998cac7db9641d37507c0ca2673966` and `962b65b89269cdd38531858de50d5ca5b8198e09` respectively. The 2C changes are local and unstaged for independent review. [PR #58](https://github.com/trustops-dev/trustops-ai/pull/58) Â· [PR #54](https://github.com/trustops-dev/trustops-ai/pull/54) Â· [PR #51](https://github.com/trustops-dev/trustops-ai/pull/51)
 
 The exact 2B implementation fingerprint matched `ec295f4064659e36814da4667c2b64da8edc7521a77e032a5191ac84cc2906c5` using the five changed files under the app package and the recorded sorted SHA-256 listing. The shipped review ZIP matched `c8840a7dcbe985078f210b304462d2206f51a542d00018d7e5374685f5ff3aa1`. The accepted CLI, mock tools, review adapters, policy ZIP and regression files keep their base contents. The 2B-F03 README example retains its accepted text. RT-01, RT-02 and 2B-F01 through F03 retain the verified scopes recorded below.
 
@@ -118,7 +214,7 @@ Nour hands the local worktree to a non-author reviewer for independent mocked-sc
 
 ## S2-01 Procurement Increment 2B offline review
 
-Nour El-Rouby owns this app increment under S2-01 (FR-03 through FR-05 and the existing FR-10 boundary). On 7 December 2026 GitHub showed #58 open at `77c442f815062bfc5f6dfa0a2eb0bccf18268dd4` with Malak's review requested. Its base and the live `dev` head both resolved to `962b65b89269cdd38531858de50d5ca5b8198e09` (#51). GitHub confirmed #54 merged at `1407817a02998cac7db9641d37507c0ca2673966`. The isolated `codex/s2-01-procurement-policy-supplier` worktree under `C:/Users/Nour/.codex/worktrees/s2-01-procurement-policy-supplier/trustops-ai` starts at the exact #58 head, with unpublished working-tree changes. [PR #58](https://github.com/trustops-dev/trustops-ai/pull/58) · [PR #51](https://github.com/trustops-dev/trustops-ai/pull/51) · [PR #54](https://github.com/trustops-dev/trustops-ai/pull/54)
+Nour El-Rouby owns this app increment under S2-01 (FR-03 through FR-05 and the existing FR-10 boundary). On 7 December 2026 GitHub showed #58 open at `77c442f815062bfc5f6dfa0a2eb0bccf18268dd4` with Malak's review requested. Its base and the live `dev` head both resolved to `962b65b89269cdd38531858de50d5ca5b8198e09` (#51). GitHub confirmed #54 merged at `1407817a02998cac7db9641d37507c0ca2673966`. The isolated `codex/s2-01-procurement-policy-supplier` worktree under the historical Procurement worktree starts at the exact #58 head, with unpublished working-tree changes. [PR #58](https://github.com/trustops-dev/trustops-ai/pull/58) · [PR #51](https://github.com/trustops-dev/trustops-ai/pull/51) · [PR #54](https://github.com/trustops-dev/trustops-ai/pull/54)
 
 ### Final independent approval and local validation · 7 December 2026
 
@@ -520,3 +616,7 @@ The entries below are historical checkpoints. Their review states and next actio
 **Next authorized boundary.** The local installation commit is authorized. Verify hosted branch enforcement with a maintainer, recover the relevant missing [sources](../handover/SOURCES.md#recovery-and-storage), and validate the pinned Windows toolchain before Week 3 implementation. Push, merge and Week 3 implementation require separate authorization.
 
 **Project continuity.** Use the [context index](CONTEXT_INDEX.md), [progress](PROGRESS.md), [task registry](TASK_REGISTRY.md) and [open questions](../handover/OPEN_QUESTIONS.md). The six pending plan dispositions, Dataset v1 freeze, shared contract freeze, Week-4 live acceptance, provider compatibility and storage integration retain their recorded statuses. The historical RAG terminal-event gap remains a separate owner decision. [Bundle audit](../consolidation/BUNDLE_AUDIT.md)
+
+## S2-01 Increment 2D · Mission 3C.4C historical recovery (22 December 2026)
+
+Nour's application-side synthetic recovery candidate is packaged for independent review at pinned dev e972ea082f55851cc84a865a167377aa5a4de6f3. Application projection records actual read-only historical observations through the public SDK across distinct execution traces, uses verified bound settlement and original references, and emits confirmed delivery only from observed successful output. Receipt-only and unresolved cases keep pending effect and zero redispatch. Validation: 885 passed, 1 skipped in 89.58s (0:01:29); host combined 3344 passed, 1 skipped, 2 warnings, 12 subtests passed in 178.42s (0:02:58); 97 component tests per source, non-editable wheel and rebuilt sdist; 113/113 frozen cases and 2,788 baseline assertions. All 159 paired reviewer controls and 91 recovery-only executions reconciled per installation. Recovery validator checks pass in both v1.13.0 profiles. Original normal-return UNKNOWN_OUTCOME still yields ERR_TIMEOUT_SIDE_EFFECT_NOT_UNKNOWN; M3C.4B-F01 remains open until Mohab's v1.18.3-draft/validator v1.14.0 and joint re-verification. G01 HOLD USD 0, OD-03 disabled, operative governance inactive and Week 3 open. No publication.
