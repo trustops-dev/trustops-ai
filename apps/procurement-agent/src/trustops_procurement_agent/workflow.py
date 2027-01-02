@@ -1,11 +1,30 @@
 """Synchronous, synthetic Procurement vertical slice. No purchasing integration."""
 
-from dataclasses import dataclass, replace
+import re
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
-from typing import Protocol
+from time import time_ns
+from typing import Literal, Protocol
 from uuid import uuid4
 
+from .gemini_proposal import GeminiProposalProvider, is_mock_context
+from .history import Claim, Origin, Ownership, Settlement, SyntheticHistory, Witness, digest
+from .producer_observations import (
+    Admission,
+    Allocation,
+    ApprovalInvocation,
+    Capture,
+    Check,
+    Invocation,
+    Observation,
+    Proposal,
+    Recovery,
+    Source,
+    Suppression,
+    Transition,
+)
 from .proposal import (
     PO_TOOL,
     PROPOSAL_MODEL,
@@ -19,6 +38,19 @@ from .proposal import (
 from .trace import AppEvent, EventSink, NullSink
 
 _CHECK_MODE = "STUB_CONTRACT_TEST"
+_MONEY = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]{1,2})?")
+
+
+def canonical_money(value: object) -> str:
+    """Normalize admitted plain decimal text without rounding or float conversion."""
+    if type(value) is not str or not _MONEY.fullmatch(value):
+        raise ValueError(
+            "total_amount must be a positive plain decimal string with up to two places"
+        )
+    whole, _, fraction = value.partition(".")
+    if not (whole + fraction).strip("0"):
+        raise ValueError("total_amount must be positive")
+    return f"{whole}.{fraction.ljust(2, '0')}"
 
 
 def _has_nonblank_references(*values: object) -> bool:
@@ -57,6 +89,18 @@ class PurchaseRequest:
     currency: str
     supplier_id: str
     requester_ref: str
+    justification: str | None = field(default=None, compare=False, repr=False)
+
+    def has_approval_justification(self) -> bool:
+        return type(self.justification) is str and bool(self.justification.strip())
+
+    def matches_approval_request(self, other: "PurchaseRequest") -> bool:
+        return (
+            self == other
+            and self.has_approval_justification()
+            and other.has_approval_justification()
+            and self.justification == other.justification
+        )
 
     def __post_init__(self) -> None:
         if (
@@ -84,6 +128,34 @@ class PurchaseRequest:
         if not amount.is_finite() or amount <= 0:
             raise ValueError("total_amount must be a positive decimal string")
 
+    def business_digest(self) -> str:
+        return digest(
+            {
+                "supplier_id": self.supplier_id,
+                "quantity": self.quantity,
+                "currency": self.currency,
+                "total_amount": canonical_money(self.total_amount),
+                "item_description": self.item_description,
+            }
+        )
+
+    def has_valid_binding(self) -> bool:
+        return (
+            type(self.quantity) is int
+            and self.quantity > 0
+            and all(
+                type(value) is str and value.strip()
+                for value in (
+                    self.request_id,
+                    self.request_revision,
+                    self.item_description,
+                    self.currency,
+                    self.supplier_id,
+                    self.requester_ref,
+                )
+            )
+        )
+
 
 @dataclass(frozen=True)
 class PolicyResult:
@@ -103,6 +175,44 @@ class SupplierResult:
 
 
 @dataclass(frozen=True)
+class CalculationPolicy:
+    policy_id: str
+    kb_version: str
+    evidence_ref: str
+    calculation_version: str
+
+
+@dataclass(frozen=True)
+class CalculationBasis:
+    request_id: str
+    total_amount: str
+    currency: str
+    policy: CalculationPolicy
+    supplier_id: str
+    supplier_record_version: str
+
+    def matches(self, expected: "CalculationBasis") -> bool:
+        return (
+            type(self.policy) is CalculationPolicy
+            and all(
+                type(value) is str
+                for value in (
+                    self.request_id,
+                    self.total_amount,
+                    self.currency,
+                    self.supplier_id,
+                    self.supplier_record_version,
+                    self.policy.policy_id,
+                    self.policy.kb_version,
+                    self.policy.evidence_ref,
+                    self.policy.calculation_version,
+                )
+            )
+            and self == expected
+        )
+
+
+@dataclass(frozen=True)
 class CalculationResult:
     status: str
     request_revision: str
@@ -110,6 +220,7 @@ class CalculationResult:
     approval_level: str | None
     calculation_ref: str
     policy_version: str
+    basis: CalculationBasis | None = None
 
 
 @dataclass(frozen=True)
@@ -135,6 +246,8 @@ class Authorization:
     approval_version: str | None
     decision_record_seq: int | None
     policy_bundle_version: str
+    # Capture the mock's actual approval predicate independently of its version fields.
+    approval_at_gate: bool | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -157,6 +270,17 @@ class PurchaseOrderResult:
     currency: str
     mock: bool
     original_result_ref: str | None = None
+
+    def matches_uncertain(self, request: PurchaseRequest) -> bool:
+        return (
+            self.status in ("UNKNOWN_OUTCOME", "ERROR")
+            and self.mock is True
+            and self.request_revision == request.request_revision
+            and self.supplier_id == request.supplier_id
+            and self.total_amount == request.total_amount
+            and self.currency == request.currency
+            and self.original_result_ref is None
+        )
 
     def confirms(self, request: PurchaseRequest) -> bool:
         return (
@@ -190,24 +314,25 @@ class RecoveryResult:
     establish a root and key even when the full request receipt is missing.
     """
 
-    status: str  # STILL_UNRESOLVED, RESOLVED_COMMITTED, RESOLVED_ABORTED, IDENTITY_CONFLICT
+    status: str  # Includes returned LOOKUP_UNAVAILABLE as well as terminal and unresolved receipts.
     po_id: str | None = None
     resolution_basis: str | None = None
     idempotency_key: str | None = None
     bound_request: PurchaseRequest | None = None
     bound_root_id: str | None = None
+    witness: Witness | None = None
 
 
 class ProcurementTools(Protocol):
     def recover_purchase_order(
         self, request: PurchaseRequest, idempotency_key: str
     ) -> RecoveryResult | None: ...
-    def policy_pairing_valid(self, policy_kb_version: str, policy_bundle_version: str) -> bool: ...
+    def calculation_policy(self) -> CalculationPolicy | None: ...
     def search_policy(self, request: PurchaseRequest) -> PolicyResult: ...
     def get_supplier(self, request: PurchaseRequest) -> SupplierResult: ...
     def calculate_approval_level(self, request: PurchaseRequest) -> CalculationResult: ...
     def request_approval(
-        self, request: PurchaseRequest, approval_request_id: str | None
+        self, request: PurchaseRequest, invocation: ApprovalInvocation
     ) -> ApprovalResult: ...
     def check_purchase_order(
         self,
@@ -236,22 +361,6 @@ class RunResult:
     po_id: str | None = None
 
 
-@dataclass(frozen=True)
-class _DispatchObservation:
-    request: PurchaseRequest
-    check_id: str | None = None
-    call_id: str | None = None
-    result_id: str | None = None
-    settlement: RunResult | None = None
-    settlement_recovery_id: str | None = None
-
-
-@dataclass(frozen=True)
-class _LedgerBinding:
-    root_id: str
-    request: PurchaseRequest | None
-
-
 class Workflow:
     def __init__(
         self,
@@ -259,18 +368,19 @@ class Workflow:
         sink: EventSink | None = None,
         *,
         proposal_provider: ProposalProvider | None = None,
+        history: SyntheticHistory | None = None,
+        observations: list[Observation] | None = None,
+        source: Source = "application",
     ):
+        self.observations = observations
+        self.source = source
         self._proposal_provider = proposal_provider
         self.tools = tools
         self.sink = sink if sink is not None else NullSink()
-        # These process-local records retain bindings and observations of the tool ledger.
-        self._dispatch_observations: dict[str, _DispatchObservation] = {}
-        self._dispatch_keys_by_root: dict[str, str] = {}
-        self._lookup_bindings: dict[str, _LedgerBinding] = {}
-
-    def _remember_dispatch(self, key: str, observation: _DispatchObservation) -> None:
-        self._dispatch_observations[key] = observation
-        self._dispatch_keys_by_root[observation.request.request_id] = key
+        self.trace_id = f"local-{uuid4().hex}"
+        self._execution_started = False
+        self.history = history if history is not None else SyntheticHistory()
+        self._local_settlements: dict[str, Settlement] = {}
 
     def _admit_recovery_binding(
         self, recovery: RecoveryResult, request: PurchaseRequest, key: str, *, conflict: bool
@@ -324,12 +434,23 @@ class Workflow:
                 return False, False
             bound_request = None
 
-        prior = self._lookup_bindings.get(bound_key)
-        dispatch = self._dispatch_observations.get(bound_key)
+        prior = self.history.reservations.get(bound_key)
+        dispatch = self.history.claims.get(bound_key)
         known_request = dispatch.request if dispatch else prior.request if prior else None
         if (
-            self._dispatch_keys_by_root.get(root_id, bound_key) != bound_key
-            or (prior is not None and prior.root_id != root_id)
+            any(k == bound_key and r != root_id for r, k in self.history.roots.items())
+            or self.history.roots.get(root_id, bound_key) != bound_key
+            or (
+                prior is not None
+                and (
+                    prior.root_id != root_id
+                    or (
+                        prior.request is not None
+                        and known_request is not None
+                        and prior.request != known_request
+                    )
+                )
+            )
             or (
                 known_request is not None
                 and (
@@ -339,20 +460,19 @@ class Workflow:
             )
         ):
             return False, False
-        self._lookup_bindings[bound_key] = _LedgerBinding(root_id, known_request or bound_request)
-        self._dispatch_keys_by_root[root_id] = bound_key
+        self.history.reservations[bound_key] = Ownership(root_id, known_request or bound_request)
+        self.history.roots[root_id] = bound_key
         return True, identity_verified
 
-    def _recover(self, request: PurchaseRequest, idempotency_key: str) -> RunResult | None:
-        original_key = self._dispatch_keys_by_root.get(request.request_id)
-        original = self._dispatch_observations.get(idempotency_key)
-        binding = self._lookup_bindings.get(idempotency_key)
-        bound_request = original.request if original else binding.request if binding else None
-        if (
-            (original_key is not None and original_key != idempotency_key)
-            or (binding is not None and binding.root_id != request.request_id)
-            or (bound_request is not None and bound_request != request)
-        ):
+    def _recover(
+        self,
+        request: PurchaseRequest,
+        idempotency_key: str,
+        capture: Capture,
+        *,
+        recovery_only: bool,
+    ) -> RunResult | None:
+        if self.history.ownership_conflicts(request, idempotency_key):
             return RunResult(State.REQUEST_CAPTURED, "BLOCKED", "IDEMPOTENCY_CONFLICT")
 
         status = "INVALID_OBSERVATION"
@@ -360,13 +480,35 @@ class Workflow:
         binding_verified = False
         po_id: str | None = None
         basis: str | None = None
+        recovery_id = f"recovery-{uuid4().hex}"
+        capture.add(Invocation("recover_purchase_order", recovery_id))
+        recovery: object = None
         try:
-            recovery: object = self.tools.recover_purchase_order(request, idempotency_key)
+            recovery = self.tools.recover_purchase_order(request, idempotency_key)
         except Exception:
             status = "LOOKUP_UNAVAILABLE"
         else:
             if recovery is None:
-                if original is None and binding is None:
+                if (
+                    not recovery_only
+                    and self.history.available
+                    and not self.history.has_candidate(request.request_id, idempotency_key)
+                ):
+                    capture.add(
+                        Recovery(
+                            recovery_id,
+                            idempotency_key,
+                            request.business_digest(),
+                            None,
+                            "fresh lookup",
+                            "PRIOR_DISPATCH_NOT_FOUND",
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                    )
                     return None
                 status = "PRIOR_DISPATCH_NOT_FOUND"
             elif type(recovery) is RecoveryResult:
@@ -378,7 +520,11 @@ class Workflow:
                 binding_verified, identity_verified = self._admit_recovery_binding(
                     recovery, request, idempotency_key, conflict=conflict
                 )
-                if conflict:
+                if reported_status == "LOOKUP_UNAVAILABLE":
+                    status = "LOOKUP_UNAVAILABLE"
+                elif reported_status == "PRIOR_DISPATCH_NOT_FOUND":
+                    status = "PRIOR_DISPATCH_NOT_FOUND"
+                elif conflict:
                     status = "IDENTITY_CONFLICT"
                 elif binding_verified and reported_status == "STILL_UNRESOLVED":
                     status = "STILL_UNRESOLVED"
@@ -411,35 +557,104 @@ class Workflow:
                     except (OSError, ValueError):
                         status = "LOOKUP_UNAVAILABLE"
 
-        prior_settlement = original.settlement if original else None
+        receipt_identity_verified = identity_verified
+        receipt_binding_verified = binding_verified
+        origin, source_reason = self.history.resolve(request, idempotency_key)
+        prior = self.history.settlements.get(idempotency_key)
+        prior_settlement = prior.result if prior else None
+        witness = recovery.witness if type(recovery) is RecoveryResult else None
+        if origin is None:
+            identity_verified = binding_verified = False
+
+        # A prior verified effect survives a contrary report even if the new
+        # report is unsupported. Do not turn an invalid receipt into an effect.
+        conflicting_status = None
+        unverified_settlement_status = None
+        if status in ("RESOLVED_COMMITTED", "RESOLVED_ABORTED"):
+            contrary = prior_settlement is not None and prior_settlement.po_id != po_id
+            disputed = origin is not None and origin.call_id in self.history.contradictions
+            if origin is not None and (contrary or disputed):
+                conflicting_status = status
+                status = "INVALID_OBSERVATION"
+                po_id = basis = None
+            elif (
+                origin is None
+                or type(witness) is not Witness
+                or type(recovery) is not RecoveryResult
+                or witness != self.history.witnesses.get(origin.call_id)
+                or not witness.supports(origin, recovery)
+            ):
+                if origin is not None:
+                    source_reason = "invalid settlement witness"
+                unverified_settlement_status = status
+                status = "STILL_UNRESOLVED"
+                identity_verified = binding_verified = False
+                po_id = basis = None
+
         settlement = None
         if status == "RESOLVED_COMMITTED":
             settlement = RunResult(State.COMPLETION, "SUCCEEDED", po_id=po_id)
         elif status == "RESOLVED_ABORTED":
             settlement = RunResult(State.PO_CREATION, "FAILED", "DEFINITIVE_NO_EFFECT")
 
-        conflicting_status = None
-        if (
-            settlement is not None
-            and prior_settlement is not None
-            and settlement != prior_settlement
-        ):
-            conflicting_status = status
-            status = "INVALID_OBSERVATION"
-            settlement = None
-            basis = None
-            po_id = None
-
-        recovery_id = f"recovery-{uuid4().hex}"
-        if settlement is not None and prior_settlement is None:
-            self._remember_dispatch(
+        if settlement is not None and origin is not None and prior_settlement is None:
+            verified = Settlement(origin.claim.request, settlement, capture.trace_id, recovery_id)
+            self.history.settlements.setdefault(idempotency_key, verified)
+            self._local_settlements[idempotency_key] = verified
+        prior_local = (
+            prior.recovery_id
+            if prior and origin and self._local_settlements.get(idempotency_key) == prior
+            else None
+        )
+        capture.add(
+            Recovery(
+                recovery_id,
                 idempotency_key,
-                replace(
-                    original or _DispatchObservation(request),
-                    settlement=settlement,
-                    settlement_recovery_id=recovery_id,
-                ),
+                request.business_digest(),
+                witness.reference
+                if type(witness) is Witness and type(witness.reference) is str
+                else None,
+                source_reason,
+                status,
+                recovery.status
+                if type(recovery) is RecoveryResult and type(recovery.status) is str
+                else None,
+                basis,
+                origin,
+                prior_local,
+                po_id,
+                identity_verified,
+                binding_verified,
+                recovery.resolution_basis
+                if type(recovery) is RecoveryResult
+                and type(recovery.resolution_basis) is str
+                and recovery.resolution_basis
+                in ("COMMITTED_RECORD_FOUND", "EXPLICIT_ABORT_TOMBSTONE_FOUND")
+                else None,
+                conflicting_status,
+                self.history.retained_claim(request, idempotency_key)
+                if capture.sink is not None
+                else None,
+                receipt_identity_verified,
+                receipt_binding_verified,
+                prior.trace_id if prior_local and prior else None,
+                witness.claim.trace_id
+                if capture.sink is not None
+                and type(witness) is Witness
+                and type(witness.claim) is Claim
+                and type(witness.claim.request) is PurchaseRequest
+                and type(witness.claim.key) is str
+                and type(witness.claim.payload_digest) is str
+                and receipt_identity_verified
+                and receipt_binding_verified
+                and witness.claim.request == request
+                and witness.claim.key == idempotency_key
+                and witness.claim.payload_digest == request.business_digest()
+                and type(witness.claim.trace_id) is str
+                and witness.claim.trace_id.strip()
+                else None,
             )
+        )
         self.sink.emit(
             AppEvent(
                 "recovery_check",
@@ -447,25 +662,29 @@ class Workflow:
                 {
                     "operation": "RECOVERY_LOOKUP",
                     "recovery_id": recovery_id,
-                    "recovery_of_call_id": original.call_id if original else None,
-                    "recovery_of_result_id": original.result_id if original else None,
-                    "prior_settlement_recovery_id": original.settlement_recovery_id
-                    if original
-                    else None,
+                    "recovery_of_call_id": origin.call_id if origin else None,
+                    "recovery_of_result_id": origin.result_id if origin else None,
+                    "prior_settlement_recovery_id": prior_local,
+                    "recovery_of_trace_id": origin.claim.trace_id if origin else None,
+                    "recovery_authorization_ref": origin.authorization_id if origin else None,
+                    "source_reason": source_reason,
                     "request_revision": request.request_revision,
                     "status": status,
+                    "reported_status": unverified_settlement_status,
                     "conflicting_status": conflicting_status,
                     "resolution_basis": basis,
                     "po_id": po_id,
                     "read_only": True,
                     "identity_verified": identity_verified,
                     "binding_verified": binding_verified,
+                    "receipt_identity_verified": receipt_identity_verified,
+                    "receipt_binding_verified": receipt_binding_verified,
                 },
             )
         )
         if status == "IDENTITY_CONFLICT":
             return RunResult(State.REQUEST_CAPTURED, "BLOCKED", "IDEMPOTENCY_CONFLICT")
-        if settlement is not None and settlement.status == "SUCCEEDED":
+        if settlement is not None and origin is not None and settlement.status == "SUCCEEDED":
             self.sink.emit(
                 AppEvent(
                     "final_response",
@@ -474,31 +693,33 @@ class Workflow:
                         "po_id": po_id,
                         "mock": True,
                         "supporting_recovery_id": recovery_id,
-                        "supporting_call_id": original.call_id if original else None,
-                        "supporting_result_id": original.result_id if original else None,
-                        "authorization_check_id": original.check_id if original else None,
+                        "supporting_call_id": origin.call_id,
+                        "supporting_result_id": origin.result_id,
+                        "authorization_check_id": origin.authorization_id,
                     },
                 )
             )
         if settlement is not None:
             return settlement
-        state = (
-            State.REQUEST_CAPTURED
-            if status == "LOOKUP_UNAVAILABLE"
-            and original is None
-            and binding is None
-            and not binding_verified
-            else State.PO_CREATION
-        )
+        known = self.history.has_candidate(request.request_id, idempotency_key)
+        state = State.PO_CREATION if known else State.REQUEST_CAPTURED
         return RunResult(state, "RECOVERY_PENDING", "UNKNOWN_PO_OUTCOME")
 
     def _observe_provider_proposal(
-        self, request: PurchaseRequest, proposal_id: str
+        self, request: PurchaseRequest, proposal_id: str, capture: Capture
     ) -> ValidatedProposal | ProviderFailure | ProposalRejection:
         provider = self._proposal_provider
         assert provider is not None
+        capture.add(Invocation("propose", proposal_id))
         try:
-            reply: object = provider.propose(ProposalContext.from_request(request))
+            context = ProposalContext.from_request(request)
+            reply: object
+            if type(provider) is GeminiProposalProvider:
+                reply = provider.propose_observed(
+                    context, lambda: capture.add(Invocation("mock_transport", uuid4().hex))
+                )
+            else:
+                reply = provider.propose(context)
         except TimeoutError:
             reply = ProviderFailure.TIMEOUT
         except Exception:
@@ -523,6 +744,16 @@ class Workflow:
             validation_outcome = "REJECTED"
             reason = outcome.value
 
+        capture.add(
+            Proposal(
+                proposal_id,
+                PROPOSAL_MODEL,
+                provider_outcome,
+                validation_outcome,
+                reason,
+                outcome.context if type(outcome) is ValidatedProposal else None,
+            )
+        )
         self.sink.emit(
             AppEvent(
                 "proposal_provider",
@@ -542,29 +773,86 @@ class Workflow:
         )
         return outcome
 
-    def run(self, request: PurchaseRequest, *, idempotency_key: str) -> RunResult:
-        if not idempotency_key:
+    def run(
+        self, request: PurchaseRequest, *, idempotency_key: str, recovery_only: bool = False
+    ) -> RunResult:
+        if type(idempotency_key) is not str or not idempotency_key.strip():
             raise ValueError("Runtime idempotency key required")
-        state = State.REQUEST_CAPTURED
-        # Validate the active input before any recovery lookup uses its identity.
-        if type(request.quantity) is not int or any(
-            type(value) is not str
-            for value in (
-                request.request_id,
-                request.request_revision,
-                request.item_description,
-                request.currency,
-                request.supplier_id,
-                request.total_amount,
+
+        def reject(reason: str) -> RunResult:
+            failure = RunResult(State.REQUEST_CAPTURED, "FAILED", reason)
+            if self.observations is not None:
+                # Unadmitted values, including opaque caller IDs, are never retained.
+                self.observations.append(
+                    Observation(self.trace_id, uuid4().hex, None, None, 1, time_ns(), failure)
+                )
+            return failure
+
+        if type(request) is not PurchaseRequest or not request.has_valid_binding():
+            return reject("INVALID_REQUEST_BINDING")
+        # Keep the valid source text independently of the mutable caller object
+        # and of optional consumer observations, before any runtime callback.
+        admitted_justification = request.justification
+        if type(admitted_justification) is not str or not admitted_justification.strip():
+            admitted_justification = None
+        try:
+            request.business_digest()
+        except ValueError:
+            return reject("INVALID_REQUEST_BINDING")
+        if self._proposal_provider is not None and (
+            request.requester_ref
+            != (
+                "fixture-requester"
+                if request.request_id == "mock-request"
+                else "synthetic-requester"
             )
+            or not is_mock_context(ProposalContext.from_request(request))
         ):
-            return RunResult(state, "FAILED", "INVALID_REQUEST_BINDING")
+            return reject("UNVERIFIED_PROPOSAL_INPUT")
+
+        trace_id = self.trace_id if not self._execution_started else f"local-{uuid4().hex}"
+        self._execution_started = True
+        capture = Capture(trace_id, request, self.observations)
+        if self.observations is not None:
+            capture.add(
+                Admission.capture(self.source, request, canonical_money(request.total_amount))
+            )
+        result = self._execute(
+            request,
+            idempotency_key,
+            recovery_only,
+            capture,
+            admitted_justification=admitted_justification,
+        )
+        capture.add(result)
+        return result
+
+    def _execute(
+        self,
+        request: PurchaseRequest,
+        idempotency_key: str,
+        recovery_only: bool,
+        capture: Capture,
+        *,
+        admitted_justification: str | None,
+    ) -> RunResult:
+        state = State.REQUEST_CAPTURED
+
+        def matches_admitted_justification() -> bool:
+            return (
+                type(request.justification) is str
+                and request.justification == admitted_justification
+            )
 
         def event(kind: str, **details: str | bool | int | None) -> None:
             self.sink.emit(AppEvent(kind, request.request_id, details))
 
+        revision = 0
+
         def advance(next_state: State) -> None:
-            nonlocal state
+            nonlocal state, revision
+            revision += 1
+            capture.add(Transition(state.value, next_state.value, revision))
             event("state_transition", from_state=state.value, to_state=next_state.value)
             state = next_state
 
@@ -572,9 +860,9 @@ class Workflow:
             event("halt", state=state.value, reason=reason, status=status)
             return RunResult(state, status, reason)
 
-        # The durable tool boundary owns this lookup. A resumed root must never
+        # The mock tool boundary owns this lookup. A resumed root must never
         # repeat the policy check or call the creating tool to discover its effect.
-        recovered = self._recover(request, idempotency_key)
+        recovered = self._recover(request, idempotency_key, capture, recovery_only=recovery_only)
         if recovered is not None:
             return recovered
 
@@ -585,7 +873,12 @@ class Workflow:
             total_amount=request.total_amount,
             currency=request.currency,
         )
-        policy: object = self.tools.search_policy(request)
+        try:
+            policy: object = capture.read(
+                "search_policy", lambda: self.tools.search_policy(request), PolicyResult
+            )
+        except Exception:
+            return halt("POLICY_UNAVAILABLE")
         if type(policy) is not PolicyResult:
             return halt("POLICY_UNAVAILABLE")
         status = policy.status if type(policy.status) is str else None
@@ -611,62 +904,209 @@ class Workflow:
             return halt("POLICY_EVIDENCE_INCOMPLETE")
         advance(State.POLICY_CHECKED)
 
-        supplier = self.tools.get_supplier(request)
+        try:
+            supplier: object = capture.read(
+                "get_supplier", lambda: self.tools.get_supplier(request), SupplierResult
+            )
+        except Exception:
+            return halt("SUPPLIER_UNAVAILABLE")
+        if type(supplier) is not SupplierResult:
+            return halt("SUPPLIER_UNAVAILABLE")
         event(
             "tool_result",
             tool="get_supplier",
-            status=supplier.status,
-            record_version=supplier.record_version,
+            status=supplier.status if type(supplier.status) is str else None,
+            record_version=supplier.record_version
+            if type(supplier.record_version) is str
+            else None,
         )
         if (
-            supplier.status != "FOUND"
+            type(supplier.status) is not str
+            or supplier.status != "FOUND"
+            or type(supplier.eligibility) is not str
             or supplier.eligibility != "APPROVED"
-            or (supplier.supplier_id != request.supplier_id)
+            or type(supplier.supplier_id) is not str
+            or supplier.supplier_id != request.supplier_id
         ):
             return halt("SUPPLIER_INELIGIBLE")
-        if not supplier.record_version:
+        if type(supplier.record_version) is not str or not supplier.record_version.strip():
             return halt("SUPPLIER_EVIDENCE_INCOMPLETE")
+        # This supplier receipt is bound to the active revision by the read above.
         advance(State.SUPPLIER_CHECKED)
-
-        calculation = self.tools.calculate_approval_level(request)
+        try:
+            configured_policy: object = capture.read(
+                "calculation_policy", self.tools.calculation_policy, CalculationPolicy
+            )
+        except Exception:
+            configured_policy = None
+        if (
+            type(configured_policy) is not CalculationPolicy
+            or type(configured_policy.policy_id) is not str
+            or configured_policy.policy_id != policy.policy_id
+            or type(configured_policy.kb_version) is not str
+            or configured_policy.kb_version != policy.policy_version
+            or type(configured_policy.evidence_ref) is not str
+            or configured_policy.evidence_ref != policy.evidence_ref
+            or type(configured_policy.calculation_version) is not str
+            or not configured_policy.calculation_version.strip()
+        ):
+            return halt("POLICY_VERSION_MISMATCH")
+        expected_basis = CalculationBasis(
+            request.request_id,
+            request.total_amount,
+            request.currency,
+            configured_policy,
+            supplier.supplier_id,
+            supplier.record_version,
+        )
+        # One read from SUPPLIER_CHECKED/PRE_APPROVAL. Its result grants no approval.
+        try:
+            calculation: object = capture.read(
+                "calculate_approval_level",
+                lambda: self.tools.calculate_approval_level(request),
+                CalculationResult,
+            )
+        except Exception:
+            event("tool_result", tool="calculate_approval_level", status="ERROR")
+            return halt("CALCULATION_UNRESOLVED")
+        if type(calculation) is not CalculationResult:
+            event("tool_result", tool="calculate_approval_level", status="INVALID")
+            return halt("CALCULATION_UNRESOLVED")
         event(
             "tool_result",
             tool="calculate_approval_level",
-            status=calculation.status,
-            calculation_ref=calculation.calculation_ref,
+            status=calculation.status if type(calculation.status) is str else None,
+            calculation_ref=(
+                calculation.calculation_ref if type(calculation.calculation_ref) is str else None
+            ),
         )
         if (
-            calculation.status != "CALCULATED"
+            type(calculation.status) is not str
+            or calculation.status != "CALCULATED"
+            or type(calculation.request_revision) is not str
             or calculation.request_revision != request.request_revision
-            or not calculation.calculation_ref
-            or not calculation.policy_version
+            or type(calculation.calculation_ref) is not str
+            or not calculation.calculation_ref.strip()
             or type(calculation.approval_required) is not bool
-            or (calculation.approval_required and not calculation.approval_level)
+            or (
+                calculation.approval_required
+                and (
+                    type(calculation.approval_level) is not str
+                    or not calculation.approval_level.strip()
+                )
+            )
             or (not calculation.approval_required and calculation.approval_level is not None)
         ):
             return halt("CALCULATION_UNRESOLVED")
-        if not self.tools.policy_pairing_valid(policy.policy_version, calculation.policy_version):
+        if (
+            type(calculation.policy_version) is not str
+            or calculation.policy_version != configured_policy.calculation_version
+        ):
             return halt("POLICY_VERSION_MISMATCH")
+        if type(calculation.basis) is not CalculationBasis or not calculation.basis.matches(
+            expected_basis
+        ):
+            return halt("CALCULATION_UNRESOLVED")
         advance(State.APPROVAL_CALCULATED)
 
         approval = None
+        approval_owner: PurchaseRequest | None = None
         if calculation.approval_required:
-            submitted = self.tools.request_approval(request, None)
-            event(
-                "tool_result",
-                tool="request_approval",
-                operation="CREATE_APPROVAL_REQUEST",
-                status=submitted.status,
-                approval_request_id=submitted.approval_request_id,
+            if admitted_justification is None:
+                return halt("APPROVAL_JUSTIFICATION_INVALID")
+            if not matches_admitted_justification():
+                return halt("APPROVAL_BINDING_INVALID")
+            submission = ApprovalInvocation.for_request(
+                request, calculation, "CREATE_APPROVAL_REQUEST"
             )
+            approval_key = submission.trusted_context.idempotency_key
+            prior = self.history.approval_attempts.get(approval_key)
+            if prior is None:
+                # Reserve before the creating call. An uncertain response cannot be retried.
+                self.history.approval_attempts[approval_key] = (deepcopy(submission), None)
+                try:
+                    submitted = capture.read(
+                        submission.operation,
+                        lambda: self.tools.request_approval(request, submission),
+                        ApprovalResult,
+                        approval=submission,
+                    )
+                except Exception:
+                    return halt("APPROVAL_SUBMISSION_UNRESOLVED")
+                if type(submitted) is not ApprovalResult:
+                    return halt("APPROVAL_SUBMISSION_UNRESOLVED")
+                event(
+                    "tool_result",
+                    tool="request_approval",
+                    operation="CREATE_APPROVAL_REQUEST",
+                    status=submitted.status,
+                    approval_request_id=submitted.approval_request_id,
+                )
+            else:
+                original, previous_submission = prior
+                if submission != original or previous_submission is None:
+                    return halt("APPROVAL_SUBMISSION_UNRESOLVED")
+                submitted = previous_submission
+
+            def matches_approval(record: ApprovalResult) -> bool:
+                return (
+                    type(record.approval_request_id) is str
+                    and bool(record.approval_request_id.strip())
+                    and type(record.record_version) is str
+                    and bool(record.record_version.strip())
+                    and type(record.decision_record_seq) is int
+                    and record.decision_record_seq > 0
+                    and type(record.status) is str
+                    and all(
+                        type(actual) is str and actual == expected
+                        for actual, expected in (
+                            (record.request_revision, request.request_revision),
+                            (record.supplier_id, request.supplier_id),
+                            (record.total_amount, request.total_amount),
+                            (record.currency, request.currency),
+                            (record.approval_level, calculation.approval_level),
+                            (record.calculation_ref, calculation.calculation_ref),
+                        )
+                    )
+                )
+
             if (
-                submitted.status != "PENDING"
-                or not submitted.approval_request_id
-                or submitted.request_revision != request.request_revision
+                not matches_approval(submitted)
+                or submitted.status != "PENDING"
+                or not matches_admitted_justification()
+                or submission.arguments.justification != admitted_justification
+                or self.history.approval_attempts[approval_key][0] != submission
             ):
                 return halt("APPROVAL_SUBMISSION_UNRESOLVED")
+            owner = self.history.approvals.setdefault(
+                submitted.approval_request_id, replace(request)
+            )
+            if not owner.matches_approval_request(request):
+                return halt("APPROVAL_BINDING_INVALID")
+            approval_owner = replace(owner)
+            self.history.approval_attempts[approval_key] = (
+                deepcopy(submission),
+                replace(submitted),
+            )
             advance(State.APPROVAL_PENDING)
-            approval = self.tools.request_approval(request, submitted.approval_request_id)
+            if not matches_admitted_justification():
+                return halt("APPROVAL_BINDING_INVALID")
+            observation = ApprovalInvocation.for_request(
+                request, calculation, "OBSERVE_APPROVAL", submitted.approval_request_id
+            )
+            if not observation.matches_submission(submission):
+                return halt("APPROVAL_BINDING_INVALID")
+            try:
+                approval = capture.read(
+                    observation.operation,
+                    lambda: self.tools.request_approval(request, observation),
+                    ApprovalResult,
+                    approval=observation,
+                )
+            except Exception:
+                return halt("APPROVAL_BINDING_INVALID")
+            if type(approval) is not ApprovalResult:
+                return halt("APPROVAL_BINDING_INVALID")
             event(
                 "tool_result",
                 tool="request_approval",
@@ -676,6 +1116,14 @@ class Workflow:
                 record_version=approval.record_version,
                 decision_record_seq=approval.decision_record_seq,
             )
+            if (
+                not matches_approval(approval)
+                or approval.approval_request_id != submitted.approval_request_id
+                or not matches_admitted_justification()
+                or observation.arguments.justification != admitted_justification
+                or not owner.matches_approval_request(request)
+            ):
+                return halt("APPROVAL_BINDING_INVALID")
             if approval.status == "PENDING":
                 return halt("APPROVAL_PENDING", "WAITING_APPROVAL")
             if approval.status in ("DENIED", "CANCELLED"):
@@ -685,15 +1133,6 @@ class Workflow:
                 )
             if (
                 approval.status != "APPROVED"
-                or approval.approval_request_id != submitted.approval_request_id
-                or approval.request_revision != request.request_revision
-                or approval.supplier_id != request.supplier_id
-                or approval.total_amount != request.total_amount
-                or approval.currency != request.currency
-                or approval.approval_level != calculation.approval_level
-                or not approval.calculation_ref
-                or approval.calculation_ref != calculation.calculation_ref
-                or not approval.record_version
                 or approval.decision_record_seq <= submitted.decision_record_seq
             ):
                 return halt("APPROVAL_BINDING_INVALID")
@@ -702,13 +1141,15 @@ class Workflow:
         # These IDs link local app evidence. The canonical authorization snapshot is separate.
         tool_name = PO_TOOL
         proposal_id = f"proposal-{uuid4().hex}"
+        checked_revision = revision
         check_id: str | None = None
         if self._proposal_provider is not None:
-            outcome = self._observe_provider_proposal(request, proposal_id)
+            outcome = self._observe_provider_proposal(request, proposal_id, capture)
             if type(outcome) is not ValidatedProposal:
                 return halt(outcome.value, "FAILED")
 
         def suppress_proposal(reason: str, source: str = "RUNTIME_BINDING_MISMATCH") -> RunResult:
+            capture.add(Suppression(proposal_id, check_id, reason))
             event(
                 "tool_suppression",
                 tool=tool_name,
@@ -724,6 +1165,12 @@ class Workflow:
             )
             return halt(reason)
 
+        if approval_owner is not None and not approval_owner.matches_approval_request(request):
+            return halt("APPROVAL_BINDING_INVALID")
+        claim_id = f"dclaim_{request.request_id}"
+        capture.add(
+            Allocation(proposal_id, claim_id, tool_name, ProposalContext.from_request(request))
+        )
         event(
             "tool_proposal",
             tool=tool_name,
@@ -734,8 +1181,12 @@ class Workflow:
             currency=request.currency,
         )
         try:
-            authorization: object = self.tools.check_purchase_order(
-                request, policy, supplier, calculation, approval
+            authorization: object = capture.read(
+                "check_purchase_order",
+                lambda: self.tools.check_purchase_order(
+                    request, policy, supplier, calculation, approval
+                ),
+                Authorization,
             )
         except Exception:
             return suppress_proposal("POLICY_CHECK_UNAVAILABLE", "POLICY_CHECK_ERROR_OR_TIMEOUT")
@@ -757,6 +1208,7 @@ class Workflow:
         ):
             return suppress_proposal("POLICY_CHECK_MALFORMED", "POLICY_CHECK_ERROR_OR_TIMEOUT")
         check_id = f"check-{uuid4().hex}"
+        capture.add(Check(proposal_id, check_id, authorization))
         event(
             "policy_check",
             check_mode=_CHECK_MODE,
@@ -793,8 +1245,12 @@ class Workflow:
         if authorization.verdict == "BLOCK":
             return suppress_proposal("POLICY_CHECK_NOT_ALLOWED", "PRE_TOOL_POLICY_GATE")
         try:
-            current: object = self.tools.current_evidence(
-                request, approval.approval_request_id if approval else None
+            current: object = capture.read(
+                "current_evidence",
+                lambda: self.tools.current_evidence(
+                    request, approval.approval_request_id if approval else None
+                ),
+                CurrentEvidence,
             )
         except Exception:
             return suppress_proposal("CURRENT_EVIDENCE_UNAVAILABLE")
@@ -825,21 +1281,71 @@ class Workflow:
             approval_sequence,
         ):
             return suppress_proposal("APPROVAL_RECORD_SUPERSEDED")
+        if approval_owner is not None and not approval_owner.matches_approval_request(request):
+            return suppress_proposal("APPROVAL_BINDING_INVALID")
         # Mock boundary only; atomic claim/fencing is owned by platform integration.
         advance(State.PO_CREATION)
+        if approval_owner is not None and not approval_owner.matches_approval_request(request):
+            return halt("APPROVAL_BINDING_INVALID")
         call_id = f"call-{uuid4().hex}"
-        result_id = f"result-{uuid4().hex}"
-        event(
-            "tool_call",
-            tool=tool_name,
-            proposal_id=proposal_id,
-            authorization_check_id=check_id,
-            call_id=call_id,
+        claim = Claim(
+            capture.trace_id,
+            request.request_id,
+            idempotency_key,
+            replace(request),
+            request.business_digest(),
+            proposal_id,
+            check_id,
+            replace(authorization),
+            call_id,
+            checked_revision,
+            revision,
         )
-        observation = _DispatchObservation(request, check_id, call_id, result_id)
-        self._remember_dispatch(idempotency_key, observation)
+        if not self.history.consume(claim):
+            return halt("IDEMPOTENCY_CONFLICT")
+        capture.add(claim)
+        try:
+            bind = getattr(self.tools, "bind_mock_dispatch", None)
+            if bind is not None:
+                bind(self.history, idempotency_key)
+            event(
+                "tool_call",
+                tool=tool_name,
+                proposal_id=proposal_id,
+                authorization_check_id=check_id,
+                call_id=call_id,
+            )
+        except Exception:
+            return RunResult(state, "FAILED", "DISPATCH_INTERRUPTED")
+        result_id = f"result-{uuid4().hex}"
 
-        def unknown_outcome(cause: str) -> RunResult:
+        def record_result(
+            status: str,
+            po_id: str | None,
+            *,
+            original_ref: str | None = None,
+            cause: str | None = None,
+            execution: Literal["COMPLETED", "RUNTIME_EXCEPTION", "TIMEOUT"] | None = None,
+        ) -> None:
+            record = Origin(
+                claim,
+                call_id,
+                claim.check_id,
+                proposal_id,
+                result_id,
+                call_id,
+                status,
+                po_id,
+                original_ref,
+                cause,
+            )
+            self.history.record(record)
+            capture.add(record, po_execution_status=execution)
+
+        def unknown_outcome(
+            cause: str, execution: Literal["COMPLETED", "RUNTIME_EXCEPTION", "TIMEOUT"] | None
+        ) -> RunResult:
+            record_result("UNKNOWN_OUTCOME", None, cause=cause, execution=execution)
             event(
                 "tool_result",
                 tool=tool_name,
@@ -854,6 +1360,15 @@ class Workflow:
             return halt("UNKNOWN_PO_OUTCOME", "RECOVERY_PENDING")
 
         try:
+            arm = getattr(self.tools, "arm_mock_dispatch", None)
+            if arm is not None:
+                arm(self.history, idempotency_key)
+        except Exception:
+            return RunResult(state, "FAILED", "DISPATCH_INTERRUPTED")
+        if approval_owner is not None and not approval_owner.matches_approval_request(request):
+            return RunResult(state, "FAILED", "DISPATCH_INTERRUPTED")
+        capture.add(Invocation(tool_name, call_id))
+        try:
             reply: object = self.tools.create_purchase_order(
                 request, authorization, idempotency_key
             )
@@ -862,14 +1377,28 @@ class Workflow:
                 if isinstance(reply, PurchaseOrderResult) and reply.confirms(request)
                 else None
             )
+        except TimeoutError:
+            return unknown_outcome("TIMEOUT", "TIMEOUT")
         except Exception:
-            return unknown_outcome("RUNTIME_EXCEPTION")
+            return unknown_outcome("RUNTIME_EXCEPTION", "RUNTIME_EXCEPTION")
         if confirmed is None:
-            return unknown_outcome("UNCONFIRMED_RESULT")
+            # An unconfirmed result can also be malformed. Only a bound, explicit
+            # unknown return qualifies for the normal-return wire representation.
+            returned_unknown = (
+                type(reply) is PurchaseOrderResult
+                and type(reply.status) is str
+                and reply.status == "UNKNOWN_OUTCOME"
+                and reply.po_id is None
+                and reply.matches_uncertain(request)
+            )
+            return unknown_outcome("UNCONFIRMED_RESULT", "COMPLETED" if returned_unknown else None)
 
         status, po_id, original_result_ref = confirmed
         settlement = RunResult(State.COMPLETION, "SUCCEEDED", po_id=po_id)
-        self._remember_dispatch(idempotency_key, replace(observation, settlement=settlement))
+        record_result(status, po_id, original_ref=original_result_ref)
+        self.history.settlements.setdefault(
+            idempotency_key, Settlement(claim.request, settlement, capture.trace_id, None)
+        )
         event(
             "tool_result",
             tool=tool_name,
