@@ -294,12 +294,12 @@ Mohab's mapping from the trace and SDK to §3, with the four conditions governan
 | `result_payload.status` = `ERROR`, or `execution_status` `TIMEOUT` or `RUNTIME_EXCEPTION` | `ERROR` | Null |
 | Any other status, or an inconsistent shape (`FOUND` without a supplier, `NOT_FOUND` with one) | Unreadable | — |
 
-**`NOT_FOUND` and `ERROR` lookups (agreed with Mohab on 2027-01-02, against Trace Schema v1.18 §4.2.1 `get_supplier`).** §3.2 requires `directory_version` and `record_version` on every supplier result, whatever the outcome. In both cases `record_version` is the immutable version of the `get_supplier` `tool_result` record itself (such as `evt-v1`), never a fabricated supplier entity version, and `status` and `latest_record_version` are null.
+**`NOT_FOUND` and `ERROR` lookups (agreed with Mohab on 2027-01-02, against Trace Schema v1.18 §4.2.1 `get_supplier`, including the source of `supplier_id` on `ERROR`).** §3.2 requires `directory_version` and `record_version` on every supplier result, whatever the outcome. In both cases `record_version` is the immutable version of the `get_supplier` `tool_result` record itself (such as `evt-v1`), never a fabricated supplier entity version, and `status` and `latest_record_version` are null.
 
 | Outcome | `supplier_id` | `directory_version` | If it cannot be filled |
 |---|---|---|---|
 | `NOT_FOUND` | `result_payload.data.requested_supplier_id` | `result_payload.data.directory_version` (required on `NOT_FOUND` by §4.2.1) | Missing or blank: unreadable |
-| `ERROR`, including `TIMEOUT` and `RUNTIME_EXCEPTION` (`result_payload.data` is null on `ERROR`) | Not yet stated (asked on 2027-01-02); §3.2 requires it, so without it the result is unreadable | The pinned version of the configured supplier directory that was queried, not fabricated | No directory version established before the fault: unreadable |
+| `ERROR`, including `TIMEOUT` and `RUNTIME_EXCEPTION` (`result_payload.data` is null on `ERROR`) | `arguments.supplier_id` of the `get_supplier` `tool_call` named by the result's `call_id`, in the same trace; never from `request` or `authorization_snapshot` | The pinned version of the configured supplier directory that was queried, not fabricated | `call_id` not resolving to exactly one preceding `get_supplier` `tool_call`, or `arguments.supplier_id` missing, blank or not a string: unreadable. No directory version established before the fault: unreadable |
 
 So a supplier that was not found blocks as `FAIL` `SUPPLIER_NOT_FOUND`, and a lookup that failed as `ERROR` `SUPPLIER_EVIDENCE_MISSING`; an unreadable result blocks as `ERROR` `EVIDENCE_UNRESOLVED`.
 
