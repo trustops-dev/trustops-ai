@@ -377,7 +377,7 @@ def test_the_application_calculation_version_is_not_an_approval_rule_version(
 ) -> None:
     """GD-24 adapter condition (c). The application's calculation reports ``policy-bundle-v1``.
     Filed as the approval rule version, it is the bundle's identity, and the check blocks."""
-    request = offline._purchase_request("Laptops", 4, "6000.00", "USD", "SUP-088")
+    request = offline._purchase_request("Laptops", 4, "6000.00", "USD", "SUP-088", "Team laptops")
     reported = offline._tools_for(request, "approved").calculation.policy_version
     assert reported == "policy-bundle-v1"
     result, tools, answer = run_application(
