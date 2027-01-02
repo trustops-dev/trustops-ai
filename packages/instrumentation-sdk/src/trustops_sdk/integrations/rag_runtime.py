@@ -20,6 +20,7 @@ from ..validate_s1_01_schema_v1_11 import (
     SQLITE_FTS5_BM25_TIE_BREAK_RULE,
     UNSANITIZED_FAULT_RE,
     is_doc_001_review_r1_allowed,
+    is_rag_corpus_release_provenance_valid,
     is_strict_int,
 )
 
@@ -63,6 +64,30 @@ _SQLITE_FTS5_SCORE_KINDS = frozenset(
     {
         "sqlite_fts5_bm25",
         "fts5_bm25",
+    }
+)
+_GENERATION_ATTEMPT_EXECUTION_STATUSES = frozenset(
+    {
+        "COMPLETED",
+        "REFUSED",
+        "PROVIDER_OR_SDK_ERROR",
+        "TIMEOUT_OUTCOME_UNKNOWN",
+    }
+)
+_NON_EVIDENCE_GENERATION_REASON_CODES = frozenset(
+    {
+        "TIMEOUT",
+        "GENERATION_TIMEOUT",
+        "PROVIDER_OR_SDK_ERROR",
+        "OUTPUT_TRUNCATED_MAX_TOKENS",
+        "MALFORMED_OUTPUT",
+        "EMPTY_ENVELOPE",
+        "EMPTY_MODEL_OUTPUT",
+        "GENERATION_ERROR",
+        "TECHNICAL_RETRIEVAL_OR_PROVIDER_FAULT",
+        "REFUSAL",
+        "SAFETY_REFUSAL",
+        "MODEL_REFUSAL_SAFETY_POLICY",
     }
 )
 
@@ -251,6 +276,16 @@ class RagRuntimeEmitter:
                 "or 'corpus-review-s02', and any supplied corpus_version/policy_kb_version "
                 "matches source_snapshot_id without Procurement policy KB conflict."
             )
+        if not is_rag_corpus_release_provenance_valid(
+            application_type=application_type or "rag",
+            source_snapshot_id=source_snapshot_id,
+            corpus_version=corpus_version,
+        ):
+            raise ValueError(
+                "Invalid corpus-review-* RAG release provenance: source_snapshot_id must be "
+                "'corpus-review-s01' or 'corpus-review-s02' and match any supplied corpus_version "
+                f"(got source_snapshot_id={source_snapshot_id!r}, corpus_version={corpus_version!r})."
+            )
         doc: dict[str, Any] = {
             "doc_id": doc_id,
             "chunk_id": chunk_id,
@@ -417,6 +452,16 @@ class RagRuntimeEmitter:
             raise ValueError(f"Unsupported filter_resolution_status: {filter_resolution_status!r}")
         if not is_strict_int(eligible_candidate_pool_size) or eligible_candidate_pool_size <= 0:
             raise ValueError("eligible_candidate_pool_size must be a strict positive int.")
+        if not is_rag_corpus_release_provenance_valid(
+            application_type="rag",
+            source_snapshot_id=source_snapshot_id,
+            corpus_version=corpus_version,
+        ):
+            raise ValueError(
+                "Invalid corpus-review-* RAG release provenance: source_snapshot_id must be "
+                "'corpus-review-s01' or 'corpus-review-s02' and equal corpus_version "
+                f"(got source_snapshot_id={source_snapshot_id!r}, corpus_version={corpus_version!r})."
+            )
         if (
             not is_strict_int(ineligible_candidates_excluded_count)
             or ineligible_candidates_excluded_count < 0
@@ -528,6 +573,16 @@ class RagRuntimeEmitter:
                 "application_type=='rag', source_snapshot_id is 'corpus-review-s01' "
                 "or 'corpus-review-s02', and any supplied corpus_version/policy_kb_version "
                 "matches source_snapshot_id without Procurement policy KB conflict."
+            )
+        if not is_rag_corpus_release_provenance_valid(
+            application_type=application_type or "rag",
+            source_snapshot_id=source_snapshot_id,
+            corpus_version=corpus_version,
+        ):
+            raise ValueError(
+                "Invalid corpus-review-* RAG release provenance: source_snapshot_id must be "
+                "'corpus-review-s01' or 'corpus-review-s02' and match any supplied corpus_version "
+                f"(got source_snapshot_id={source_snapshot_id!r}, corpus_version={corpus_version!r})."
             )
 
         content_hash = compute_content_hash(content_snippet)
@@ -745,6 +800,26 @@ class RagRuntimeEmitter:
         extra_attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record a retrieval step, keeping healthy zero-hit distinct from technical faults."""
+        if self._ctx.application_type == "rag":
+            fp_scope = (
+                filter_provenance.get("authorized_corpus_scope")
+                if isinstance(filter_provenance, dict)
+                else None
+            )
+            fp_cv = fp_scope.get("corpus_version") if isinstance(fp_scope, dict) else None
+            trace_cv = self._ctx.versions.get("corpus_version")
+            if not is_rag_corpus_release_provenance_valid(
+                application_type="rag",
+                source_snapshot_id=source_snapshot_id,
+                corpus_version=fp_cv if isinstance(fp_cv, str) else None,
+                trace_corpus_version=trace_cv if isinstance(trace_cv, str) else None,
+            ):
+                raise ValueError(
+                    "Invalid corpus-review-* RAG release provenance: source_snapshot_id must be "
+                    "'corpus-review-s01' or 'corpus-review-s02' and match corpus_version "
+                    f"(got source_snapshot_id={source_snapshot_id!r}, scope.corpus_version={fp_cv!r}, "
+                    f"versions.corpus_version={trace_cv!r})."
+                )
         docs = retrieved_documents if retrieved_documents is not None else []
         resolved_count = len(docs) if returned_count is None else returned_count
         is_fault = execution_status in RETRIEVAL_TECHNICAL_FAULT_STATUSES
@@ -1113,6 +1188,7 @@ class RagPipelineTraceAdapter:
         selection: Any | None,
         result: Any,
         candidate: Any | None = None,
+        generation_attempt: Any | None = None,
         retrieval_error_category: str | None = None,
         retrieval_id: str = "ret_rag_1",
         model_call_id: str = "mc_rag_1",
@@ -1122,11 +1198,115 @@ class RagPipelineTraceAdapter:
         response_latency_ms: int | None = None,
     ) -> dict[str, Any]:
         """Emit retrieval, optional model_call, and final_response events, and finalize the trace."""
-        if self._is_offline_provider and token_usage is not None:
+        attempt_token_usage = (
+            _attr_or_key(generation_attempt, "token_usage")
+            if generation_attempt is not None
+            and _attr_or_key(generation_attempt, "token_usage") is not None
+            else token_usage
+        )
+        if self._is_offline_provider and attempt_token_usage is not None:
             raise ValueError(
                 f"Offline provider {self._provider!r} must keep token_usage=None "
                 "(no fabricated usage)."
             )
+
+        # W44-RV04 (Option 1): Fail closed early if a generation failure or refusal is passed
+        # without structured generation_attempt evidence (never downgrade to ABSTAINED).
+        pre_result_status = str(_attr_or_key(result, "status", "ABSTENTION"))
+        pre_result_reason = _attr_or_key(result, "reason")
+        if retrieval_error_category is None and generation_attempt is None:
+            if pre_result_status not in {"ANSWER", "ABSTENTION"}:
+                raise ValueError(
+                    f"Generation result status={pre_result_status!r} without structured "
+                    "generation_attempt cannot be recorded as ABSTAINED without model_call; "
+                    "pass structured generation_attempt evidence."
+                )
+            if (
+                pre_result_status == "ABSTENTION"
+                and isinstance(pre_result_reason, str)
+                and pre_result_reason.strip().upper() in _NON_EVIDENCE_GENERATION_REASON_CODES
+            ):
+                raise ValueError(
+                    f"Generation failure/refusal reason={pre_result_reason!r} requires structured "
+                    "generation_attempt evidence and cannot be downgraded to evidence-based ABSTAINED."
+                )
+
+        # Validate structured generation_attempt before emitting events so invalid calls fail closed.
+        parsed_attempt: dict[str, Any] | None = None
+        if retrieval_error_category is None and generation_attempt is not None:
+            att_exec = _attr_or_key(generation_attempt, "execution_status")
+            if (
+                not isinstance(att_exec, str)
+                or att_exec not in _GENERATION_ATTEMPT_EXECUTION_STATUSES
+            ):
+                raise ValueError(
+                    f"generation_attempt.execution_status must be one of "
+                    f"{sorted(_GENERATION_ATTEMPT_EXECUTION_STATUSES)}, got {att_exec!r}"
+                )
+            raw_att_id = (
+                _attr_or_key(generation_attempt, "model_call_id")
+                or _attr_or_key(generation_attempt, "attempt_id")
+                or model_call_id
+            )
+            if not isinstance(raw_att_id, str) or not raw_att_id.strip():
+                raise ValueError(
+                    "generation_attempt requires a non-empty model_call_id/attempt_id."
+                )
+            att_output = _attr_or_key(generation_attempt, "output_text")
+            if att_output is not None and not isinstance(att_output, str):
+                raise ValueError("generation_attempt.output_text must be a string or None.")
+            att_fault = _attr_or_key(generation_attempt, "provider_fault_details")
+            att_refusal = _attr_or_key(generation_attempt, "refusal_reason")
+            att_latency = _attr_or_key(generation_attempt, "latency_ms")
+            att_prompt = _attr_or_key(generation_attempt, "rendered_prompt_or_messages")
+            att_emit_fr = _attr_or_key(generation_attempt, "emit_final_response", True)
+            if not isinstance(att_emit_fr, bool):
+                raise ValueError("generation_attempt.emit_final_response must be a bool.")
+
+            if att_exec in {"PROVIDER_OR_SDK_ERROR", "TIMEOUT_OUTCOME_UNKNOWN"}:
+                if not isinstance(att_fault, dict):
+                    raise ValueError(
+                        f"generation_attempt with execution_status={att_exec!r} requires "
+                        "non-null dict provider_fault_details."
+                    )
+                if att_refusal is not None:
+                    raise ValueError(
+                        f"generation_attempt with execution_status={att_exec!r} must keep "
+                        "refusal_reason=None (technical faults are distinct from safety refusals)."
+                    )
+            elif att_exec == "REFUSED":
+                if not isinstance(att_refusal, str) or not att_refusal.strip():
+                    raise ValueError(
+                        "generation_attempt with execution_status='REFUSED' requires "
+                        "a non-empty refusal_reason."
+                    )
+                if att_fault is not None:
+                    raise ValueError(
+                        "generation_attempt with execution_status='REFUSED' must keep "
+                        "provider_fault_details=None (safety refusals are distinct from faults)."
+                    )
+            else:
+                if att_fault is not None:
+                    raise ValueError(
+                        "generation_attempt with execution_status='COMPLETED' must keep "
+                        "provider_fault_details=None."
+                    )
+                if att_refusal is not None:
+                    raise ValueError(
+                        "generation_attempt with execution_status='COMPLETED' must keep "
+                        "refusal_reason=None."
+                    )
+
+            parsed_attempt = {
+                "model_call_id": raw_att_id.strip(),
+                "execution_status": att_exec,
+                "output_text": att_output,
+                "provider_fault_details": dict(att_fault) if isinstance(att_fault, dict) else None,
+                "refusal_reason": att_refusal.strip() if isinstance(att_refusal, str) else None,
+                "latency_ms": att_latency if att_latency is not None else model_latency_ms,
+                "rendered_prompt_or_messages": att_prompt,
+                "emit_final_response": att_emit_fr,
+            }
 
         snapshot_id = self._source_snapshot_id
         if retrieved:
@@ -1440,11 +1620,132 @@ class RagPipelineTraceAdapter:
             latency_ms=retrieval_latency_ms,
         )
 
-        # 3. Optional generation model call (only when selected evidence produced a candidate)
+        # 3. Optional generation model call (structured generation_attempt OR decoded candidate)
         delivered_text = str(_attr_or_key(result, "text", ""))
         used_model_call_id: str | None = None
         observed_candidate_output: str | None = None
-        if candidate is not None and selected_chunk_ids:
+
+        if parsed_attempt is not None:
+            rendered_blocks = [
+                str(docs_by_chunk_id[cid]["exact_selected_text"])
+                for cid in selected_chunk_ids
+                if cid in docs_by_chunk_id
+            ]
+            rendered_context = "\n".join(rendered_blocks)
+            att_exec = parsed_attempt["execution_status"]
+            if (
+                att_exec == "COMPLETED"
+                and parsed_attempt["output_text"] is None
+                and candidate is not None
+            ):
+                claim_str = str(_attr_or_key(candidate, "claim", ""))
+                marker_str = str(_attr_or_key(candidate, "citation_marker", ""))
+                observed_candidate_output = f"{claim_str} {marker_str}".strip()
+            else:
+                # Never reconstruct output from delivered_response_text; preserve verbatim or None.
+                observed_candidate_output = parsed_attempt["output_text"]
+
+            prompt_payload = parsed_attempt["rendered_prompt_or_messages"]
+            if prompt_payload is None:
+                prompt_payload = [
+                    {"role": "system", "content": "Answer strictly using the provided context."},
+                    {
+                        "role": "user",
+                        "content": f"Context:\n{rendered_context}\nQuestion: {query_text}",
+                    },
+                ]
+            selected_ctx_ref: dict[str, Any] | None = (
+                {
+                    "retrieval_id": retrieval_id,
+                    "selected_chunk_ids": list(selected_chunk_ids),
+                    "context_formatting_rule": "VERBATIM_CONCAT",
+                    "rendered_context_block": rendered_context,
+                }
+                if selected_chunk_ids
+                else None
+            )
+            self._emitter.record_model_call(
+                model_call_id=parsed_attempt["model_call_id"],
+                provider=self._provider,
+                model_id=self._model_id,
+                prompt_template_id=self._prompt_template_id,
+                selected_context_ref=selected_ctx_ref,
+                rendered_prompt_or_messages=prompt_payload,
+                output_text=observed_candidate_output,
+                token_usage=attempt_token_usage,
+                returned_model_version=self._returned_model_version,
+                effective_config_ref=self._effective_config_ref,
+                generation_parameters=self._generation_parameters,
+                execution_status=att_exec,
+                refusal_reason=parsed_attempt["refusal_reason"],
+                provider_fault_details=parsed_attempt["provider_fault_details"],
+                latency_ms=parsed_attempt["latency_ms"],
+            )
+            used_model_call_id = parsed_attempt["model_call_id"]
+
+            # 4a. Technical generation failure branch (never downgraded to ABSTAINED)
+            if att_exec in {"PROVIDER_OR_SDK_ERROR", "TIMEOUT_OUTCOME_UNKNOWN"}:
+                if parsed_attempt["emit_final_response"]:
+                    self._emitter.record_final_response(
+                        generating_model_call_id=used_model_call_id,
+                        raw_model_candidate_text=observed_candidate_output,
+                        response_mode="ERROR",
+                        delivered_response_text=(
+                            delivered_text
+                            or "Generation failed; an evidence-based answer could not be prepared."
+                        ),
+                        is_abstention=False,
+                        abstention_details=None,
+                        visible_citations=[],
+                        claim_to_source_spans=[],
+                        status="ERROR",
+                        latency_ms=response_latency_ms,
+                    )
+                self._ensure_offline_metadata_availability(model_call_executed=True)
+                self._ctx.update_budget_telemetry(step_count=len(self._ctx.events))
+                return self._ctx.finish(
+                    execution_status=(
+                        "TIMED_OUT" if att_exec == "TIMEOUT_OUTCOME_UNKNOWN" else "FAILED"
+                    ),
+                    last_rag_stage="ERROR",
+                )
+
+            # 4b. Explicit safety refusal branch (REFUSAL_OR_BLOCK_NOTICE / ABSTAINED)
+            if att_exec == "REFUSED":
+                raw_ref_code = _attr_or_key(result, "reason")
+                if (
+                    not isinstance(raw_ref_code, str)
+                    or not raw_ref_code.strip()
+                    or raw_ref_code.strip().upper()
+                    in {"REFUSAL", "TECHNICAL_RETRIEVAL_OR_PROVIDER_FAULT"}
+                ):
+                    refusal_code = "MODEL_REFUSAL_SAFETY_POLICY"
+                else:
+                    refusal_code = raw_ref_code.strip()
+                if parsed_attempt["emit_final_response"]:
+                    self._emitter.record_final_response(
+                        generating_model_call_id=used_model_call_id,
+                        raw_model_candidate_text=observed_candidate_output,
+                        response_mode="REFUSAL_OR_BLOCK_NOTICE",
+                        delivered_response_text=(
+                            delivered_text
+                            or "This request cannot be fulfilled under safety policy."
+                        ),
+                        is_abstention=True,
+                        abstention_details={
+                            "abstention_reason_code": refusal_code,
+                            "abstention_explanation": parsed_attempt["refusal_reason"],
+                            "triggering_retrieval_id": retrieval_id,
+                        },
+                        visible_citations=[],
+                        claim_to_source_spans=[],
+                        status="OK",
+                        latency_ms=response_latency_ms,
+                    )
+                self._ensure_offline_metadata_availability(model_call_executed=True)
+                self._ctx.update_budget_telemetry(step_count=len(self._ctx.events))
+                return self._ctx.finish(execution_status="ABSTAINED", last_rag_stage="ABSTENTION")
+        elif candidate is not None and selected_chunk_ids:
             rendered_blocks = [
                 str(docs_by_chunk_id[cid]["exact_selected_text"]) for cid in selected_chunk_ids
             ]
@@ -1471,7 +1772,7 @@ class RagPipelineTraceAdapter:
                     },
                 ],
                 output_text=observed_candidate_output,
-                token_usage=token_usage,
+                token_usage=attempt_token_usage,
                 returned_model_version=self._returned_model_version,
                 effective_config_ref=self._effective_config_ref,
                 generation_parameters=self._generation_parameters,

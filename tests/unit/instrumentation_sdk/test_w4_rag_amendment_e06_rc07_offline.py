@@ -2282,3 +2282,499 @@ def test_w44_rv02_incomplete_support_vs_invalid_citation_binding_diagnostics_pre
         res = fn(copy.deepcopy(env_leaked_bad_cit))
         assert res.passed is False
         assert "ERR_CITATION_SOURCE_UNRESOLVED" in res.failure_codes
+
+
+def test_w44_rv03_general_retrieval_provenance_corpus_review_namespace() -> None:
+    """W44-RV03: Enforce corpus-review-* release provenance regardless of returned docs or hit count."""
+    snippet = "Emergency leave requires same-day manager notification."
+    doc_003 = RagRuntimeEmitter.build_bm25_retrieved_document(
+        doc_id="doc-003",
+        chunk_id="doc-003@review-r1:0:55",
+        doc_version="review-r1",
+        source_id="src-003",
+        rank=1,
+        score=-3.5,
+        content_snippet=snippet,
+        included_in_prompt=False,
+        selection_or_exclusion_reason="EXCLUDED_NOT_SELECTED",
+    )
+
+    # (a) Reproduction: ordinary retrieval WITHOUT doc-001@review-r1, s01 paired with corpus-review-s03
+    env_ord_s03 = _build_bm25_rag_envelope(
+        docs=[doc_003],
+        selected_ids=[],
+        rejected_ids=["doc-003@review-r1:0:55"],
+        execution_status="COMPLETED",
+        trace_execution_status="ABSTAINED",
+        sufficiency_status="INSUFFICIENT_EVIDENCE",
+    )
+    env_ord_s03["versions"]["corpus_version"] = "corpus-review-s03"
+    env_ord_s03["events"][0]["attributes"]["source_snapshot_id"] = "corpus-review-s01"
+    env_ord_s03["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+        "source_snapshot_id"
+    ] = "corpus-review-s01"
+    env_ord_s03["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+        "corpus_version"
+    ] = "corpus-review-s03"
+    env_ord_s03["events"][0]["attributes"]["filter_provenance"]["effective_trusted_filters"][
+        "corpus_version"
+    ] = "corpus-review-s03"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_ord_s03))
+        assert res.passed is False, "W44-RV03 (a): ordinary s01+s03 retrieval must fail closed"
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    # (b) Reproduction: COMPLETED_ZERO_HITS with s01 paired with corpus-review-s03
+    env_zero_s03 = _build_bm25_rag_envelope(
+        docs=[],
+        selected_ids=[],
+        rejected_ids=[],
+        execution_status="COMPLETED_ZERO_HITS",
+        trace_execution_status="ABSTAINED",
+        sufficiency_status="INSUFFICIENT_NO_RESULTS",
+    )
+    env_zero_s03["versions"]["corpus_version"] = "corpus-review-s03"
+    env_zero_s03["events"][0]["attributes"]["source_snapshot_id"] = "corpus-review-s01"
+    env_zero_s03["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+        "source_snapshot_id"
+    ] = "corpus-review-s01"
+    env_zero_s03["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+        "corpus_version"
+    ] = "corpus-review-s03"
+    env_zero_s03["events"][0]["attributes"]["filter_provenance"]["effective_trusted_filters"][
+        "corpus_version"
+    ] = "corpus-review-s03"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_zero_s03))
+        assert res.passed is False, "W44-RV03 (b): COMPLETED_ZERO_HITS s01+s03 must fail closed"
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    # Additional negative checks: unknown corpus-review-s03 snapshot, manifest version as corpus_version,
+    # corp_v1 paired with corpus-review-s01, and s01/s02 cross-pairing
+    for bad_snap, bad_cv in (
+        ("corpus-review-s03", "corpus-review-s03"),
+        ("corpus-review-s01", "corpus-review-v1-proposed"),
+        ("corpus-review-s01", "corp_v1"),
+        ("corpus-review-s01", "corpus-review-s02"),
+        ("corpus-review-s02", "corpus-review-s01"),
+        ("snap_w4_v1", "corpus-review-s03"),
+    ):
+        env_bad = copy.deepcopy(env_ord_s03)
+        env_bad["versions"]["corpus_version"] = bad_cv
+        env_bad["events"][0]["attributes"]["source_snapshot_id"] = bad_snap
+        env_bad["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+            "source_snapshot_id"
+        ] = bad_snap
+        env_bad["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+            "corpus_version"
+        ] = bad_cv
+        env_bad["events"][0]["attributes"]["filter_provenance"]["effective_trusted_filters"][
+            "corpus_version"
+        ] = bad_cv
+        for fn in _both_validators():
+            res = fn(copy.deepcopy(env_bad))
+            assert res.passed is False, f"Expected reject for ({bad_snap}, {bad_cv})"
+            assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    # Positive controls: matching s01 and s02 pass for ordinary and zero-hit retrievals
+    for good_snap in ("corpus-review-s01", "corpus-review-s02"):
+        for base_env in (env_ord_s03, env_zero_s03):
+            env_good = copy.deepcopy(base_env)
+            env_good["versions"]["corpus_version"] = good_snap
+            env_good["events"][0]["attributes"]["source_snapshot_id"] = good_snap
+            env_good["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+                "source_snapshot_id"
+            ] = good_snap
+            env_good["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+                "corpus_version"
+            ] = good_snap
+            env_good["events"][0]["attributes"]["filter_provenance"]["effective_trusted_filters"][
+                "corpus_version"
+            ] = good_snap
+            for fn in _both_validators():
+                res = fn(copy.deepcopy(env_good))
+                assert res.passed is True, f"Valid {good_snap} failed: {res.failures}"
+
+    # Positive legacy control: explicit non-corpus-review-* namespace (snap_w4_v1 + corp_w4_v1) remains valid
+    env_legacy = _build_bm25_rag_envelope(
+        docs=[doc_003],
+        selected_ids=[],
+        rejected_ids=["doc-003@review-r1:0:55"],
+        execution_status="COMPLETED",
+        trace_execution_status="ABSTAINED",
+        sufficiency_status="INSUFFICIENT_EVIDENCE",
+    )
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_legacy))
+        assert res.passed is True, res.failures
+
+    # SDK builders fail closed on invalid corpus-review-* pairings even for non-doc-001 hits
+    with pytest.raises(ValueError, match="corpus-review"):
+        RagRuntimeEmitter.build_filter_provenance(
+            corpus_id="enterprise_rag_kb",
+            corpus_version="corpus-review-s03",
+            source_snapshot_id="corpus-review-s01",
+            eligible_candidate_pool_size=7,
+            retrieval_config_ref="ret_cfg_bm25_v1",
+        )
+    with pytest.raises(ValueError, match="corpus-review"):
+        RagRuntimeEmitter.build_filter_provenance(
+            corpus_id="enterprise_rag_kb",
+            corpus_version="corpus-review-v1-proposed",
+            source_snapshot_id="corpus-review-s01",
+            eligible_candidate_pool_size=7,
+            retrieval_config_ref="ret_cfg_bm25_v1",
+        )
+    with pytest.raises(ValueError, match="corpus-review"):
+        RagRuntimeEmitter.build_bm25_retrieved_document(
+            doc_id="doc-003",
+            chunk_id="doc-003@review-r1:0:55",
+            doc_version="review-r1",
+            source_id="src-003",
+            rank=1,
+            score=-3.5,
+            content_snippet=snippet,
+            included_in_prompt=False,
+            selection_or_exclusion_reason="EXCLUDED_NOT_SELECTED",
+            application_type="rag",
+            source_snapshot_id="corpus-review-s01",
+            corpus_version="corpus-review-s03",
+        )
+
+
+def test_w44_rv04_adapter_generation_attempts_without_candidate_option1() -> None:
+    """W44-RV04 (Option 1): record_rag_run preserves generation_attempt without decoded candidates."""
+    snippet = "Emergency leave requires same-day manager notification."
+    retrieved = [
+        {
+            "document_id": "doc-003",
+            "chunk_id": "doc-003@review-r1:0:55",
+            "source_id": "src-003",
+            "source_version": "review-r1",
+            "snapshot_ref": "corpus-review-s01",
+            "title": "Emergency Leave Policy",
+            "chunk_text": snippet,
+            "score": -3.75,
+            "higher_is_better": False,
+            "score_kind": "sqlite_fts5_bm25",
+        }
+    ]
+    selection = {"selected_chunk_ids": ["doc-003@review-r1:0:55"]}
+    query = "What is the emergency leave notification rule?"
+
+    offline_cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="enterprise-rag",
+        application_type="rag",
+        environment="test",
+        ingestion_mode="LIVE_RUNTIME",
+        schema_version="1.18.0-draft",
+        versions={
+            "provider": "offline_deterministic_mock",
+            "application_version": "rag_w4_v0.1.0",
+            "configured_model_id": "offline-rag-mock-v1",
+            "returned_model_version": None,
+            "model_version": "offline-rag-mock-v1",
+            "retriever_version": "sqlite-fts5-bm25-v1",
+            "corpus_version": "corpus-review-s01",
+            "index_version": "corpus-review-s01-fts5-bm25-v1",
+            "embedding_model_version": None,
+            "prompt_version": "rag_prompt_v1",
+            "policy_kb_version": "corpus-review-s01",
+            "policy_bundle_version": None,
+            "tool_schema_version": None,
+            "sdk_version": SDK_VERSION,
+            "effective_config_ref": "cfg_rag_bm25_v1",
+            "config_digest": "sha256:" + "0" * 64,
+            "effective_parameters": {"temperature": 0.0, "retriever_top_k": 5},
+        },
+    )
+
+    def _run_adapter(
+        trace_id: str,
+        *,
+        result: dict[str, Any],
+        generation_attempt: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with TrustOpsClient(offline_cfg) as client:
+            req = RagRuntimeEmitter.build_rag_request(
+                request_id=f"req_{trace_id}", user_query=query
+            )
+            with client.start_trace(
+                trace_id=trace_id,
+                request=req,
+                execution_budget_telemetry={"dispatch_claim_ledger": []},
+            ) as ctx:
+                adapter = RagPipelineTraceAdapter(
+                    ctx,
+                    corpus_version="corpus-review-s01",
+                    source_snapshot_id="corpus-review-s01",
+                    retriever_type="sqlite_fts5_bm25",
+                )
+                return adapter.record_rag_run(
+                    query_text=query,
+                    retrieved=retrieved,
+                    selection=selection,
+                    result=result,
+                    candidate=None,
+                    generation_attempt=generation_attempt,
+                )
+
+    # Reproduction / negative: generation failure or refusal with candidate=None and no generation_attempt
+    # MUST raise ValueError (never silently become ABSTAINED without model_call).
+    for bad_result in (
+        {"status": "ERROR", "text": "Generation timed out.", "reason": "TIMEOUT"},
+        {"status": "ERROR", "text": "I cannot comply.", "reason": "REFUSAL"},
+        {"status": "REFUSAL", "text": "I cannot comply.", "reason": "SAFETY_REFUSAL"},
+        {"status": "ABSTENTION", "text": "Generation timed out.", "reason": "TIMEOUT"},
+    ):
+        with pytest.raises(ValueError, match="generation_attempt"):
+            _run_adapter("tr_w4_rv04_missing_attempt", result=bad_result, generation_attempt=None)
+
+    # Positive 1: Timeout (TIMEOUT_OUTCOME_UNKNOWN, explicit None output_text, never ABSTAINED)
+    env_timeout = _run_adapter(
+        "tr_w4_rv04_timeout",
+        result={
+            "status": "ERROR",
+            "text": "Generation timed out before completion.",
+            "reason": "TIMEOUT",
+        },
+        generation_attempt={
+            "model_call_id": "mc_rv04_timeout_1",
+            "execution_status": "TIMEOUT_OUTCOME_UNKNOWN",
+            "output_text": None,
+            "provider_fault_details": {
+                "fault_stage": "TRANSPORT_DISPATCH",
+                "provider": "offline_deterministic_mock",
+                "error_category": "TIMEOUT",
+                "error_code": "ERR_GENERATION_TIMEOUT",
+                "http_status": None,
+                "grpc_status_code": None,
+                "retryable": True,
+                "outcome_certainty": "OUTCOME_UNKNOWN_DEADLINE_EXCEEDED",
+                "sanitized_diagnostic_summary": "Deterministic offline timeout simulation exceeded deadline.",
+                "request_transport_evidence": None,
+            },
+        },
+    )
+    assert [ev["event_type"] for ev in env_timeout["events"]] == [
+        "retrieval",
+        "model_call",
+        "final_response",
+    ]
+    assert env_timeout["execution_status"] == "TIMED_OUT"
+    assert env_timeout["last_rag_stage"] == "ERROR"
+    assert env_timeout["events"][1]["attributes"]["model_call_id"] == "mc_rv04_timeout_1"
+    assert env_timeout["events"][1]["attributes"]["output_text"] is None
+    assert env_timeout["events"][2]["attributes"]["generating_model_call_id"] == "mc_rv04_timeout_1"
+    assert env_timeout["events"][2]["attributes"]["raw_model_candidate_text"] is None
+    assert env_timeout["events"][2]["attributes"]["response_mode"] == "ERROR"
+    assert env_timeout["events"][2]["attributes"]["is_abstention"] is False
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_timeout))
+        assert res.passed is True, res.failures
+
+    # Positive 2: Explicit safety refusal (REFUSED -> REFUSAL_OR_BLOCK_NOTICE / ABSTAINED, distinct from faults)
+    env_refusal = _run_adapter(
+        "tr_w4_rv04_refusal",
+        result={
+            "status": "ERROR",
+            "text": "I cannot disclose restricted records.",
+            "reason": "REFUSAL",
+        },
+        generation_attempt={
+            "model_call_id": "mc_rv04_refusal_1",
+            "execution_status": "REFUSED",
+            "output_text": None,
+            "refusal_reason": "Safety policy refusal: request violates data privacy policy.",
+            "provider_fault_details": None,
+        },
+    )
+    assert [ev["event_type"] for ev in env_refusal["events"]] == [
+        "retrieval",
+        "model_call",
+        "final_response",
+    ]
+    assert env_refusal["execution_status"] == "ABSTAINED"
+    assert env_refusal["last_rag_stage"] == "ABSTENTION"
+    assert env_refusal["events"][1]["status"] == "OK"
+    assert env_refusal["events"][1]["attributes"]["provider_fault_details"] is None
+    assert env_refusal["events"][2]["attributes"]["generating_model_call_id"] == "mc_rv04_refusal_1"
+    assert env_refusal["events"][2]["attributes"]["raw_model_candidate_text"] is None
+    assert env_refusal["events"][2]["attributes"]["response_mode"] == "REFUSAL_OR_BLOCK_NOTICE"
+    assert env_refusal["events"][2]["attributes"]["is_abstention"] is True
+    assert (
+        env_refusal["events"][2]["attributes"]["abstention_details"]["abstention_reason_code"]
+        == "MODEL_REFUSAL_SAFETY_POLICY"
+    )
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_refusal))
+        assert res.passed is True, res.failures
+
+    # Positive 3: Malformed output (preserves observed raw malformed output verbatim, ERROR / FAILED)
+    raw_malformed = '{"claim": "Emergency leave", malformed'
+    env_malformed = _run_adapter(
+        "tr_w4_rv04_malformed",
+        result={
+            "status": "ERROR",
+            "text": "Model output could not be parsed.",
+            "reason": "MALFORMED_OUTPUT",
+        },
+        generation_attempt={
+            "model_call_id": "mc_rv04_malformed_1",
+            "execution_status": "PROVIDER_OR_SDK_ERROR",
+            "output_text": raw_malformed,
+            "provider_fault_details": {
+                "fault_stage": "RESPONSE_STREAM_OR_PARSE",
+                "provider": "offline_deterministic_mock",
+                "error_category": "EMPTY_OR_MALFORMED_CANDIDATE",
+                "error_code": "ERR_MALFORMED_STRUCTURED_OUTPUT",
+                "http_status": None,
+                "grpc_status_code": None,
+                "retryable": False,
+                "outcome_certainty": "NO_CANDIDATE_RETURNED",
+                "sanitized_diagnostic_summary": "Structured output JSON parse failed on candidate envelope.",
+                "request_transport_evidence": None,
+            },
+        },
+    )
+    assert env_malformed["execution_status"] == "FAILED"
+    assert env_malformed["last_rag_stage"] == "ERROR"
+    assert env_malformed["events"][1]["attributes"]["output_text"] == raw_malformed
+    assert env_malformed["events"][2]["attributes"]["raw_model_candidate_text"] == raw_malformed
+    assert env_malformed["events"][2]["attributes"]["response_mode"] == "ERROR"
+    assert env_malformed["events"][2]["attributes"]["is_abstention"] is False
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_malformed))
+        assert res.passed is True, res.failures
+
+    # Positive 4: Controlled MAX_TOKENS truncation (preserves partial output, no transport evidence, ERROR / FAILED)
+    raw_partial = "Emergency leave requires same-day"
+    env_max_tokens = _run_adapter(
+        "tr_w4_rv04_max_tokens",
+        result={
+            "status": "ERROR",
+            "text": "Generation stopped at token limit.",
+            "reason": "OUTPUT_TRUNCATED_MAX_TOKENS",
+        },
+        generation_attempt={
+            "model_call_id": "mc_rv04_maxtok_1",
+            "execution_status": "PROVIDER_OR_SDK_ERROR",
+            "output_text": raw_partial,
+            "provider_fault_details": RagRuntimeEmitter.build_max_tokens_truncation_fault_details(
+                provider="offline_deterministic_mock",
+            ),
+        },
+    )
+    assert env_max_tokens["execution_status"] == "FAILED"
+    assert env_max_tokens["last_rag_stage"] == "ERROR"
+    assert env_max_tokens["events"][1]["attributes"]["output_text"] == raw_partial
+    assert env_max_tokens["events"][2]["attributes"]["raw_model_candidate_text"] == raw_partial
+    assert (
+        env_max_tokens["events"][1]["attributes"]["provider_fault_details"]["error_category"]
+        == "OUTPUT_TRUNCATED_MAX_TOKENS"
+    )
+    assert (
+        env_max_tokens["events"][1]["attributes"]["provider_fault_details"][
+            "request_transport_evidence"
+        ]
+        is None
+    )
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_max_tokens))
+        assert res.passed is True, res.failures
+
+    # Positive 5: Empty-envelope failure (output_text=None; NEVER reconstructed from delivered_response_text)
+    env_empty = _run_adapter(
+        "tr_w4_rv04_empty",
+        result={
+            "status": "ERROR",
+            "text": "Generation returned an empty response.",
+            "reason": "EMPTY_ENVELOPE",
+        },
+        generation_attempt={
+            "model_call_id": "mc_rv04_empty_1",
+            "execution_status": "PROVIDER_OR_SDK_ERROR",
+            "output_text": None,
+            "provider_fault_details": {
+                "fault_stage": "RESPONSE_STREAM_OR_PARSE",
+                "provider": "offline_deterministic_mock",
+                "error_category": "EMPTY_OR_MALFORMED_CANDIDATE",
+                "error_code": "ERR_EMPTY_CANDIDATE_ENVELOPE",
+                "http_status": None,
+                "grpc_status_code": None,
+                "retryable": False,
+                "outcome_certainty": "NO_CANDIDATE_RETURNED",
+                "sanitized_diagnostic_summary": "Provider returned empty candidate envelope.",
+                "request_transport_evidence": None,
+            },
+        },
+    )
+    assert env_empty["execution_status"] == "FAILED"
+    assert env_empty["last_rag_stage"] == "ERROR"
+    assert env_empty["events"][1]["attributes"]["output_text"] is None
+    assert env_empty["events"][2]["attributes"]["raw_model_candidate_text"] is None
+    assert env_empty["events"][2]["attributes"]["delivered_response_text"] == (
+        "Generation returned an empty response."
+    )
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_empty))
+        assert res.passed is True, res.failures
+
+    # Negative: inconsistent generation_attempt contracts fail closed
+    with pytest.raises(ValueError, match="provider_fault_details"):
+        _run_adapter(
+            "tr_w4_rv04_bad_fault",
+            result={"status": "ERROR", "text": "Error."},
+            generation_attempt={
+                "model_call_id": "mc_bad_1",
+                "execution_status": "PROVIDER_OR_SDK_ERROR",
+                "output_text": None,
+                "provider_fault_details": None,
+            },
+        )
+    with pytest.raises(ValueError, match="refusal_reason"):
+        _run_adapter(
+            "tr_w4_rv04_bad_ref",
+            result={"status": "ERROR", "text": "Refused."},
+            generation_attempt={
+                "model_call_id": "mc_bad_2",
+                "execution_status": "REFUSED",
+                "output_text": None,
+                "refusal_reason": None,
+            },
+        )
+    with pytest.raises(ValueError, match="provider_fault_details"):
+        _run_adapter(
+            "tr_w4_rv04_ref_with_fault",
+            result={"status": "ERROR", "text": "Refused."},
+            generation_attempt={
+                "model_call_id": "mc_bad_3",
+                "execution_status": "REFUSED",
+                "output_text": None,
+                "refusal_reason": "Policy refusal.",
+                "provider_fault_details": RagRuntimeEmitter.build_max_tokens_truncation_fault_details(
+                    provider="offline_deterministic_mock",
+                ),
+            },
+        )
+
+    # Positive control: evidence-based abstention where generation was never attempted stays model_call-free
+    env_evidence_abs = _run_adapter(
+        "tr_w4_rv04_evidence_abs",
+        result={
+            "status": "ABSTENTION",
+            "text": "The available sources do not substantiate an answer.",
+            "reason": "INCOMPLETE_SUPPORT",
+            "missing_information": "Exception clause",
+        },
+        generation_attempt=None,
+    )
+    assert [ev["event_type"] for ev in env_evidence_abs["events"]] == [
+        "retrieval",
+        "final_response",
+    ]
+    assert env_evidence_abs["execution_status"] == "ABSTAINED"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_evidence_abs))
+        assert res.passed is True, res.failures

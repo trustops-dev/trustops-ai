@@ -366,11 +366,53 @@ RAG_CORPORA_ALLOWING_DOC_001_REVIEW_R1 = frozenset(
         "corpus-review-s02",
     }
 )
+CORPUS_REVIEW_RELEASE_PREFIX = "corpus-review-"
 PROCUREMENT_POLICY_KB_MARKERS = (
     "synthetic-procurement-policy-kb",
     "procurement-policy-kb",
     "procurement_policy_kb",
 )
+
+
+def is_rag_corpus_release_provenance_valid(
+    *,
+    application_type: str | None,
+    source_snapshot_id: str | None,
+    corpus_version: str | None = None,
+    trace_corpus_version: str | None = None,
+) -> bool:
+    """Validate provisional RAG release provenance for the corpus-review-* namespace (W44-RV03).
+
+    Provisional strict rule pending Alaa Sayed's release-mapping confirmation:
+    - When application_type == "rag" and any of source_snapshot_id, corpus_version,
+      or trace_corpus_version belongs to the recognized "corpus-review-*" namespace:
+      1. source_snapshot_id must be exactly "corpus-review-s01" or "corpus-review-s02".
+      2. Any supplied corpus_version or trace_corpus_version must equal source_snapshot_id
+         exactly (manifest version "corpus-review-v1-proposed" is NOT treated as an
+         equivalent corpus_version).
+    - Applies regardless of returned documents or hit count (including COMPLETED_ZERO_HITS
+      and ordinary retrievals without doc-001@review-r1).
+    - Unrelated legacy/synthetic namespaces (WT4, corp_v1, corp_w4_v1, snapshot-01,
+      snap_w4_v1) fall outside the corpus-review-* namespace and remain governed by
+      standard filter_provenance equality checks.
+    - Does not validate index_version and does not alter policy_kb_version
+      null-versus-omitted handling (E26).
+    """
+    if application_type != "rag":
+        return True
+    in_corpus_review_namespace = any(
+        isinstance(val, str) and val.startswith(CORPUS_REVIEW_RELEASE_PREFIX)
+        for val in (source_snapshot_id, corpus_version, trace_corpus_version)
+    )
+    if not in_corpus_review_namespace:
+        return True
+    if source_snapshot_id not in RAG_CORPORA_ALLOWING_DOC_001_REVIEW_R1:
+        return False
+    for version_field in (corpus_version, trace_corpus_version):
+        if version_field is not None:
+            if not isinstance(version_field, str) or version_field != source_snapshot_id:
+                return False
+    return True
 
 
 def is_doc_001_review_r1_allowed(
@@ -3367,6 +3409,27 @@ class SpecValidator:
         )
         trace_corpus_version = wt_versions.get("corpus_version")
         raw_policy_kb_version = wt_versions.get("policy_kb_version")
+        # W44-RV03 (provisional pending Alaa Sayed release-mapping confirmation):
+        # Enforce approved corpus-review-* release provenance for all RAG retrievals
+        # regardless of returned documents or hit count (including COMPLETED_ZERO_HITS).
+        if wt.get("application_type") == "rag":
+            raw_ret_snap = attrs.get("source_snapshot_id")
+            if not is_rag_corpus_release_provenance_valid(
+                application_type="rag",
+                source_snapshot_id=raw_ret_snap if isinstance(raw_ret_snap, str) else None,
+                corpus_version=(
+                    scope_corpus_version if isinstance(scope_corpus_version, str) else None
+                ),
+                trace_corpus_version=(
+                    trace_corpus_version if isinstance(trace_corpus_version, str) else None
+                ),
+            ):
+                self.check(
+                    cat4,
+                    False,
+                    "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID",
+                    f"{tid}.{eid}: invalid corpus-review-* RAG release provenance (source_snapshot_id={raw_ret_snap!r}, scope.corpus_version={scope_corpus_version!r}, versions.corpus_version={trace_corpus_version!r})",
+                )
         doc_001_r1_allowed = (
             isinstance(scope_corpus_version, str)
             and isinstance(trace_corpus_version, str)

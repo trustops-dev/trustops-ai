@@ -580,7 +580,13 @@ def _emit_rag_scenarios(
         request=RagRuntimeEmitter.build_rag_request(request_id="rag-q-fts5", user_query=fts_query),
         execution_budget_telemetry={"dispatch_claim_ledger": []},
     ) as ctx_fts:
-        env_fts = RagPipelineTraceAdapter(ctx_fts, retriever_type="fts5_bm25").record_rag_run(
+        ctx_fts.versions["corpus_version"] = "corpus-review-s01"
+        env_fts = RagPipelineTraceAdapter(
+            ctx_fts,
+            corpus_version="corpus-review-s01",
+            source_snapshot_id="corpus-review-s01",
+            retriever_type="fts5_bm25",
+        ).record_rag_run(
             query_text=fts_query,
             retrieved=fts_retrieved,
             selection=fts_selection,
