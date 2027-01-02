@@ -316,6 +316,37 @@ def test_each_unresolved_lookup_reports_its_diagnostic(
 
 
 @pytest.mark.parametrize(
+    ("lookup_outcome", "basis", "supplier"),
+    [
+        ("NOT_FOUND", "MANDATORY_POLICY_FAILED", ("FAIL", "SUPPLIER_NOT_FOUND")),
+        ("ERROR", "FAIL_CLOSED_ON_POLICY_ERROR", ("ERROR", "SUPPLIER_EVIDENCE_MISSING")),
+    ],
+)
+def test_a_supplier_lookup_that_found_nothing_is_read_as_the_adapter_files_it(
+    purchase_input: dict[str, Any],
+    purchase_configuration: dict[str, Any],
+    lookup_outcome: str,
+    basis: str,
+    supplier: tuple[str, str],
+) -> None:
+    """GD-24 condition (b), agreed with Mohab: the directory version queried and the version of
+    the ``get_supplier`` result record itself, never a supplier entity version."""
+    change = update(
+        RecordKind.SUPPLIER_RESULT,
+        lookup_outcome=lookup_outcome,
+        status=None,
+        raw_status=None,
+        latest_record_version=None,
+        record_version="evt-v1",
+    )
+    outcome = run(purchase_input, purchase_configuration, change)
+    entry = lookup_of(outcome, RecordKind.SUPPLIER_RESULT)
+    assert (entry["resolution"], entry["provenance"]["record_version"]) == ("FOUND", "evt-v1")
+    assert judged(outcome, SUPPLIER) == supplier
+    assert (outcome["verdict"], outcome["verdict_basis"]) == ("BLOCK", basis)
+
+
+@pytest.mark.parametrize(
     ("approver", "diagnostic"),
     [("ACTOR-003", "APPROVER_LEVEL_NOT_HELD"), ("APPROVER-999", "APPROVER_UNREGISTERED")],
 )
