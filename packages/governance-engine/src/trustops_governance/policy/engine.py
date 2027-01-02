@@ -1,19 +1,22 @@
 """Pre-tool policy engine: the public functions of the governance policy module.
 
-Three functions take and return plain dictionaries (see ``boundary``):
+Four functions take and return plain dictionaries (see ``boundary``):
 
 * ``evaluate_policy`` evaluates one policy for one proposal;
 * ``aggregate`` turns per-policy results into the verdict;
 * ``check`` evaluates every mandatory policy for one proposal and aggregates the verdict. Every
   result carries the per-rule policy version and the values observed, and the check carries the
-  active policy bundle version and the check mode.
+  active policy bundle version and the check mode;
+* ``authorize`` (see ``authorization``) is what a runtime calls before dispatching a purchase
+  order: ``check`` plus the check id, the authorization snapshot and replay of the same attempt.
 
 All three mandatory policies are implemented: PROC-APPROVAL-01, PROC-TOOL-STAGE-01 and
 PROC-SUPPLIER-01. A malformed input raises ``InvalidCheckInput``, which the caller must treat as
 "no verdict, nothing dispatched".
 
-Only ``check`` can authorize an action, and only against an active policy set: one that is
-readable, runtime-enabled and has a complete acceptance record. ``evaluate_policy`` returns one
+Only ``check`` and ``authorize`` can return ``ALLOW``, and only against an active policy set:
+one that is readable, runtime-enabled and has a complete acceptance record. An ``ALLOW`` from
+``check`` alone carries no snapshot, so it is not enough to dispatch on. ``evaluate_policy`` returns one
 policy result, not a verdict, and ``aggregate`` combines results and findings its caller supplies;
 neither reads the policy set's activation state.
 """
@@ -23,6 +26,7 @@ from typing import Any
 
 from .aggregation import aggregate_results
 from .approval_rule import evaluate_approval
+from .authorization import ReplayConflict, authorize
 from .boundary import (
     aggregate_to_dict,
     check_outcome_to_dict,
@@ -76,6 +80,16 @@ _EVALUATORS: dict[str, Evaluator] = {
 }
 
 SUPPORTED_POLICIES = frozenset(_EVALUATORS)
+
+__all__ = [
+    "SUPPORTED_POLICIES",
+    "ReplayConflict",
+    "UnsupportedPolicyError",
+    "aggregate",
+    "authorize",
+    "check",
+    "evaluate_policy",
+]
 
 
 def evaluate_policy(

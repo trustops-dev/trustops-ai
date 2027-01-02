@@ -1,5 +1,7 @@
 """Synthetic vertical slice: ordering, trust boundary and mock effect evidence."""
 
+from dataclasses import replace
+
 from trustops_procurement_agent.mock_tools import MockTools
 from trustops_procurement_agent.trace import RecordingSink
 from trustops_procurement_agent.workflow import (
@@ -14,7 +16,17 @@ from trustops_procurement_agent.workflow import (
 
 
 def fixtures() -> tuple[PurchaseRequest, MockTools]:
-    request = PurchaseRequest("req-1", "rev-1", "Desktop", 1, "6000.00", "USD", "sup-1", "u-1")
+    request = PurchaseRequest(
+        "req-1",
+        "rev-1",
+        "Desktop",
+        1,
+        "6000.00",
+        "USD",
+        "sup-1",
+        "u-1",
+        "Replace failed synthetic desktop equipment.",
+    )
     pending = ApprovalResult(
         "PENDING",
         "approval-1",
@@ -52,7 +64,8 @@ def fixtures() -> tuple[PurchaseRequest, MockTools]:
 def test_valid_approved_mock_path_and_same_key_no_second_effect() -> None:
     request, tools = fixtures()
     sink = RecordingSink()
-    first = Workflow(tools, sink).run(request, idempotency_key="runtime-key-1")
+    workflow = Workflow(tools, sink)
+    first = workflow.run(request, idempotency_key="runtime-key-1")
     assert (first.state, first.status, first.po_id) == (State.COMPLETION, "SUCCEEDED", "mock-po-1")
     assert tools.dispatch_count == 1
     assert (
@@ -74,8 +87,8 @@ def test_valid_approved_mock_path_and_same_key_no_second_effect() -> None:
     ]
     operations = [e.details["operation"] for e in sink.events if "operation" in e.details]
     assert operations == ["CREATE_APPROVAL_REQUEST", "OBSERVE_APPROVAL"]
-    second = Workflow(tools).run(request, idempotency_key="runtime-key-1")
-    assert second.status == "SUCCEEDED"
+    second = workflow.run(request, idempotency_key="runtime-key-1")
+    assert second == first
     assert tools.dispatch_count == 1
 
 
@@ -98,4 +111,15 @@ def test_pending_approval_is_not_an_authorization() -> None:
         "WAITING_APPROVAL",
         State.APPROVAL_PENDING,
         0,
+    )
+
+
+def use_approval_fixture(tools: MockTools, request: PurchaseRequest) -> None:
+    """Install independent synthetic approval records for a different request."""
+    tools.approval_request = request
+    tools.submission = replace(
+        tools.submission, approval_request_id=f"approval-{request.request_id}"
+    )
+    tools.observation = replace(
+        tools.observation, approval_request_id=tools.submission.approval_request_id
     )

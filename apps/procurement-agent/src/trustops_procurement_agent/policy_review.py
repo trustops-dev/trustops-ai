@@ -3,7 +3,7 @@
 import json
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from decimal import Decimal
 from hashlib import sha256
 
@@ -65,6 +65,7 @@ def _matches_observation(submitted: object, observed: object) -> bool:
                 getattr(submitted, field.name, missing), getattr(observed, field.name)
             )
             for field in fields(observed)
+            if field.compare
         )
     return False
 
@@ -154,6 +155,7 @@ class ProcurementPolicyReview:
             type(getattr(request, field.name, None))
             is not (int if field.name == "quantity" else str)
             for field in fields(PurchaseRequest)
+            if field.compare
         ):
             return unresolved
         if (
@@ -191,7 +193,11 @@ class ProcurementPolicyReview:
         # Bind the exact request (including the original decimal string) and its
         # independently observed policy and supplier evidence to a stable ID.
         binding = {
-            "request": asdict(observed_request),
+            "request": {
+                field.name: getattr(observed_request, field.name)
+                for field in fields(PurchaseRequest)
+                if field.compare
+            },
             "manifest_sha256": sources.manifest_sha256,
             "kb_version": sources.kb_version,
             "bundle_version": sources.bundle_version,

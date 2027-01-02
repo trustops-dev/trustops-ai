@@ -674,7 +674,7 @@ def test_reference_uses_exact_trusted_observation_binding(
     assert policy.sources is not None
     sources = policy.sources
     binding = {
-        "request": asdict(request),
+        "request": {key: value for key, value in asdict(request).items() if key != "justification"},
         "manifest_sha256": sources.manifest_sha256,
         "kb_version": sources.kb_version,
         "bundle_version": sources.bundle_version,
