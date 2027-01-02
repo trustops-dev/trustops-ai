@@ -178,7 +178,7 @@ For a state-mutating tool (`create_purchase_order`), the result `status`, the `e
 | OC-7 | Dispatched, no response before the deadline | `UNKNOWN_OUTCOME` | timeout | `UNKNOWN` | yes — the only valid state |
 | OC-8 | Dispatched, result malformed or lost, **or a runtime exception after the claim** | `UNKNOWN_OUTCOME` | malformed, lost or `RUNTIME_EXCEPTION` (with `transport_diagnostics`) | `UNKNOWN` | yes |
 | OC-15 | Dispatched, the tool returned normally but the effect is not confirmed | `UNKNOWN_OUTCOME` | completed (`transport_diagnostics` present and `null`) | `UNKNOWN` | yes |
-| OC-9 | `UNKNOWN_OUTCOME` or timeout with `NONE` or `COMMITTED` | — | — | — | **no** — `OUTCOME_COMBINATION_INVALID` |
+| OC-9 | `UNKNOWN_OUTCOME` or timeout with `NONE`, `COMMITTED` or `ALREADY_EXISTING` | — | — | — | **no** — `OUTCOME_COMBINATION_INVALID` |
 | OC-10 | `CREATED` with `NONE` or `UNKNOWN` | — | — | — | **no** |
 | OC-11 | `NOT_EXECUTED` with `COMMITTED` or `UNKNOWN` | — | — | — | **no** |
 | OC-12 | `ERROR` after the dispatch claim without authoritative evidence, recorded as `NONE` | — | — | — | **no** — must be `UNKNOWN` until reconciled |
