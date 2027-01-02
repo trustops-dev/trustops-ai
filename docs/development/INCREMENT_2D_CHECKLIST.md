@@ -1,15 +1,21 @@
 # S2-01 Procurement Increment 2D implementation checklist
 
-**Current status · Round 3 application ACCEPT verified. PR #66 shared D1–D3 representation merged. Mission 3B returned CHANGES REQUIRED for admission-binding finding M3B-F01. The Mission 3A Round 1 correction has passed author-side validation and awaits independent re-review. Canonical implementation and formal acceptance remain pending.** The Procurement Increment 2D task branch started from verified `origin/dev` and Gate 0 PASS at `163056cb61897fd759c245154cc87507704ef05c`. That commit contains PR #61 and the SDK from PR #63. The owner packet consists of the implementation prompt, final E01–E27 mapping, A01–A15 specification, module inventory, backlog, and deferred requirements register. [Gate 0 SDK merge](https://github.com/trustops-dev/trustops-ai/pull/63)
+**2 January 2027 · Merged in [PR #69](https://github.com/trustops-dev/trustops-ai/pull/69) at `8beebfbb967ac49e4be212a8e10678c5c07bd8b6`.** The adapter and opt-in export are implemented for synthetic `STUB_CONTRACT_TEST`. Week 3 remains open. See the [handoff](HANDOFF.md) for reproduction and prior evidence.
+
+**Baseline.** The Procurement Increment 2D task branch started from verified `origin/dev` and Gate 0 PASS at `163056cb61897fd759c245154cc87507704ef05c`. That commit contains PR #61 and the SDK from PR #63. The owner packet consists of the implementation prompt, final E01–E27 mapping, A01–A15 specification, module inventory, backlog, and deferred requirements register. [Gate 0 SDK merge](https://github.com/trustops-dev/trustops-ai/pull/63)
 
 | Phase | Status | Evidence or dependency |
 | --- | --- | --- |
-| 1 · App alignment | Partial | `Workflow.run`, `canonical_money`, `offline._read_request` and the mock calculation adapter implement active money admission and scoped OD-02 prerequisites and return binding. `test_procurement_alignment.py` exercises A1, A3 and A4. Existing 2C policy tests supply A2. A13 now withholds receipt-only settlement at the local application boundary, verified independently of canonical mapping. |
-| 2 · Observations and canonical mapping | Partial | Typed internal observations cover admission, actual reads, provider proposal and validation, checks, consumption, dispatch, suppression, recovery and outcome. Canonical mapping awaits OD-05 / OD-05-MAP and OD-06. The approved non-PO mapping and validator 1.12.0 disagree on required authorization and source data. No complete runtime adapter. |
-| 3 · Historical resolution | App PASS | Local and explicit cross-workflow controls verify linkage, first settlement, receipt-only denial and no redispatch. Strict canonical origin proof remains blocked. OD-12 operative durability is a later decision. |
-| 4 · Opt-in JSONL | Blocked | Requires a truthful strict-valid projection from the adapter. |
-| 5 · Scenarios and A01–A15 | App PASS | Five installed CLI outcomes, 51 history and A13 controls and 25 observation controls passed. Formal acceptance requires the canonical producer and both validation tiers. |
-| 6 · Validation and handoff | Partial | The validation receipt records candidate regressions and SDK diagnostics. A complete strict app acceptance run and exact implementation commit remain pending. |
+| 1 · App alignment | Independently reviewed | Active money admission, scoped OD-02 calculation binding and approval justification are implemented. M3B-F01 passed focused re-review. |
+| 2 · Observations and canonical mapping | Merged | `canonical_adapter.py` maps observed activity under [D1–D3, PR #66](../architecture/schemas/schema_v1_18_2_increment_2d_amendment.md) and [Option A, PR #67](../architecture/schemas/schema_v1_18_3_unknown_outcome_amendment.md). C06 scope is limited below. |
+| 3 · Historical resolution | Verified with supplied history | `recovery_projection.py` projects read-only CROSS_RUN observations. Receipt alone cannot settle a PO. No redispatch. Durable authority remains unverified. |
+| 4 · Opt-in JSONL | Merged | `offline.py` and `canonical_jsonl.py` check delivered content, dispatch count, effect and supporting records before publishing one envelope to a fresh destination. |
+| 5 · Scenarios and acceptance | Scoped evidence | Five direct CLI scenarios have canonical evidence. Mission 3D replayed producer controls with limited wire coverage. Joint acceptance remains open. |
+| 6 · Validation and handoff | Handed over | Nour sent five new traces to Malak, Mohab and Mohamed. Approved local access and live Trace Explorer inspection remain pending. |
+
+## Historical checkpoints
+
+The following review tasks, validator limitations and pending decisions describe their original candidates through the initial verification notes. [Current acceptance](#current-acceptance) supersedes those statuses.
 
 ## Mission 3A · approval justification
 
@@ -19,8 +25,9 @@
 - [x] Validate the 27 new controls and existing recovery suites on the locked installation.
 - [x] Receive Mission 3B independent finding M3B-F01 (CHANGES REQUIRED).
 - [x] Bind creating approval and observation to immutable source justification and pass the 30 new controls plus unchanged reviewer probes.
-- [ ] Obtain an independent disposition of the exact corrected Mission 3A candidate.
-- [ ] Complete canonical adapter and formal app-origin evidence at the pinned revisions.
+- [x] M3B-F01 passed independent re-review on the corrected candidate.
+- [x] Canonical adapter subsequently merged in PR #69.
+- [ ] Record formal app-origin acceptance.
 
 ## Round 3 local review handoff
 
@@ -74,18 +81,25 @@ The rebuilt app passed 454 Procurement tests. The unit, contract and SDK smoke s
 
 A separate A13 probe ran an original successful write, then a distinct workflow with only its mock ledger receipt. The second workflow returned `SUCCEEDED` and emitted a confirmation despite absent call/result references. The total remained one write. This failed on the initial candidate and is superseded by the A13 correction above. Formal A01–A15 validation still requires the pending producer and resolver.
 
-## Pending acceptance
+## Current acceptance
 
 - [x] Verify current `origin/dev`, Gate 0 ancestry, the governing packet, and SDK and validator identities.
 - [x] Verify active money admission, exact amount preservation, and the scoped OD-02 calculation checks.
 - [x] Verify receipt-only denial, linked settlement preservation and no redispatch at the A13 app boundary.
-- [ ] Ratify the Week 3 non-PO call, summary policy result, and structured request representation.
+- [x] Ratify the Week 3 non-PO call, summary policy result, and structured request representation.
 - [x] Verify independent typed observations, one process-local consumption and read-only historical resolution.
 - [x] Compare summary and source-backed review paths in isolation across five scenarios.
 - [x] Rebuild with clean pinned tools and verify mypy, wheel and source installs.
-- [ ] Complete SDK-bound producer observations, approved redaction and delivery mapping.
-- [ ] Verify separate opt-in JSONL delivery with the pinned strict provisional-draft profile.
-- [ ] Pass five app-origin canonical scenarios, A01–A15 and T1–T7.
-- [ ] Record exact implementation revision and obtain independent review.
+- [x] Merge SDK-bound observations and delivery mapping with scoped serialization and redaction controls.
+- [x] Verify five app-origin exports under `provisional_draft` with strict cross-run references off and on in both validators.
+- [x] Record independent technical review of the R1 candidate.
+- [x] Record Code Owner approval of `42a1277e258da9d9f1bd405de1bda91fcdc53705`.
+- [ ] Record joint application and canonical acceptance against the original matrices.
+- [ ] Mohab to confirm the approved local sign-in path.
+- [ ] Malak to inspect the five traces in Trace Explorer and record results.
+
+Mission 3D recorded 29 scoped passes across C01–C30. Owners subsequently accepted C06 for `COMPLETED` synthetic `REFERENCE_ONLY` results with explicit `UNAVAILABLE_IN_STUB_CONTRACT_TEST` availability and no retrieval, citation or context linkage claims. Genuine seven-key source-backed retrieval remains unverified. A01–A15 and T1–T7 have synthetic evidence with partial wire coverage. Recovery budget exhaustion was unobserved.
+
+M3B-F01, M3C.4C-F01 and M3C.5-F01 passed focused independent re-review on their respective corrected candidates. For M3C.4B-F01, [OC-15](../architecture/governance/evidence-consistency-and-recovery.md) records joint Option A agreement. A normal return can be `COMPLETED` with effect `UNKNOWN`, leaving `RECOVERY_PENDING` at `PO_CREATION` without confirmation or redispatch. Nour, Mohab and Mohamed still need to record or identify formal joint closure. [GD-27](../architecture/governance/governance-contract.md) separately awaits interpretation review and timeout alignment.
 
 The remaining Week 3 and later gate records retain their own acceptance requirements. G01 is HOLD at USD 0. OD-03 is runtime-disabled. Operative governance, durable recovery and persistent witnesses, cross-process atomic claims, GD-24, Increment 2E, RAG/dashboard wiring, API authentication, live providers, and isolated platform E2E are deferred.

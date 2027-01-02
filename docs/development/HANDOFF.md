@@ -1,15 +1,17 @@
-# Latest handoff · 27 December 2026 UTC
+# Latest handoff · 2 January 2027 UTC
 
 ## S2-01 Increment 2D · Procurement canonical integration
 
-Mission 3D independently accepted Mission 3C.5 Remediation R1 for technical PR preparation in synthetic `STUB_CONTRACT_TEST` scope. The reviewed application fingerprint is `bd5d2b993eb89008a4809b19db7cc760aeea88abeba8a841af2aa45d49d08e43`. This handoff supersedes the Mission 3A status below. PR #67 merged into `dev` at `cd11cecfa94a5352aa576a98ee488440d93c2418`. Mission 3C.6 verified R1 on that merge with SDK `0.5.2-week3-stub-contract-test`, validator `1.14.0` and wire schema `1.18.0-draft`. Mission 3D reproduced all 27 PostgreSQL tests and the separate FastAPI ingestion of five application traces with 94 ordered events.
+[PR #69](https://github.com/trustops-dev/trustops-ai/pull/69) merged into `dev` at `8beebfbb967ac49e4be212a8e10678c5c07bd8b6` after approval of `42a1277e258da9d9f1bd405de1bda91fcdc53705`. The [Increment 2D checklist](INCREMENT_2D_CHECKLIST.md#current-acceptance) tracks synthetic `STUB_CONTRACT_TEST` acceptance. Week 3 remains open.
+
+**Prior evidence · 27 December 2026.** Mission 3D independently accepted Mission 3C.5 Remediation R1 for technical PR preparation in synthetic `STUB_CONTRACT_TEST` scope. The reviewed application fingerprint is `bd5d2b993eb89008a4809b19db7cc760aeea88abeba8a841af2aa45d49d08e43`. This handoff supersedes the Mission 3A status below. PR #67 merged into `dev` at `cd11cecfa94a5352aa576a98ee488440d93c2418`. Mission 3C.6 verified the R1 overlay on that merge with SDK `0.5.2-week3-stub-contract-test`, validator `1.14.0` and wire schema `1.18.0-draft`. Mission 3D reproduced all 27 PostgreSQL tests and the separate FastAPI ingestion of five application traces with 94 ordered events.
 
 From the repository root, use a locked non-editable environment. The default CLI prints the business result. Add `--canonical-jsonl` with a fresh destination for a single trace. Use a separate path for each invocation.
 
 ```powershell
 uv sync --locked --all-packages --all-groups --no-editable
 uv run --no-sync python -m trustops_procurement_agent.offline approved
-uv run --no-sync python -m trustops_procurement_agent.offline unknown-outcome --canonical-jsonl unknown.jsonl
+uv run --no-sync python -m trustops_procurement_agent.offline unknown-outcome --canonical-jsonl (Join-Path $env:TEMP "$([guid]::NewGuid()).jsonl")
 ```
 
 | Scenario | Business status | Initial PO dispatches | Delivery | Exit |
@@ -24,7 +26,9 @@ Approval submission and observation remain bound to the justification captured a
 
 A normal unknown return stays distinct from a timeout or exception. Recovery uses read-only lookup without redispatch. A receipt alone cannot confirm a PO. Verified historical settlement requires matching origin, authorization and effect evidence. Application evidence covers CROSS_RUN with supplied history. Durable cross-process authority and recovery budget exhaustion are unverified.
 
-C06 covers reference-only mock policy results. Genuine rich retrieval lacks producer query, requested limit and scoring metadata. Nour and Mohab should confirm that scope. M3C.4B-F01 and GD-27 await joint disposition by Nour, Mohab and Mohamed. Malak's Trace Explorer inspection, formal application and canonical acceptance, publication and Week 3 closure remain pending. G01 HOLD USD 0. OD-03 remains disabled. Operative governance is inactive. No live providers, real purchases or Week 4 work.
+Nour sent the five-scenario package to Malak, Mohab and Mohamed. Its five new traces contain 94 events and passed 20 offline validator decisions. The earlier database and API receipts cover different runs. Mohab still needs to confirm approved local sign-in. Malak's live Trace Explorer inspection remains pending.
+
+Owners accepted C06 only for synthetic reference-only results with explicit unavailable metadata. Genuine seven-key retrieval remains unverified. Option A is technically settled. Nour, Mohab and Mohamed should identify or record formal M3C.4B-F01 closure and complete joint acceptance. GD-27 remains separate. G01 HOLD USD 0. OD-03 remains runtime-disabled. Operative governance is inactive.
 
 ## Historical checkpoint · 19 December 2026 UTC
 
@@ -618,5 +622,7 @@ The entries below are historical checkpoints. Their review states and next actio
 **Project continuity.** Use the [context index](CONTEXT_INDEX.md), [progress](PROGRESS.md), [task registry](TASK_REGISTRY.md) and [open questions](../handover/OPEN_QUESTIONS.md). The six pending plan dispositions, Dataset v1 freeze, shared contract freeze, Week-4 live acceptance, provider compatibility and storage integration retain their recorded statuses. The historical RAG terminal-event gap remains a separate owner decision. [Bundle audit](../consolidation/BUNDLE_AUDIT.md)
 
 ## S2-01 Increment 2D · Mission 3C.4C historical recovery (22 December 2026)
+
+**Historical snapshot.** The 22 December validator limitation was addressed by PR #67. See [current acceptance](INCREMENT_2D_CHECKLIST.md#current-acceptance).
 
 Nour's application-side synthetic recovery candidate is packaged for independent review at pinned dev e972ea082f55851cc84a865a167377aa5a4de6f3. Application projection records actual read-only historical observations through the public SDK across distinct execution traces, uses verified bound settlement and original references, and emits confirmed delivery only from observed successful output. Receipt-only and unresolved cases keep pending effect and zero redispatch. Validation: 885 passed, 1 skipped in 89.58s (0:01:29); host combined 3344 passed, 1 skipped, 2 warnings, 12 subtests passed in 178.42s (0:02:58); 97 component tests per source, non-editable wheel and rebuilt sdist; 113/113 frozen cases and 2,788 baseline assertions. All 159 paired reviewer controls and 91 recovery-only executions reconciled per installation. Recovery validator checks pass in both v1.13.0 profiles. Original normal-return UNKNOWN_OUTCOME still yields ERR_TIMEOUT_SIDE_EFFECT_NOT_UNKNOWN; M3C.4B-F01 remains open until Mohab's v1.18.3-draft/validator v1.14.0 and joint re-verification. G01 HOLD USD 0, OD-03 disabled, operative governance inactive and Week 3 open. No publication.
