@@ -36,6 +36,8 @@ class CheckInput:
     approval: ApprovalEvidence | None
     supplier: SupplierEvidence | None
     findings: CheckFindings
+    approval_unresolved: bool = False  # an approval was named but did not resolve (GD-24)
+    supplier_unresolved: bool = False  # a supplier result was named but did not resolve
 
 
 def run_check(check_input: CheckInput, configuration: Configuration) -> CheckOutcome:
@@ -58,9 +60,19 @@ def _evaluate_all(
     """The approval, tool-stage and supplier results, always in this order."""
     proposal = check_input.proposal
     return (
-        evaluate_approval(proposal, check_input.approval, configuration),
+        evaluate_approval(
+            proposal,
+            check_input.approval,
+            configuration,
+            unresolved=check_input.approval_unresolved,
+        ),
         evaluate_tool_stage(proposal.tool, check_input.stage, configuration),
-        evaluate_supplier(proposal, check_input.supplier, configuration),
+        evaluate_supplier(
+            proposal,
+            check_input.supplier,
+            configuration,
+            unresolved=check_input.supplier_unresolved,
+        ),
     )
 
 

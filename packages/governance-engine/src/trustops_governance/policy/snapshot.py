@@ -3,8 +3,9 @@
 The keys are those of the trace schema (section 4.4.1). Values come from the same input the
 policies judged, so a copy cannot differ from what was checked. Nothing is filled with a
 placeholder: what was not given stays null. Currentness flags are derived, never accepted, and
-compare only the versions the caller supplied. No source record is read, so
-``trusted_source_verified`` is always false (evidence consistency document, section 2).
+compare the versions the caller supplied; ``authorize`` compares those copies with the source
+records (GD-24) and any difference blocks. ``trusted_source_verified`` stays false because the
+records are synthetic (evidence source records §5).
 """
 
 from typing import Any
@@ -110,7 +111,7 @@ def _approval_ref(check_input: CheckInput, context: AuthorizationContext) -> _Re
         "bound_amount": bound.total_amount,
         "bound_currency": bound.currency,
         "approval_level": bound.approval_level,
-        "trusted_source_verified": False,  # needs source resolution, not built yet
+        "trusted_source_verified": False,  # synthetic records (source records §5)
         "approval_record_version": record.record_version,
         "latest_observed_approval_record_version": record.latest_observed_record_version,
         "decision_record_seq": record.decision_record_seq,

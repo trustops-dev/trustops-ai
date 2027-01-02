@@ -86,6 +86,7 @@ class AuthorizationContext:
     proposal_id: str
     attempt_id: str
     validation_id: str
+    proposal_event_id: str  # the recorded proposal governance looks up (GD-24)
     root_request_id: str
     request_snapshot: RequestSnapshot
     validated_arguments: Mapping[str, Any]
@@ -109,6 +110,7 @@ def parse_authorization_context(check_input: Mapping[str, Any]) -> Authorization
         "proposal_id",
         "attempt_id",
         "validation_id",
+        "proposal_event_id",
         "root_request_id",
         "arguments_digest",
         "checked_source_state_revision",

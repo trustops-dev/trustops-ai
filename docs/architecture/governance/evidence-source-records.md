@@ -1,8 +1,8 @@
 # Evidence source records (GD-24, Part A)
 
-**Status: PROPOSED by governance.** The interface, field names and package paths need Mohab's agreement (GD-24). The records are synthetic: they are not database-backed or production-authoritative evidence.
+**Status: AGREED IN PART (GD-24).** Mohab accepted on 2027-01-01 the boundary and package paths, the §3 field names and their types, provenance in the engine's answer for Week 4 (§5), and the level `manager` (§2). He confirmed the four conditions on his mapping from the trace the same day, and on 2027-01-02 what the adapter files for a supplier lookup that found nothing (§8). The records are synthetic: they are not database-backed or production-authoritative evidence.
 
-**Implemented so far (pure functions, not yet called by `authorize`):** resolution (§1) and the `request`, `supplier_result` and `calculation_result` readers (§3.1 to §3.3) in `policy/source_records.py`; the `approval_event`, `approval_record` and `proposal_event` readers (§3.4 to §3.6) in `policy/approval_records.py`; the approval evidence governance derives itself (§3.7, §5: decision order, event and record agreement, approver eligibility) in `policy/approval_evidence.py`; the comparisons EC-01 to EC-04 and the recorded proposal against the attempt and its digest (EC-07) in `policy/evidence_consistency.py`; and the approver directory (§4) in `policy/approver_directory.py`, with the disabled synthetic file `policy-configuration/synthetic-procurement-approvers-v0.1.yaml`. Who supplies the records, and how `authorize` receives them and reports the diagnostics and provenance, waits for GD-24.
+**Implemented and wired into `authorize`:** the port `ports/evidence_resolver.py` (§1); resolution (§1) and the `request`, `supplier_result` and `calculation_result` readers (§3.1 to §3.3) in `policy/source_records.py`; the `approval_event`, `approval_record` and `proposal_event` readers (§3.4 to §3.6) in `policy/approval_records.py`; the lookups one attempt makes, and the report of them, in `policy/evidence_resolution.py`; the approval evidence governance derives itself (§3.7, §5: decision order, event and record agreement, approver eligibility) in `policy/approval_evidence.py`; the comparisons EC-01 to EC-04 and the recorded proposal against the attempt and its digest (EC-07) in `policy/evidence_consistency.py`; and the approver directory (§4) in `policy/approver_directory.py`, with the disabled synthetic file `policy-configuration/synthetic-procurement-approvers-v0.1.yaml`. How `authorize` is called and what it returns: [pre-tool-authorization-input.md](pre-tool-authorization-input.md).
 
 It defines what Increment 2E supplies and what governance resolves and compares ([evidence consistency §2–§4](evidence-consistency-and-recovery.md)).
 
@@ -22,16 +22,18 @@ Anything but `FOUND` is `ERROR` with `EVIDENCE_UNRESOLVED`, so `BLOCK`. Governan
 
 **Sources and keys.** Each record kind has exactly one configured source, so the key is the kind plus its reference. A record produced inside a run is referenced with its `trace_id`; the approval record belongs to the registry and is not. A record whose own key fields differ from the reference is `UNREADABLE`.
 
-Proposed paths: `trustops_governance/ports/evidence_resolver.py` (interface), `trustops_governance/policy/evidence_consistency.py` (comparisons). The in-memory source belongs to the test or scenario fixtures.
+Paths (agreed with Mohab, GD-24): `trustops_governance/ports/evidence_resolver.py` (the port) and `trustops_governance/policy/evidence_consistency.py` (the comparisons). The port's `lookup(kind, reference)` returns every record filed under exactly that reference, unjudged; governance decides the result above. A source that cannot be read raises `EvidenceSourceUnavailable`, which is `UNREADABLE`. The adapter is the platform's, outside `packages/governance-engine`; in Week 4 it is in memory over synthetic test or scenario fixtures, with no database.
+
+**References.** The attempt names every record ([pre-tool-authorization-input.md](pre-tool-authorization-input.md)): the request by the root request id and the proposal's revision; the supplier and calculation results by `trace_id` and the result ids of the supplied copies; the proposal event by `trace_id` and `proposal_event_id`; the approval record by `approval_request_id` and its decision event by `trace_id` and `approval_event_id`. A record the attempt does not name is `MISSING`. The approval is looked up only when governance's own recomputation says it is required.
 
 ## 2. Identifiers and values
 
 - An identifier is non-blank text, compared exactly: case-sensitive, no trimming, no rewriting.
 - It is unique within its record kind and source. An event id is unique only within its trace.
 - `request_id` is the stable root request id. A revision changes `request_revision`, never `request_id`.
-- All identifiers are text. Their types in the SDK are Mohab's to confirm.
+- All identifiers are text (Python `str` in the SDK, confirmed by Mohab).
 
-**Approval level (open).** The policy set says `manager`; the trace fixtures say `MANAGER_L1`. Levels are matched exactly and nothing is translated until Mohab confirms the mapping.
+**Approval level (decided).** `manager`, matched exactly and case-sensitively, with no translation (Mohab, 2027-01-01). `MANAGER_L1` survives only in the frozen Week 2 walkthrough fixtures, and the validator checks equality between the calculation, the approval and the snapshot rather than a fixed value.
 
 **Values.** A record that breaks one of these rules is `UNREADABLE`:
 
@@ -133,6 +135,8 @@ The registry's **current** record for that request. Two records sharing the high
 | Record status `STALE_REVISION`, or event and record both bound to another revision | `FAIL` `APPROVAL_STALE_REVISION` |
 | Approval event and proposal share a `sequence_number`, or are in different traces | `ERROR` `APPROVAL_ORDER_UNDETERMINED` |
 | The event's `decision_record_seq` is higher than the current record's | `FAIL` `APPROVAL_EVIDENCE_CONTRADICTION` |
+| The attempt names the approval but no decision event, and the record is undecided (`PENDING`, `DENIED`, `CANCELLED`, `STALE_REVISION`) | `FAIL` on the record's status |
+| The attempt names the approval but no decision event, and the record is `APPROVED` | `ERROR` `EVIDENCE_UNRESOLVED`: a grant is never accepted from the registry alone |
 
 Part A compares the revisions held by the records of one attempt. It does **not** check that the revision is still the latest one (OD-12).
 
@@ -160,7 +164,7 @@ Never supplied by the application: the decision order, whether event and record 
 
 `trusted_source_verified` stays `false` for synthetic records.
 
-**Provenance (open).** Each resolved record's `source_id`, `record_version` and `synthetic` must be preserved. The engine's answer can carry them, but the trace has no defined place: validator 1.12.0 rejects a new field on `policy_check` or in the snapshot, and does not check extra keys in nested references.
+**Provenance (decided for Week 4).** Each resolved record's `source_id`, `record_version` and `synthetic` is carried only in the engine's answer (`evidence_resolution`). No key is added to `policy_check` or the snapshot: validator 1.14.0 enforces their exact key sets. A schema-validated `evidence_resolution_provenance` field on `policy_check` comes in one coordinated amendment with `ONLINE_PRE_TOOL` and S3-03 (Mohab, 2027-01-01).
 
 ## 6. Diagnostic codes
 
@@ -269,3 +273,34 @@ The policy reason stays as in the truth tables. Where one reason covers differen
 | Proposed `total_amount` = `"16,000.00"` | `ERROR` `AMOUNT_INVALID` |
 | `arguments_digest` = `sha256:` and 64 zeros | `BLOCK`, `ERR_ARG_DIGEST_MISMATCH` |
 | `arguments_digest` = `abc` | `ERROR` `EVIDENCE_UNRESOLVED` / `EVIDENCE_UNREADABLE` |
+
+## 8. Adapter conditions (GD-24, confirmed by Mohab on 2027-01-01)
+
+Mohab's mapping from the trace and SDK to §3, with the four conditions governance set (governance's reply and his confirmation, both of 2027-01-01). The adapter is Mohab's, outside `packages/governance-engine`; GD-24 stays open until it lands and is verified together with the wiring.
+
+| | Condition | Why |
+|---|---|---|
+| a | `proposal_event` comes only from `tool_proposal` and its paired `argument_validation`, never from `tool_call`. `arguments` and `arguments_digest` are the `normalized_arguments` and the `arguments_digest` of the same `argument_validation` event; `proposed_arguments` is never paired with the normalized digest. A missing or unlinked `argument_validation` is unreadable | EC-07 compares the recorded proposal with what is dispatched; built from the call, it would compare the call with itself |
+| b | `supplier_result.latest_record_version` comes from the supplier directory, never from `authorization_snapshot.supplier_evidence_ref.latest_observed_supplier_record_version`. `lookup_outcome` is mapped from the `get_supplier` `tool_result` as in the table below | The snapshot is what is being checked |
+| c | `calculation_result.approval_rule_version` is the approval rule's version, never the bundle's, and is never translated. The adapter reports a bundle identity (such as `policy-bundle-v1`) as unreadable, so the check blocks with `EVIDENCE_UNRESOLVED`. A record filed with the bundle version anyway still blocks (EC-02, `POLICY_VERSION_MISMATCH`) | The application's calculation reports `policy-bundle-v1` (`offline.py`), and validator 1.14.0 accepts either version in the snapshot. The contract test shows that filing it blocks. The producer side is Nour's |
+| d | One source per field, with no fallback. `amount` is `result_payload.data.basis.amount` of `calculate_approval_level` (`evaluated_amount` is an `agent_state` field only); `currency` is `basis.amount_currency` on the same terms (confirmed by Mohab against Trace Schema v1.18 §4.2.1, Shapes A and B, on 2027-01-02). A missing or malformed `basis.amount` or `basis.amount_currency` is unreadable. The approval `record_version` is still a provisional OD-04/SA-03 attribute (validator 1.14.0), so mapping `approval_event.approval_record_version` waits for the SA-03 ratification (PR #39) | No silent substitution |
+
+**Supplier lookup outcome (condition b).**
+
+| `get_supplier` `tool_result` | `lookup_outcome` | `status`, `latest_record_version` |
+|---|---|---|
+| `execution_status` = `COMPLETED`, `result_payload.status` = `FOUND`, `data.supplier` present | `FOUND` | From the supplier record; `latest_record_version` from the directory |
+| `execution_status` = `COMPLETED`, `result_payload.status` = `NOT_FOUND`, `data.supplier` null | `NOT_FOUND` | Null |
+| `result_payload.status` = `ERROR`, or `execution_status` `TIMEOUT` or `RUNTIME_EXCEPTION` | `ERROR` | Null |
+| Any other status, or an inconsistent shape (`FOUND` without a supplier, `NOT_FOUND` with one) | Unreadable | — |
+
+**`NOT_FOUND` and `ERROR` lookups (agreed with Mohab on 2027-01-02, against Trace Schema v1.18 §4.2.1 `get_supplier`, including the source of `supplier_id` on `ERROR`).** §3.2 requires `directory_version` and `record_version` on every supplier result, whatever the outcome. In both cases `record_version` is the immutable version of the `get_supplier` `tool_result` record itself (such as `evt-v1`), never a fabricated supplier entity version, and `status` and `latest_record_version` are null.
+
+| Outcome | `supplier_id` | `directory_version` | If it cannot be filled |
+|---|---|---|---|
+| `NOT_FOUND` | `result_payload.data.requested_supplier_id` | `result_payload.data.directory_version` (required on `NOT_FOUND` by §4.2.1) | Missing or blank: unreadable |
+| `ERROR`, including `TIMEOUT` and `RUNTIME_EXCEPTION` (`result_payload.data` is null on `ERROR`) | `arguments.supplier_id` of the `get_supplier` `tool_call` named by the result's `call_id`, in the same trace; never from `request` or `authorization_snapshot` | The pinned version of the configured supplier directory that was queried, not fabricated | `call_id` not resolving to exactly one preceding `get_supplier` `tool_call`, or `arguments.supplier_id` missing, blank or not a string: unreadable. No directory version established before the fault: unreadable |
+
+So a supplier that was not found blocks as `FAIL` `SUPPLIER_NOT_FOUND`, and a lookup that failed as `ERROR` `SUPPLIER_EVIDENCE_MISSING`; an unreadable result blocks as `ERROR` `EVIDENCE_UNRESOLVED`.
+
+**How the adapter reports an unreadable record.** The port has one way, confirmed by Mohab on 2027-01-02 as the single mechanism for conditions a to d: `lookup` raises `EvidenceSourceUnavailable` for that lookup, with the reason in its message. Governance records the lookup as `UNREADABLE` (`EVIDENCE_UNREADABLE`, the reason as detail), and the check blocks.

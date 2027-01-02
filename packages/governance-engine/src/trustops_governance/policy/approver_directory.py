@@ -5,8 +5,8 @@ only when it is runtime-enabled **and** accepted. Enabling it does not enable th
 (OD-03), and the shipped synthetic directory is disabled.
 
 An unusable directory is not a verdict on the approver: it is ``ERROR`` with
-``EVIDENCE_UNRESOLVED``. Levels are matched exactly, and nothing is translated (for example
-``manager`` is not ``MANAGER_L1``) until the platform owner confirms a mapping.
+``EVIDENCE_UNRESOLVED``. Levels are matched exactly, and nothing is translated: the level is
+``manager``, agreed with the platform owner (GD-24), and ``MANAGER_L1`` is not ``manager``.
 """
 
 from collections.abc import Mapping

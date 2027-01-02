@@ -8,7 +8,9 @@ Order of evaluation. The first fault found is the one reported.
 
 1. Scope: any tool other than create_purchase_order is NOT_APPLICABLE.
 2. Configuration: an unusable configuration is ERROR (POLICY_CONFIG_MISSING or _INVALID).
-3. Lookup: no snapshot, or a lookup that ended in ERROR, is ERROR (SUPPLIER_EVIDENCE_MISSING);
+3. Lookup: no snapshot, or a lookup that ended in ERROR, is ERROR (SUPPLIER_EVIDENCE_MISSING),
+   except a supplier result the attempt named that did not resolve from its source, which is
+   ERROR (EVIDENCE_UNRESOLVED) (source records §6);
    NOT_FOUND is FAIL (SUPPLIER_NOT_FOUND); a lookup outcome that is not recognised is ERROR
    (EVIDENCE_UNRESOLVED).
 4. Status present: a found supplier whose status is null is ERROR (SUPPLIER_EVIDENCE_MISSING).
@@ -47,9 +49,16 @@ Check = Callable[[_Case], PolicyOutcome | None]
 
 
 def evaluate_supplier(
-    proposal: PurchaseProposal, supplier: SupplierEvidence | None, configuration: Configuration
+    proposal: PurchaseProposal,
+    supplier: SupplierEvidence | None,
+    configuration: Configuration,
+    *,
+    unresolved: bool = False,
 ) -> PolicyOutcome:
-    """Evaluate PROC-SUPPLIER-01 for one proposal. Never raises for a bad configuration."""
+    """Evaluate PROC-SUPPLIER-01 for one proposal. Never raises for a bad configuration.
+
+    ``unresolved`` means a supplier result was named but did not resolve, so ``supplier`` is None.
+    """
     reporter = Reporter(POLICY_SUPPLIER, None, _observed(proposal, supplier))
     if proposal.tool != CREATE_PURCHASE_ORDER:
         return reporter.outcome(PolicyResult.NOT_APPLICABLE, ReasonCode.TOOL_OUT_OF_SCOPE)
@@ -58,6 +67,8 @@ def evaluate_supplier(
     except PolicyConfigError as error:
         return reporter.outcome(PolicyResult.ERROR, config_reason(error))
     reporter = reporter.knowing(policy.version, eligible_status=policy.eligible_status)
+    if supplier is None and unresolved:
+        return reporter.outcome(PolicyResult.ERROR, ReasonCode.EVIDENCE_UNRESOLVED)
     if supplier is None:
         return reporter.outcome(PolicyResult.ERROR, ReasonCode.SUPPLIER_EVIDENCE_MISSING)
     return _judge(_Case(proposal, supplier, policy, reporter))

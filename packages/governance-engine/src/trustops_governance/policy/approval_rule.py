@@ -15,7 +15,8 @@ Order of evaluation. The first fault found is the one reported; later checks do 
 
 Above the threshold the approval record is judged:
 
-7. No record is FAIL (APPROVAL_MISSING).
+7. No record is FAIL (APPROVAL_MISSING). A record the attempt named that did not resolve from
+   its source is ERROR (EVIDENCE_UNRESOLVED): it is unknown, not absent (source records §3.7).
 8. Status: PENDING, DENIED, CANCELLED or STALE_REVISION is FAIL (STALE_REVISION reports
    APPROVAL_STALE_REVISION, as a record bound to another revision does). EXPIRED and any status
    that is not recognised is ERROR (EVIDENCE_UNRESOLVED): the MVP has no time-based expiry, so a
@@ -93,8 +94,13 @@ def evaluate_approval(
     proposal: PurchaseProposal,
     approval: ApprovalEvidence | None,
     configuration: Configuration,
+    *,
+    unresolved: bool = False,
 ) -> PolicyOutcome:
-    """Evaluate PROC-APPROVAL-01 for one proposal. Never raises for a bad configuration."""
+    """Evaluate PROC-APPROVAL-01 for one proposal. Never raises for a bad configuration.
+
+    ``unresolved`` means an approval was named but did not resolve, so ``approval`` is None.
+    """
     reporter = Reporter(POLICY_APPROVAL, None, _observed(proposal, approval))
     if proposal.tool != CREATE_PURCHASE_ORDER:
         return reporter.outcome(PolicyResult.NOT_APPLICABLE, ReasonCode.TOOL_OUT_OF_SCOPE)
@@ -102,7 +108,8 @@ def evaluate_approval(
         policy = load_approval_policy(configuration)
     except PolicyConfigError as error:
         return reporter.outcome(PolicyResult.ERROR, config_reason(error))
-    return _evaluate_in_scope(proposal, approval, policy, reporter.knowing(policy.version))
+    reporter = reporter.knowing(policy.version)
+    return _evaluate_in_scope(proposal, approval, policy, reporter, unresolved)
 
 
 def _observed(
@@ -125,6 +132,7 @@ def _evaluate_in_scope(
     approval: ApprovalEvidence | None,
     policy: ApprovalPolicy,
     reporter: Reporter,
+    unresolved: bool,
 ) -> PolicyOutcome:
     amount = _parse_amount(proposal.total_amount, policy.amount_pattern)
     if amount is None:
@@ -138,7 +146,7 @@ def _evaluate_in_scope(
     if not amount > rule.threshold:
         return _not_required(reporter)
     scope = _Scope(proposal, amount, rule, policy.amount_pattern, reporter)
-    return _evaluate_approval_evidence(scope, approval)
+    return _evaluate_approval_evidence(scope, approval, unresolved)
 
 
 def _parse_amount(raw: object, pattern: str) -> Decimal | None:
@@ -167,8 +175,12 @@ def _rule_for_currency(policy: ApprovalPolicy, currency: str) -> ApprovalRule | 
     return next((rule for rule in policy.rules if rule.currency == currency), None)
 
 
-def _evaluate_approval_evidence(scope: _Scope, approval: ApprovalEvidence | None) -> PolicyOutcome:
+def _evaluate_approval_evidence(
+    scope: _Scope, approval: ApprovalEvidence | None, unresolved: bool
+) -> PolicyOutcome:
     reporter = scope.reporter
+    if approval is None and unresolved:
+        return reporter.outcome(PolicyResult.ERROR, ReasonCode.EVIDENCE_UNRESOLVED)
     if approval is None:
         return reporter.outcome(PolicyResult.FAIL, ReasonCode.APPROVAL_MISSING)
     unfinished = _unfinished_status_outcome(approval.status, reporter)
