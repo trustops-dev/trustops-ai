@@ -22,6 +22,7 @@ REQUEST = {
     "total_amount": "7500.00",
     "currency": "USD",
     "supplier_id": "SUP-088",
+    "justification": "Replace worn synthetic office equipment.",
 }
 
 
@@ -289,7 +290,9 @@ def _events(evidence: dict[str, Any], kind: str) -> list[dict[str, Any]]:
 
 
 def test_existing_result_and_verified_recovery_keep_original_effect_distinctions() -> None:
-    request = offline._purchase_request("Office equipment", 1, "6000.00", "USD", "SUP-088")
+    request = offline._purchase_request(
+        "Office equipment", 1, "6000.00", "USD", "SUP-088", "Replace worn equipment."
+    )
     tools = offline._tools_for(request, "approved")
     tools.po_outcome = "ALREADY_EXISTS"
     sink = RecordingSink()
@@ -321,13 +324,15 @@ def test_existing_result_and_verified_recovery_keep_original_effect_distinctions
 
 
 def test_export_omits_unlisted_data_and_redacts_key_in_recovered_identity() -> None:
-    request = offline._purchase_request("Office equipment", 1, "6000.00", "USD", "SUP-088")
+    request = offline._purchase_request(
+        "Office equipment", 1, "6000.00", "USD", "SUP-088", "Replace worn equipment."
+    )
     tools = offline._tools_for(request, "unknown-outcome")
     sink = RecordingSink()
     workflow = Workflow(tools, sink)
     key = "key-internal-recovery"
     assert workflow.run(request, idempotency_key=key).status == "RECOVERY_PENDING"
-    tools.recovery_resolution = "RESOLVED_COMMITTED"
+    tools.record_mock_resolution(key, aborted=False)
     sink.events.clear()
     result = workflow.run(request, idempotency_key=key)
     assert result.status == "SUCCEEDED"
