@@ -101,3 +101,7 @@ The condition of §3 is met: A1 to A5 are applied. **Governance's side of `OD-04
 - Nothing ran against a runtime. The validator, the SDK and the regression suite were read, not executed.
 - It does not ratify the approval fields jointly, and it does not release `RC-07`.
 - The follow-up commits `ce54fc4` and `e2dcf62` change lint and CI configuration. They were noticed but not reviewed here.
+
+### 5.6 Re-read against the merged validator (2026-12-05)
+
+PR #32 was merged after this verification, and the validator changed after `e2dcf62` (commit `abd551f`, a PostgreSQL claim-consumption fix and typing and lint work; the validator's hash changed from `b2dd0ee5…` to `fef2e999…`). Governance read the approval checks again on `dev` at `7514918`: A1 to A5, the five-value status enum and the new outcome value are still present, and F1 to F3 are still present. This was a read of the approval sections, not a comparison of the whole change and not an execution. The exact paths and cases for F1 to F3 are in [response-to-nour-week4-review.md](response-to-nour-week4-review.md) §4. The ratification above stands against `e2dcf62` and, on this read, against `dev` at `7514918`.
