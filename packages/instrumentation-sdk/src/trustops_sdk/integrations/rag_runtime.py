@@ -223,6 +223,7 @@ class RagRuntimeEmitter:
         source_snapshot_id: str | None = None,
         corpus_id: str | None = None,
         corpus_version: str | None = None,
+        policy_kb_version: str | None = None,
     ) -> dict[str, Any]:
         """Build a retrieved_documents[] entry preserving exact native finite BM25 scores."""
         if not is_strict_int(rank) or rank < 1:
@@ -241,12 +242,14 @@ class RagRuntimeEmitter:
                 source_snapshot_id=source_snapshot_id,
                 corpus_id=corpus_id,
                 corpus_version=corpus_version,
+                policy_kb_version=policy_kb_version,
             )
         ):
             raise ValueError(
                 "Superseded symbolic revision doc-001@review-r1 is excluded unless "
-                "application_type=='rag' and source_snapshot_id is 'corpus-review-s01' "
-                "or 'corpus-review-s02' without Procurement policy KB conflict."
+                "application_type=='rag', source_snapshot_id is 'corpus-review-s01' "
+                "or 'corpus-review-s02', and any supplied corpus_version/policy_kb_version "
+                "matches source_snapshot_id without Procurement policy KB conflict."
             )
         doc: dict[str, Any] = {
             "doc_id": doc_id,
@@ -497,6 +500,7 @@ class RagRuntimeEmitter:
         source_snapshot_id: str | None = None,
         corpus_id: str | None = None,
         corpus_version: str | None = None,
+        policy_kb_version: str | None = None,
     ) -> dict[str, Any]:
         """Build a canonical retrieved_documents[] entry with verified content hash and slice."""
         if not is_strict_int(rank) or rank < 1:
@@ -516,12 +520,14 @@ class RagRuntimeEmitter:
                 source_snapshot_id=source_snapshot_id,
                 corpus_id=corpus_id,
                 corpus_version=corpus_version,
+                policy_kb_version=policy_kb_version,
             )
         ):
             raise ValueError(
                 "Superseded symbolic revision doc-001@review-r1 is excluded unless "
-                "application_type=='rag' and source_snapshot_id is 'corpus-review-s01' "
-                "or 'corpus-review-s02' without Procurement policy KB conflict."
+                "application_type=='rag', source_snapshot_id is 'corpus-review-s01' "
+                "or 'corpus-review-s02', and any supplied corpus_version/policy_kb_version "
+                "matches source_snapshot_id without Procurement policy KB conflict."
             )
 
         content_hash = compute_content_hash(content_snippet)
@@ -1298,6 +1304,7 @@ class RagPipelineTraceAdapter:
                     source_snapshot_id=snapshot_id,
                     corpus_id=self._corpus_id,
                     corpus_version=self._corpus_version,
+                    policy_kb_version=self._ctx.versions.get("policy_kb_version"),
                 )
                 canonical_docs.append(doc_dict)
                 docs_by_chunk_id[chunk_id] = doc_dict
@@ -1372,6 +1379,7 @@ class RagPipelineTraceAdapter:
                     source_snapshot_id=snapshot_id,
                     corpus_id=self._corpus_id,
                     corpus_version=self._corpus_version,
+                    policy_kb_version=self._ctx.versions.get("policy_kb_version"),
                 )
                 canonical_docs.append(doc_dict)
                 docs_by_chunk_id[chunk_id] = doc_dict

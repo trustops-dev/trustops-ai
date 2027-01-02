@@ -386,12 +386,18 @@ def is_doc_001_review_r1_allowed(
 ) -> bool:
     """Return True iff doc-001@review-r1 is permitted for the given retrieval scope.
 
-    Per Alaa Sayed's dataset disposition, OD-03 supersession (doc-001@review-r1 ->
-    doc-001@review-r2) applies only to Procurement search_policy() (E03). General RAG
-    snapshots corpus-review-s01 and corpus-review-s02 legitimately retain
-    doc-001@review-r1 for RAG retrieval (E04) when there is no Procurement policy KB,
-    cross-snapshot mismatch, or doc-001@review-r2 conflict. Missing or unknown context
-    fails closed.
+    Per Alaa Sayed's dataset disposition and W44-RV01, OD-03 supersession
+    (doc-001@review-r1 -> doc-001@review-r2) applies only to Procurement
+    search_policy() (E03). General RAG snapshots corpus-review-s01 and
+    corpus-review-s02 legitimately retain doc-001@review-r1 for RAG retrieval
+    (E04) only when:
+    - application_type == "rag"
+    - source_snapshot_id is exactly "corpus-review-s01" or "corpus-review-s02"
+    - any supplied corpus_version, trace_corpus_version, or non-null
+      policy_kb_version equals source_snapshot_id exactly
+    - there is no Procurement policy KB marker, policy_bundle_version, or
+      doc-001@review-r2 conflict.
+    Missing, unknown, or mismatched context fails closed.
     """
     if application_type != "rag":
         return False
@@ -401,15 +407,17 @@ def is_doc_001_review_r1_allowed(
         return False
     if policy_bundle_version is not None:
         return False
-    for candidate in (corpus_id, corpus_version, trace_corpus_version, policy_kb_version):
-        if isinstance(candidate, str):
-            lowered = candidate.lower()
-            if any(marker in lowered for marker in PROCUREMENT_POLICY_KB_MARKERS):
-                return False
-            if (
-                candidate in RAG_CORPORA_ALLOWING_DOC_001_REVIEW_R1
-                and candidate != source_snapshot_id
-            ):
+    if corpus_id is not None:
+        if not isinstance(corpus_id, str):
+            return False
+        lowered_cid = corpus_id.lower()
+        if any(marker in lowered_cid for marker in PROCUREMENT_POLICY_KB_MARKERS):
+            return False
+        if corpus_id in RAG_CORPORA_ALLOWING_DOC_001_REVIEW_R1 and corpus_id != source_snapshot_id:
+            return False
+    for version_field in (corpus_version, trace_corpus_version, policy_kb_version):
+        if version_field is not None:
+            if not isinstance(version_field, str) or version_field != source_snapshot_id:
                 return False
     return True
 
@@ -3354,34 +3362,28 @@ class SpecValidator:
         )
         wt_versions_raw = wt.get("versions")
         wt_versions: dict[str, Any] = wt_versions_raw if isinstance(wt_versions_raw, dict) else {}
-        doc_001_r1_allowed = is_doc_001_review_r1_allowed(
-            application_type=(
-                wt.get("application_type") if isinstance(wt.get("application_type"), str) else None
-            ),
-            source_snapshot_id=effective_snapshot_id,
-            corpus_id=(
-                scope_dict.get("corpus_id")
-                if isinstance(scope_dict, dict) and isinstance(scope_dict.get("corpus_id"), str)
-                else None
-            ),
-            corpus_version=(
-                scope_dict.get("corpus_version")
-                if isinstance(scope_dict, dict)
-                and isinstance(scope_dict.get("corpus_version"), str)
-                else None
-            ),
-            trace_corpus_version=(
-                wt_versions.get("corpus_version")
-                if isinstance(wt_versions.get("corpus_version"), str)
-                else None
-            ),
-            policy_kb_version=(
-                wt_versions.get("policy_kb_version")
-                if isinstance(wt_versions.get("policy_kb_version"), str)
-                else None
-            ),
-            policy_bundle_version=wt_versions.get("policy_bundle_version"),
-            has_doc_001_review_r2_conflict=has_doc_001_r2_conflict,
+        scope_corpus_version = (
+            scope_dict.get("corpus_version") if isinstance(scope_dict, dict) else None
+        )
+        trace_corpus_version = wt_versions.get("corpus_version")
+        raw_policy_kb_version = wt_versions.get("policy_kb_version")
+        doc_001_r1_allowed = (
+            isinstance(scope_corpus_version, str)
+            and isinstance(trace_corpus_version, str)
+            and is_doc_001_review_r1_allowed(
+                application_type=(
+                    wt.get("application_type")
+                    if isinstance(wt.get("application_type"), str)
+                    else None
+                ),
+                source_snapshot_id=effective_snapshot_id,
+                corpus_id=(scope_dict.get("corpus_id") if isinstance(scope_dict, dict) else None),
+                corpus_version=scope_corpus_version,
+                trace_corpus_version=trace_corpus_version,
+                policy_kb_version=raw_policy_kb_version,
+                policy_bundle_version=wt_versions.get("policy_bundle_version"),
+                has_doc_001_review_r2_conflict=has_doc_001_r2_conflict,
+            )
         )
         if not doc_001_r1_allowed:
             for pdoc in pinned_docs_list:

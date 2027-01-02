@@ -1850,3 +1850,144 @@ def test_rag_pipeline_trace_adapter_bm25_fault_abstention_key_and_cosine_preserv
     for fn in _both_validators():
         res = fn(copy.deepcopy(pgv_env))
         assert res.passed is True, res.failures
+
+
+def test_w44_rv01_conflicting_corpus_version_provenance_rejected() -> None:
+    """W44-RV01: Reject unknown/mismatched corpus_version or policy_kb_version with doc-001@review-r1."""
+    # Exact Nour W44-RV01 reproduction: s01 snapshot paired with corpus-review-s03 versions
+    env_nour = _make_rag_doc001_r1_trace(
+        snapshot_id="corpus-review-s01",
+        corpus_version="corpus-review-s01",
+        policy_kb_version="corpus-review-s01",
+    )
+    env_nour["versions"]["corpus_version"] = "corpus-review-s03"
+    env_nour["versions"]["policy_kb_version"] = "corpus-review-s03"
+    env_nour["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+        "corpus_version"
+    ] = "corpus-review-s03"
+    env_nour["events"][0]["attributes"]["filter_provenance"]["effective_trusted_filters"][
+        "corpus_version"
+    ] = "corpus-review-s03"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_nour))
+        assert res.passed is False, "W44-RV01 reproduction must fail closed"
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    # Paired positive controls: valid s01 and s02 (both matching policy_kb_version and policy_kb_version=None)
+    for snap in ("corpus-review-s01", "corpus-review-s02"):
+        for pk_ver in (snap, None):
+            env_valid = _make_rag_doc001_r1_trace(
+                snapshot_id=snap,
+                corpus_version=snap,
+                policy_kb_version=snap,
+            )
+            env_valid["versions"]["policy_kb_version"] = pk_ver
+            for fn in _both_validators():
+                res = fn(copy.deepcopy(env_valid))
+                assert res.passed is True, (
+                    f"Valid {snap} (policy_kb_version={pk_ver}) failed: {res.failures}"
+                )
+
+    # Mismatch each version field on its own (authorized scope corpus_version, trace corpus_version, policy_kb_version)
+    env_scope_cv = _make_rag_doc001_r1_trace(snapshot_id="corpus-review-s01")
+    env_scope_cv["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+        "corpus_version"
+    ] = "corpus-review-s03"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_scope_cv))
+        assert res.passed is False
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    env_trace_cv = _make_rag_doc001_r1_trace(snapshot_id="corpus-review-s01")
+    env_trace_cv["versions"]["corpus_version"] = "corpus-review-s03"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_trace_cv))
+        assert res.passed is False
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    env_pk_only = _make_rag_doc001_r1_trace(snapshot_id="corpus-review-s01")
+    env_pk_only["versions"]["policy_kb_version"] = "corpus-review-s03"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_pk_only))
+        assert res.passed is False
+        assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    # Unknown non-snapshot version (e.g. generic corp_v1) paired with s01/s02 fails closed
+    for snap in ("corpus-review-s01", "corpus-review-s02"):
+        env_generic = _make_rag_doc001_r1_trace(snapshot_id=snap)
+        env_generic["versions"]["corpus_version"] = "corp_v1"
+        env_generic["versions"]["policy_kb_version"] = "corp_v1"
+        env_generic["events"][0]["attributes"]["filter_provenance"]["authorized_corpus_scope"][
+            "corpus_version"
+        ] = "corp_v1"
+        env_generic["events"][0]["attributes"]["filter_provenance"]["effective_trusted_filters"][
+            "corpus_version"
+        ] = "corp_v1"
+        for fn in _both_validators():
+            res = fn(copy.deepcopy(env_generic))
+            assert res.passed is False
+            assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    # Cross-pairing s01 <-> s02 in both directions fails closed
+    for snap, other in (
+        ("corpus-review-s01", "corpus-review-s02"),
+        ("corpus-review-s02", "corpus-review-s01"),
+    ):
+        env_cross = _make_rag_doc001_r1_trace(snapshot_id=snap)
+        env_cross["versions"]["policy_kb_version"] = other
+        for fn in _both_validators():
+            res = fn(copy.deepcopy(env_cross))
+            assert res.passed is False
+            assert "ERR_RETRIEVAL_FILTER_PROVENANCE_INVALID" in res.failure_codes
+
+    # SDK builders fail closed on mismatched/unknown corpus_version or policy_kb_version
+    for builder, score in (
+        (RagRuntimeEmitter.build_retrieved_document, 0.9),
+        (RagRuntimeEmitter.build_bm25_retrieved_document, -4.0),
+    ):
+        for bad_cv, bad_pk in (
+            ("corpus-review-s03", None),
+            ("corp_v1", None),
+            ("", None),
+            ("corpus-review-s02", None),
+            ("corpus-review-s01", "corpus-review-s03"),
+            ("corpus-review-s01", "corpus-review-s02"),
+            ("corpus-review-s01", ""),
+        ):
+            with pytest.raises(ValueError, match="review-r1"):
+                builder(
+                    doc_id="doc-001",
+                    chunk_id="doc-001@review-r1:0:45",
+                    doc_version="review-r1",
+                    source_id="src-001",
+                    rank=1,
+                    score=score,
+                    content_snippet="Symbolic approval threshold A requires review.",
+                    included_in_prompt=False,
+                    selection_or_exclusion_reason="EXCLUDED_NOT_SELECTED",
+                    application_type="rag",
+                    source_snapshot_id="corpus-review-s01",
+                    corpus_version=bad_cv,
+                    policy_kb_version=bad_pk,
+                )
+
+        # Positive SDK builder check with matching corpus_version and policy_kb_version (and None)
+        for snap in ("corpus-review-s01", "corpus-review-s02"):
+            for pk in (snap, None):
+                built = builder(
+                    doc_id="doc-001",
+                    chunk_id="doc-001@review-r1:0:45",
+                    doc_version="review-r1",
+                    source_id="src-001",
+                    rank=1,
+                    score=score,
+                    content_snippet="Symbolic approval threshold A requires review.",
+                    included_in_prompt=False,
+                    selection_or_exclusion_reason="EXCLUDED_NOT_SELECTED",
+                    application_type="rag",
+                    source_snapshot_id=snap,
+                    corpus_version=snap,
+                    policy_kb_version=pk,
+                )
+                assert built["doc_id"] == "doc-001"
+                assert built["doc_version"] == "review-r1"
