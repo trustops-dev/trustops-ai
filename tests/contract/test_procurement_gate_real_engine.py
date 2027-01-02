@@ -332,7 +332,7 @@ def run_application(
     rule_version: str | None = None,
 ) -> tuple[Any, Any, dict[str, Any]]:
     """The application's own approved scenario, with the engine as its gate."""
-    request = offline._purchase_request("Laptops", 4, "6000.00", "USD", "SUP-088")
+    request = offline._purchase_request("Laptops", 4, "6000.00", "USD", "SUP-088", "Team laptops")
     tools = offline._tools_for(request, "approved")
     answers: list[dict[str, Any]] = []
     policy_set = configuration(enabled=enabled)
