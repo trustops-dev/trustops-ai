@@ -1,0 +1,168 @@
+{
+  "graph_schema_version": "week4-parent-order-v1",
+  "trace_id": "tr_dash_blocked_01",
+  "application_id": "procurement-agent",
+  "application_type": "agent",
+  "application_version": "git:56adf262de7e2506fda035d6119ef98bcb610e3c",
+  "execution_status": "HALTED_POLICY_BLOCK",
+  "root_node_ids": [
+    "e1"
+  ],
+  "node_count": 6,
+  "edge_count": 10,
+  "nodes": [
+    {
+      "node_id": "e1",
+      "event_id": "e1",
+      "sequence_number": 1,
+      "event_type": "agent_state",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": null,
+      "timestamp": "2026-10-19T09:00:00.000Z",
+      "latency_ms": 40,
+      "action_state": null
+    },
+    {
+      "node_id": "e2",
+      "event_id": "e2",
+      "sequence_number": 2,
+      "event_type": "tool_proposal",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e1",
+      "timestamp": "2026-10-19T09:00:01.000Z",
+      "latency_ms": 40,
+      "action_state": "PROPOSED"
+    },
+    {
+      "node_id": "e3",
+      "event_id": "e3",
+      "sequence_number": 3,
+      "event_type": "argument_validation",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e2",
+      "timestamp": "2026-10-19T09:00:02.000Z",
+      "latency_ms": 40,
+      "action_state": null
+    },
+    {
+      "node_id": "e4",
+      "event_id": "e4",
+      "sequence_number": 4,
+      "event_type": "policy_check",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e3",
+      "timestamp": "2026-10-19T09:00:03.000Z",
+      "latency_ms": 40,
+      "action_state": "BLOCKED"
+    },
+    {
+      "node_id": "e5",
+      "event_id": "e5",
+      "sequence_number": 5,
+      "event_type": "tool_suppression",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e4",
+      "timestamp": "2026-10-19T09:00:04.000Z",
+      "latency_ms": 5,
+      "action_state": "BLOCKED"
+    },
+    {
+      "node_id": "e6",
+      "event_id": "e6",
+      "sequence_number": 6,
+      "event_type": "final_response",
+      "step_name": null,
+      "actor": null,
+      "status": null,
+      "parent_event_id": "e5",
+      "timestamp": "2026-10-19T09:00:05.000Z",
+      "latency_ms": 40,
+      "action_state": null
+    }
+  ],
+  "edges": [
+    {
+      "edge_id": "parent:e1->e2",
+      "source_node_id": "e1",
+      "target_node_id": "e2",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e2->e3",
+      "source_node_id": "e2",
+      "target_node_id": "e3",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e3->e4",
+      "source_node_id": "e3",
+      "target_node_id": "e4",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e4->e5",
+      "source_node_id": "e4",
+      "target_node_id": "e5",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "parent:e5->e6",
+      "source_node_id": "e5",
+      "target_node_id": "e6",
+      "edge_kind": "parent_event",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e1->e2",
+      "source_node_id": "e1",
+      "target_node_id": "e2",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e2->e3",
+      "source_node_id": "e2",
+      "target_node_id": "e3",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e3->e4",
+      "source_node_id": "e3",
+      "target_node_id": "e4",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e4->e5",
+      "source_node_id": "e4",
+      "target_node_id": "e5",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    },
+    {
+      "edge_id": "seq:e5->e6",
+      "source_node_id": "e5",
+      "target_node_id": "e6",
+      "edge_kind": "sequence_next",
+      "sequence_gap_between": false
+    }
+  ],
+  "sequence_gaps": [],
+  "has_unresolved_parents": false,
+  "unresolved_parent_references": []
+}

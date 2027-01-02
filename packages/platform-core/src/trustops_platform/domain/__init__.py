@@ -22,18 +22,45 @@ from .trace_aggregate import (
     TraceRecord,
     TraceSummary,
 )
+from .trace_completeness import (
+    BatchCompletenessReport,
+    EvidenceCompleteness,
+    MissingEventEntry,
+    TraceCompletenessReport,
+    measure_batch_completeness,
+    measure_trace_completeness,
+)
+from .trace_graph import (
+    GRAPH_SCHEMA_VERSION,
+    ActionState,
+    EdgeKind,
+    ParentOrderGraph,
+    ParentOrderGraphEdge,
+    ParentOrderGraphNode,
+    build_parent_order_graph,
+)
 
 __all__ = [
+    "ActionState",
     "ApplicationAlreadyExistsError",
     "ApplicationNotFoundError",
     "ApplicationRecord",
+    "BatchCompletenessReport",
     "ClaimConsumptionError",
     "ConflictingTraceReplayError",
+    "EdgeKind",
+    "EvidenceCompleteness",
     "FAILURE_CLASSES_ENUM",
+    "GRAPH_SCHEMA_VERSION",
     "IngestionOutcome",
     "InvalidFilterError",
+    "MissingEventEntry",
+    "ParentOrderGraph",
+    "ParentOrderGraphEdge",
+    "ParentOrderGraphNode",
     "QuarantinedTraceRecord",
     "StructuralTraceValidationError",
+    "TraceCompletenessReport",
     "TraceEventRecord",
     "TraceNotFoundError",
     "TracePage",
@@ -42,4 +69,7 @@ __all__ = [
     "TraceSummary",
     "VersionRegistryConflictError",
     "VersionRegistryEntry",
+    "build_parent_order_graph",
+    "measure_batch_completeness",
+    "measure_trace_completeness",
 ]

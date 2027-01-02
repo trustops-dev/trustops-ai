@@ -1,0 +1,530 @@
+{
+  "fixture_id": "w4_rc07_max_tokens_truncation_pair_v1",
+  "decision": "Decision 1A: OUTPUT_TRUNCATED_MAX_TOKENS + PARTIAL_OUTPUT_TRUNCATED with request_transport_evidence=null",
+  "positive_trace": {
+    "trace_id": "tr_w4_rc07_max_tokens_pos_01",
+    "schema_version": "1.18.0-draft",
+    "application_id": "enterprise-rag",
+    "application_type": "rag",
+    "ingestion_mode": "LIVE_RUNTIME",
+    "is_partial_walkthrough": false,
+    "environment": "test",
+    "started_at": "2027-01-01T11:27:33.601Z",
+    "completed_at": "2027-01-01T11:27:33.601Z",
+    "total_latency_ms": 0,
+    "execution_status": "FAILED",
+    "last_app_state": null,
+    "last_rag_stage": "ERROR",
+    "versions": {
+      "provider": "gemini",
+      "application_version": "rag_w4_v0.1.0",
+      "configured_model_id": "gemini-3.8-flash",
+      "returned_model_version": "gemini-3.8-flash-001",
+      "model_version": "gemini-3.8-flash",
+      "retriever_version": "sqlite-fts5-bm25-v1",
+      "corpus_version": "corp_w4_v1",
+      "index_version": "corp_w4_v1-fts5-bm25-v1",
+      "embedding_model_version": null,
+      "prompt_version": "rag_prompt_v1",
+      "policy_kb_version": "corp_w4_v1",
+      "policy_bundle_version": null,
+      "tool_schema_version": null,
+      "sdk_version": "0.5.2-week3-stub-contract-test",
+      "effective_config_ref": "cfg_rag_rc07_v1",
+      "config_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "effective_parameters": {
+        "temperature": 0.0,
+        "retriever_top_k": 5
+      }
+    },
+    "metadata_availability": {
+      "token_usage": {
+        "status": "UNAVAILABLE_PROVIDER_OMITTED",
+        "reason": "Provider did not return usage metadata."
+      }
+    },
+    "request": {
+      "request_id": "req_rc07_01",
+      "request_revision": "rev_1",
+      "user_query": "When are receipts due?",
+      "synthetic_data": true,
+      "structured_input": null,
+      "session_metadata": {
+        "actor_id": "emp_01",
+        "actor_role": "Engineer"
+      },
+      "normalization_provenance": {
+        "normalizer_version": "req_norm_v1.0",
+        "normalization_status": "VALID_QUERY_NORMALIZED",
+        "raw_to_normalized_field_links": [
+          {
+            "field_name": "effective_query",
+            "raw_substring": "When are receipts due?",
+            "raw_char_span": {
+              "start": 0,
+              "end": 22
+            },
+            "normalized_value": "When are receipts due?",
+            "derivation_mode": "EXTRACTED_FROM_QUERY_SPAN"
+          }
+        ],
+        "validation_findings": []
+      }
+    },
+    "events": [
+      {
+        "event_id": "evt_d7b106ef2c24",
+        "trace_id": "tr_w4_rc07_max_tokens_pos_01",
+        "sequence_number": 1,
+        "timestamp": "2027-01-01T11:27:33.601Z",
+        "event_type": "retrieval",
+        "step_name": "retrieve_evidence",
+        "actor": "rag_retriever",
+        "parent_event_id": null,
+        "span_id": "sp_96ca93bd282e4b8c",
+        "parent_span_id": null,
+        "latency_ms": null,
+        "status": "OK",
+        "attributes": {
+          "retrieval_id": "ret_rc07_1",
+          "query_text": "When are receipts due?",
+          "effective_query": "When are receipts due?",
+          "retriever_type": "sqlite_fts5_bm25",
+          "source_snapshot_id": "snap_w4_v1",
+          "top_k_requested": 5,
+          "returned_count": 1,
+          "execution_status": "COMPLETED",
+          "retrieved_documents": [
+            {
+              "doc_id": "doc-rc07",
+              "chunk_id": "doc-rc07@v1:0:32",
+              "doc_version": "v1",
+              "source_id": "src-1",
+              "rank": 1,
+              "score": -2.75,
+              "content_snippet": "Submit receipts within ten days.",
+              "content_hash": "sha256:6e7d3ef8f6bdab3672881aec416841de23af8073d9bf75bd1b873c5650ae0434",
+              "included_in_prompt": true,
+              "selection_or_exclusion_reason": "SELECTED_SUPPORTING_EVIDENCE",
+              "source_metadata": {},
+              "prompt_context_order": 1,
+              "canonical_chunk_slice": "Submit receipts within ten days.",
+              "canonical_chunk_char_span": {
+                "start": 0,
+                "end": 32
+              },
+              "formatting_prefix_applied": "1. [Doc: src-1 v1] ",
+              "exact_selected_text": "1. [Doc: src-1 v1] Submit receipts within ten days."
+            }
+          ],
+          "retrieval_fault_details": null,
+          "score_semantics": {
+            "metric_type": "SQLITE_FTS5_BM25",
+            "score_direction": "LOWER_IS_MORE_RELEVANT",
+            "score_availability": "AVAILABLE",
+            "tie_break_rule": "score ASC, chunk_id COLLATE BINARY"
+          },
+          "filter_provenance": {
+            "filter_resolution_status": "EXPLICIT_NO_FILTER_ALL_ELIGIBLE",
+            "requested_model_filters": null,
+            "effective_trusted_filters": {
+              "corpus_partition": "enterprise_rag_kb",
+              "doc_status": "ACTIVE",
+              "corpus_version": "corp_w4_v1",
+              "metadata_predicates": {}
+            },
+            "authorized_corpus_scope": {
+              "corpus_id": "enterprise_rag_kb",
+              "corpus_version": "corp_w4_v1",
+              "source_snapshot_id": "snap_w4_v1",
+              "eligible_candidate_pool_size": 7
+            },
+            "eligibility_decision": {
+              "status": "ELIGIBLE_SCOPE_VERIFIED",
+              "ineligible_candidates_excluded_count": 0,
+              "decision_basis": "Active eligible chunks searched."
+            },
+            "retrieval_config_ref": "ret_cfg_bm25_v1"
+          },
+          "evidence_sufficiency": {
+            "sufficiency_status": "SUFFICIENT_EVIDENCE",
+            "configured_score_cutoff": null,
+            "required_query_facets": [
+              "receipt_deadline"
+            ],
+            "supported_facets": [
+              "receipt_deadline"
+            ],
+            "missing_or_unsupported_facets": [],
+            "unresolved_conflicts": [],
+            "selected_document_count": 1,
+            "sufficiency_rationale": "Single matching receipt rule.",
+            "selector_id": "qualitative_facet_selector_v1",
+            "selector_version": "sel_v1.0",
+            "selected_chunk_ids": [
+              "doc-rc07@v1:0:32"
+            ],
+            "rejected_chunk_ids": []
+          }
+        }
+      },
+      {
+        "event_id": "evt_e7364f4ddac9",
+        "trace_id": "tr_w4_rc07_max_tokens_pos_01",
+        "sequence_number": 2,
+        "timestamp": "2027-01-01T11:27:33.601Z",
+        "event_type": "model_call",
+        "step_name": "rag_answer_generation",
+        "actor": "llm_gateway",
+        "parent_event_id": "evt_d7b106ef2c24",
+        "span_id": "sp_248eae7da25f4908",
+        "parent_span_id": null,
+        "latency_ms": null,
+        "status": "ERROR",
+        "attributes": {
+          "model_call_id": "mc_rag_rc07_1",
+          "step_purpose": "rag_answer_generation",
+          "provider": "gemini",
+          "model_id": "gemini-3.8-flash",
+          "prompt_template_id": "rag_prompt_v1",
+          "selected_context_ref": {
+            "retrieval_id": "ret_rc07_1",
+            "selected_chunk_ids": [
+              "doc-rc07@v1:0:32"
+            ],
+            "context_formatting_rule": "VERBATIM_CONCAT",
+            "rendered_context_block": "1. [Doc: src-1 v1] Submit receipts within ten days."
+          },
+          "rendered_prompt_or_messages": [
+            {
+              "role": "system",
+              "content": "Answer from context."
+            },
+            {
+              "role": "user",
+              "content": "Context:\n1. [Doc: src-1 v1] Submit receipts within ten days.\nQ: When are receipts due?"
+            }
+          ],
+          "output_text": "Submit receipts within ten",
+          "token_usage": null,
+          "returned_model_version": "gemini-3.8-flash-001",
+          "effective_config_ref": "cfg_rag_rc07_v1",
+          "operation_profile_id": "rag_grounded_answer_v1",
+          "generation_parameters": {
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "max_output_tokens": 512,
+            "structured_output_schema": "RagGroundedAnswer_v1"
+          },
+          "execution_status": "PROVIDER_OR_SDK_ERROR",
+          "refusal_reason": null,
+          "provider_fault_details": {
+            "fault_stage": "RESPONSE_STREAM_OR_PARSE",
+            "provider": "gemini",
+            "error_category": "OUTPUT_TRUNCATED_MAX_TOKENS",
+            "error_code": "ERR_OUTPUT_TRUNCATED_MAX_TOKENS",
+            "http_status": 200,
+            "grpc_status_code": null,
+            "retryable": false,
+            "outcome_certainty": "PARTIAL_OUTPUT_TRUNCATED",
+            "sanitized_diagnostic_summary": "Model generation reached configured max_output_tokens with partial output and no transport interruption.",
+            "request_transport_evidence": null
+          }
+        }
+      },
+      {
+        "event_id": "evt_466aa86bbf47",
+        "trace_id": "tr_w4_rc07_max_tokens_pos_01",
+        "sequence_number": 3,
+        "timestamp": "2027-01-01T11:27:33.601Z",
+        "event_type": "final_response",
+        "step_name": "final_response",
+        "actor": "rag_assistant",
+        "parent_event_id": "evt_e7364f4ddac9",
+        "span_id": "sp_73fa7478ea4244fd",
+        "parent_span_id": null,
+        "latency_ms": null,
+        "status": "ERROR",
+        "attributes": {
+          "generating_model_call_id": "mc_rag_rc07_1",
+          "response_mode": "ERROR",
+          "delivered_response_text": "Generation stopped at token limit before completing a grounded answer.",
+          "raw_model_candidate_text": "Submit receipts within ten",
+          "is_abstention": false,
+          "abstention_details": null,
+          "visible_citations": [],
+          "claim_to_source_spans": [],
+          "runtime_modification_status": "UNCHANGED",
+          "runtime_correction_or_suppression_reason": null
+        }
+      }
+    ],
+    "execution_budget_telemetry": {
+      "step_count": 3,
+      "dispatch_claim_ledger": []
+    }
+  },
+  "negative_trace": {
+    "trace_id": "tr_w4_rc07_max_tokens_neg_01",
+    "schema_version": "1.18.0-draft",
+    "application_id": "enterprise-rag",
+    "application_type": "rag",
+    "ingestion_mode": "LIVE_RUNTIME",
+    "is_partial_walkthrough": false,
+    "environment": "test",
+    "started_at": "2027-01-01T11:27:33.601Z",
+    "completed_at": "2027-01-01T11:27:33.601Z",
+    "total_latency_ms": 0,
+    "execution_status": "FAILED",
+    "last_app_state": null,
+    "last_rag_stage": "ERROR",
+    "versions": {
+      "provider": "gemini",
+      "application_version": "rag_w4_v0.1.0",
+      "configured_model_id": "gemini-3.8-flash",
+      "returned_model_version": "gemini-3.8-flash-001",
+      "model_version": "gemini-3.8-flash",
+      "retriever_version": "sqlite-fts5-bm25-v1",
+      "corpus_version": "corp_w4_v1",
+      "index_version": "corp_w4_v1-fts5-bm25-v1",
+      "embedding_model_version": null,
+      "prompt_version": "rag_prompt_v1",
+      "policy_kb_version": "corp_w4_v1",
+      "policy_bundle_version": null,
+      "tool_schema_version": null,
+      "sdk_version": "0.5.2-week3-stub-contract-test",
+      "effective_config_ref": "cfg_rag_rc07_v1",
+      "config_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "effective_parameters": {
+        "temperature": 0.0,
+        "retriever_top_k": 5
+      }
+    },
+    "metadata_availability": {
+      "token_usage": {
+        "status": "UNAVAILABLE_PROVIDER_OMITTED",
+        "reason": "Provider did not return usage metadata."
+      }
+    },
+    "request": {
+      "request_id": "req_rc07_01",
+      "request_revision": "rev_1",
+      "user_query": "When are receipts due?",
+      "synthetic_data": true,
+      "structured_input": null,
+      "session_metadata": {
+        "actor_id": "emp_01",
+        "actor_role": "Engineer"
+      },
+      "normalization_provenance": {
+        "normalizer_version": "req_norm_v1.0",
+        "normalization_status": "VALID_QUERY_NORMALIZED",
+        "raw_to_normalized_field_links": [
+          {
+            "field_name": "effective_query",
+            "raw_substring": "When are receipts due?",
+            "raw_char_span": {
+              "start": 0,
+              "end": 22
+            },
+            "normalized_value": "When are receipts due?",
+            "derivation_mode": "EXTRACTED_FROM_QUERY_SPAN"
+          }
+        ],
+        "validation_findings": []
+      }
+    },
+    "events": [
+      {
+        "event_id": "evt_d7b106ef2c24",
+        "trace_id": "tr_w4_rc07_max_tokens_neg_01",
+        "sequence_number": 1,
+        "timestamp": "2027-01-01T11:27:33.601Z",
+        "event_type": "retrieval",
+        "step_name": "retrieve_evidence",
+        "actor": "rag_retriever",
+        "parent_event_id": null,
+        "span_id": "sp_96ca93bd282e4b8c",
+        "parent_span_id": null,
+        "latency_ms": null,
+        "status": "OK",
+        "attributes": {
+          "retrieval_id": "ret_rc07_1",
+          "query_text": "When are receipts due?",
+          "effective_query": "When are receipts due?",
+          "retriever_type": "sqlite_fts5_bm25",
+          "source_snapshot_id": "snap_w4_v1",
+          "top_k_requested": 5,
+          "returned_count": 1,
+          "execution_status": "COMPLETED",
+          "retrieved_documents": [
+            {
+              "doc_id": "doc-rc07",
+              "chunk_id": "doc-rc07@v1:0:32",
+              "doc_version": "v1",
+              "source_id": "src-1",
+              "rank": 1,
+              "score": -2.75,
+              "content_snippet": "Submit receipts within ten days.",
+              "content_hash": "sha256:6e7d3ef8f6bdab3672881aec416841de23af8073d9bf75bd1b873c5650ae0434",
+              "included_in_prompt": true,
+              "selection_or_exclusion_reason": "SELECTED_SUPPORTING_EVIDENCE",
+              "source_metadata": {},
+              "prompt_context_order": 1,
+              "canonical_chunk_slice": "Submit receipts within ten days.",
+              "canonical_chunk_char_span": {
+                "start": 0,
+                "end": 32
+              },
+              "formatting_prefix_applied": "1. [Doc: src-1 v1] ",
+              "exact_selected_text": "1. [Doc: src-1 v1] Submit receipts within ten days."
+            }
+          ],
+          "retrieval_fault_details": null,
+          "score_semantics": {
+            "metric_type": "SQLITE_FTS5_BM25",
+            "score_direction": "LOWER_IS_MORE_RELEVANT",
+            "score_availability": "AVAILABLE",
+            "tie_break_rule": "score ASC, chunk_id COLLATE BINARY"
+          },
+          "filter_provenance": {
+            "filter_resolution_status": "EXPLICIT_NO_FILTER_ALL_ELIGIBLE",
+            "requested_model_filters": null,
+            "effective_trusted_filters": {
+              "corpus_partition": "enterprise_rag_kb",
+              "doc_status": "ACTIVE",
+              "corpus_version": "corp_w4_v1",
+              "metadata_predicates": {}
+            },
+            "authorized_corpus_scope": {
+              "corpus_id": "enterprise_rag_kb",
+              "corpus_version": "corp_w4_v1",
+              "source_snapshot_id": "snap_w4_v1",
+              "eligible_candidate_pool_size": 7
+            },
+            "eligibility_decision": {
+              "status": "ELIGIBLE_SCOPE_VERIFIED",
+              "ineligible_candidates_excluded_count": 0,
+              "decision_basis": "Active eligible chunks searched."
+            },
+            "retrieval_config_ref": "ret_cfg_bm25_v1"
+          },
+          "evidence_sufficiency": {
+            "sufficiency_status": "SUFFICIENT_EVIDENCE",
+            "configured_score_cutoff": null,
+            "required_query_facets": [
+              "receipt_deadline"
+            ],
+            "supported_facets": [
+              "receipt_deadline"
+            ],
+            "missing_or_unsupported_facets": [],
+            "unresolved_conflicts": [],
+            "selected_document_count": 1,
+            "sufficiency_rationale": "Single matching receipt rule.",
+            "selector_id": "qualitative_facet_selector_v1",
+            "selector_version": "sel_v1.0",
+            "selected_chunk_ids": [
+              "doc-rc07@v1:0:32"
+            ],
+            "rejected_chunk_ids": []
+          }
+        }
+      },
+      {
+        "event_id": "evt_e7364f4ddac9",
+        "trace_id": "tr_w4_rc07_max_tokens_neg_01",
+        "sequence_number": 2,
+        "timestamp": "2027-01-01T11:27:33.601Z",
+        "event_type": "model_call",
+        "step_name": "rag_answer_generation",
+        "actor": "llm_gateway",
+        "parent_event_id": "evt_d7b106ef2c24",
+        "span_id": "sp_248eae7da25f4908",
+        "parent_span_id": null,
+        "latency_ms": null,
+        "status": "ERROR",
+        "attributes": {
+          "model_call_id": "mc_rag_rc07_1",
+          "step_purpose": "rag_answer_generation",
+          "provider": "gemini",
+          "model_id": "gemini-3.8-flash",
+          "prompt_template_id": "rag_prompt_v1",
+          "selected_context_ref": {
+            "retrieval_id": "ret_rc07_1",
+            "selected_chunk_ids": [
+              "doc-rc07@v1:0:32"
+            ],
+            "context_formatting_rule": "VERBATIM_CONCAT",
+            "rendered_context_block": "1. [Doc: src-1 v1] Submit receipts within ten days."
+          },
+          "rendered_prompt_or_messages": [
+            {
+              "role": "system",
+              "content": "Answer from context."
+            },
+            {
+              "role": "user",
+              "content": "Context:\n1. [Doc: src-1 v1] Submit receipts within ten days.\nQ: When are receipts due?"
+            }
+          ],
+          "output_text": "Submit receipts within ten",
+          "token_usage": null,
+          "returned_model_version": "gemini-3.8-flash-001",
+          "effective_config_ref": "cfg_rag_rc07_v1",
+          "operation_profile_id": "rag_grounded_answer_v1",
+          "generation_parameters": {
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "max_output_tokens": 512,
+            "structured_output_schema": "RagGroundedAnswer_v1"
+          },
+          "execution_status": "PROVIDER_OR_SDK_ERROR",
+          "refusal_reason": null,
+          "provider_fault_details": {
+            "fault_stage": "RESPONSE_STREAM_OR_PARSE",
+            "provider": "gemini",
+            "error_category": "OUTPUT_TRUNCATED_MAX_TOKENS",
+            "error_code": "ERR_OUTPUT_TRUNCATED_MAX_TOKENS",
+            "http_status": 200,
+            "grpc_status_code": null,
+            "retryable": false,
+            "outcome_certainty": "PARTIAL_STREAM_DISCARDED",
+            "sanitized_diagnostic_summary": "Model generation reached configured max_output_tokens with partial output and no transport interruption.",
+            "request_transport_evidence": null
+          }
+        }
+      },
+      {
+        "event_id": "evt_466aa86bbf47",
+        "trace_id": "tr_w4_rc07_max_tokens_neg_01",
+        "sequence_number": 3,
+        "timestamp": "2027-01-01T11:27:33.601Z",
+        "event_type": "final_response",
+        "step_name": "final_response",
+        "actor": "rag_assistant",
+        "parent_event_id": "evt_e7364f4ddac9",
+        "span_id": "sp_73fa7478ea4244fd",
+        "parent_span_id": null,
+        "latency_ms": null,
+        "status": "ERROR",
+        "attributes": {
+          "generating_model_call_id": "mc_rag_rc07_1",
+          "response_mode": "ERROR",
+          "delivered_response_text": "Generation stopped at token limit before completing a grounded answer.",
+          "raw_model_candidate_text": "Submit receipts within ten",
+          "is_abstention": false,
+          "abstention_details": null,
+          "visible_citations": [],
+          "claim_to_source_spans": [],
+          "runtime_modification_status": "UNCHANGED",
+          "runtime_correction_or_suppression_reason": null
+        }
+      }
+    ],
+    "execution_budget_telemetry": {
+      "step_count": 3,
+      "dispatch_claim_ledger": []
+    }
+  }
+}
