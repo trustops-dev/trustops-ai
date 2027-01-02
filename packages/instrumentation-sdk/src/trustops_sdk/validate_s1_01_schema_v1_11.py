@@ -6834,8 +6834,9 @@ class SpecValidator:
                             f"{tid}.{eid}: raw_model_candidate_text must match observed generating model_call.output_text (no delivered-text fallback or fabrication)",
                         )
 
-        # RC-07: Technical generation failures (malformed, truncated, empty-envelope, timeout)
-        # remain ERROR outcomes with canonical failure statuses.
+        # RC-07 & Ahmed 2027-01-01 disposition: Technical generation failures (malformed,
+        # truncated, empty-envelope, timeout) remain ERROR outcomes and must not masquerade
+        # as intentional safety refusal or abstention.
         if gen_mc is not None:
             gen_exec = gen_mc["attributes"].get("execution_status")
             if gen_exec in {"PROVIDER_OR_SDK_ERROR", "TIMEOUT_OUTCOME_UNKNOWN"}:
@@ -6851,7 +6852,13 @@ class SpecValidator:
                     else {"FAILED", "RUNTIME_ERROR"}
                 )
                 gen_err_ok = (
-                    resp_mode not in {"ANSWER", "ACTION_CONFIRMATION"}
+                    resp_mode
+                    not in {
+                        "ANSWER",
+                        "ACTION_CONFIRMATION",
+                        "REFUSAL_OR_BLOCK_NOTICE",
+                        "ABSTENTION",
+                    }
                     and is_abs is False
                     and trace_status in allowed_trace_err
                     and rag_stage_ok
@@ -6862,6 +6869,26 @@ class SpecValidator:
                         False,
                         "ERR_GENERATION_FAILURE_MISLABELED",
                         f"{tid}.{eid}: generation failure ({gen_exec}) must retain ERROR outcome and canonical failure status (got response_mode={resp_mode!r}, is_abstention={is_abs!r}, trace_status={trace_status!r}, last_rag_stage={wt.get('last_rag_stage')!r})",
+                    )
+            elif gen_exec == "REFUSED" and wt.get("application_type") == "rag":
+                ref_reason_code = (
+                    abs_det.get("abstention_reason_code") if isinstance(abs_det, dict) else None
+                )
+                rag_refusal_ok = (
+                    attrs.get("response_mode") == "REFUSAL_OR_BLOCK_NOTICE"
+                    and attrs.get("is_abstention") is True
+                    and wt.get("execution_status") == "ABSTAINED"
+                    and wt.get("last_rag_stage") == "ABSTENTION"
+                    and isinstance(ref_reason_code, str)
+                    and bool(ref_reason_code.strip())
+                    and ref_reason_code != "TECHNICAL_RETRIEVAL_OR_PROVIDER_FAULT"
+                )
+                if not rag_refusal_ok:
+                    self.check(
+                        cat4,
+                        False,
+                        "ERR_MODEL_REFUSAL_INCONSISTENT",
+                        f"{tid}.{eid}: RAG REFUSED model_call must map to REFUSAL_OR_BLOCK_NOTICE / ABSTAINED with non-technical abstention_reason_code (got response_mode={attrs.get('response_mode')!r}, is_abstention={attrs.get('is_abstention')!r}, trace_status={wt.get('execution_status')!r}, last_rag_stage={wt.get('last_rag_stage')!r}, abstention_reason_code={ref_reason_code!r})",
                     )
         prompt_str = (
             json.dumps(

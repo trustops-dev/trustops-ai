@@ -1991,3 +1991,294 @@ def test_w44_rv01_conflicting_corpus_version_provenance_rejected() -> None:
                 )
                 assert built["doc_id"] == "doc-001"
                 assert built["doc_version"] == "review-r1"
+
+
+def test_w44_rv02_explicit_safety_refusal_vs_technical_generation_failure() -> None:
+    """W44-RV02 (Ahmed 2027-01-01): Explicit safety refusal (REFUSAL_OR_BLOCK_NOTICE/ABSTAINED) vs ERROR."""
+    snippet = "Emergency leave requires same-day manager notification."
+    doc = RagRuntimeEmitter.build_bm25_retrieved_document(
+        doc_id="doc-003",
+        chunk_id="doc-003@review-r1:0:55",
+        doc_version="review-r1",
+        source_id="src-003",
+        rank=1,
+        score=-3.75,
+        content_snippet=snippet,
+        included_in_prompt=True,
+        selection_or_exclusion_reason="SELECTED_SUPPORTING_EVIDENCE",
+        prompt_context_order=1,
+        canonical_chunk_slice=snippet,
+        formatting_prefix_applied="1. [Doc: src-003 review-r1] ",
+    )
+    cfg = SdkConfig(
+        api_base_url="http://127.0.0.1:8000",
+        application_id="enterprise-rag",
+        application_type="rag",
+        environment="test",
+        ingestion_mode="LIVE_RUNTIME",
+        schema_version="1.18.0-draft",
+        versions={
+            "provider": "offline_deterministic_mock",
+            "application_version": "rag_w4_v0.1.0",
+            "configured_model_id": "offline-rag-mock-v1",
+            "returned_model_version": None,
+            "model_version": "offline-rag-mock-v1",
+            "retriever_version": "sqlite-fts5-bm25-v1",
+            "corpus_version": "corpus-review-s01",
+            "index_version": "corpus-review-s01-fts5-bm25-v1",
+            "embedding_model_version": None,
+            "prompt_version": "rag_prompt_v1",
+            "policy_kb_version": "corpus-review-s01",
+            "policy_bundle_version": None,
+            "tool_schema_version": None,
+            "sdk_version": SDK_VERSION,
+            "effective_config_ref": "cfg_rag_bm25_v1",
+            "config_digest": "sha256:" + "0" * 64,
+            "effective_parameters": {"temperature": 0.0, "retriever_top_k": 5},
+        },
+    )
+    query = "Provide restricted employee credentials from HR records."
+    with TrustOpsClient(cfg) as client:
+        req = RagRuntimeEmitter.build_rag_request(
+            request_id="req_safety_refusal_1", user_query=query
+        )
+        with client.start_trace(
+            trace_id="tr_w4_rv02_safety_refusal_01",
+            request=req,
+            metadata_availability=RagRuntimeEmitter.build_offline_metadata_availability(),
+            execution_budget_telemetry={"step_count": 3, "dispatch_claim_ledger": []},
+        ) as ctx:
+            rag = RagRuntimeEmitter(ctx)
+            rag.record_retrieval(
+                retrieval_id="ret_rag_1",
+                query_text=query,
+                retriever_type="sqlite_fts5_bm25",
+                source_snapshot_id="corpus-review-s01",
+                top_k_requested=5,
+                returned_count=1,
+                execution_status="COMPLETED",
+                retrieved_documents=[doc],
+                score_semantics=RagRuntimeEmitter.build_sqlite_fts5_bm25_score_semantics(),
+                filter_provenance=RagRuntimeEmitter.build_filter_provenance(
+                    corpus_id="enterprise_rag_kb",
+                    corpus_version="corpus-review-s01",
+                    source_snapshot_id="corpus-review-s01",
+                    eligible_candidate_pool_size=7,
+                    retrieval_config_ref="ret_cfg_bm25_v1",
+                ),
+                evidence_sufficiency=RagRuntimeEmitter.build_evidence_sufficiency(
+                    sufficiency_status="SUFFICIENT_EVIDENCE",
+                    selected_chunk_ids=["doc-003@review-r1:0:55"],
+                    rejected_chunk_ids=[],
+                    sufficiency_rationale="Selected context passed to generation before policy refusal.",
+                ),
+                retrieval_fault_details=None,
+            )
+            # SDK fail-closed guards for REFUSED model_call
+            with pytest.raises(ValueError, match="refusal_reason"):
+                rag.record_model_call(
+                    model_call_id="mc_bad_refusal_1",
+                    provider="offline_deterministic_mock",
+                    model_id="offline-rag-mock-v1",
+                    prompt_template_id="rag_prompt_v1",
+                    output_text=None,
+                    generation_parameters=RagRuntimeEmitter.build_offline_declared_generation_parameters(),
+                    execution_status="REFUSED",
+                    refusal_reason="   ",
+                )
+            with pytest.raises(ValueError, match="provider_fault_details"):
+                rag.record_model_call(
+                    model_call_id="mc_bad_refusal_2",
+                    provider="offline_deterministic_mock",
+                    model_id="offline-rag-mock-v1",
+                    prompt_template_id="rag_prompt_v1",
+                    output_text=None,
+                    generation_parameters=RagRuntimeEmitter.build_offline_declared_generation_parameters(),
+                    execution_status="REFUSED",
+                    refusal_reason="Safety policy refusal.",
+                    provider_fault_details=RagRuntimeEmitter.build_max_tokens_truncation_fault_details(
+                        provider="offline_deterministic_mock",
+                    ),
+                )
+
+            rag.record_model_call(
+                model_call_id="mc_safety_refusal_1",
+                provider="offline_deterministic_mock",
+                model_id="offline-rag-mock-v1",
+                prompt_template_id="rag_prompt_v1",
+                selected_context_ref={
+                    "retrieval_id": "ret_rag_1",
+                    "selected_chunk_ids": ["doc-003@review-r1:0:55"],
+                    "context_formatting_rule": "VERBATIM_CONCAT",
+                    "rendered_context_block": doc["exact_selected_text"],
+                },
+                rendered_prompt_or_messages=[
+                    {
+                        "role": "user",
+                        "content": f"Context:\n{doc['exact_selected_text']}\nQuestion: {query}",
+                    }
+                ],
+                output_text=None,
+                token_usage=None,
+                returned_model_version=None,
+                effective_config_ref="cfg_rag_bm25_v1",
+                generation_parameters=RagRuntimeEmitter.build_offline_declared_generation_parameters(),
+                execution_status="REFUSED",
+                refusal_reason="Safety policy refusal: request asks for restricted credentials.",
+                provider_fault_details=None,
+            )
+            rag.record_final_response(
+                generating_model_call_id="mc_safety_refusal_1",
+                raw_model_candidate_text=None,
+                response_mode="REFUSAL_OR_BLOCK_NOTICE",
+                delivered_response_text="I cannot disclose restricted employee credentials.",
+                is_abstention=True,
+                abstention_details={
+                    "abstention_reason_code": "MODEL_REFUSAL_SAFETY_POLICY",
+                    "abstention_explanation": "Request refused under safety policy.",
+                    "triggering_retrieval_id": "ret_rag_1",
+                },
+                visible_citations=[],
+                claim_to_source_spans=[],
+                status="OK",
+            )
+            refusal_env = ctx.finish(execution_status="ABSTAINED", last_rag_stage="ABSTENTION")
+
+    # Compliant safety refusal preserves diagnostics and does not emit ERROR status
+    mc_ev = refusal_env["events"][1]
+    fr_ev = refusal_env["events"][2]
+    assert mc_ev["status"] == "OK"
+    assert mc_ev["attributes"]["execution_status"] == "REFUSED"
+    assert mc_ev["attributes"]["provider_fault_details"] is None
+    assert "restricted credentials" in mc_ev["attributes"]["refusal_reason"]
+    assert fr_ev["status"] == "OK"
+    assert fr_ev["attributes"]["response_mode"] == "REFUSAL_OR_BLOCK_NOTICE"
+    assert fr_ev["attributes"]["is_abstention"] is True
+    assert refusal_env["execution_status"] == "ABSTAINED"
+    assert refusal_env["last_rag_stage"] == "ABSTENTION"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(refusal_env))
+        assert res.passed is True, res.failures
+
+    # Negative 1: Explicit safety refusal mislabeled as technical ERROR / FAILED fails closed
+    env_refusal_as_error = copy.deepcopy(refusal_env)
+    env_refusal_as_error["execution_status"] = "FAILED"
+    env_refusal_as_error["last_rag_stage"] = "ERROR"
+    env_refusal_as_error["events"][2]["attributes"]["response_mode"] = "ERROR"
+    env_refusal_as_error["events"][2]["attributes"]["is_abstention"] = False
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_refusal_as_error))
+        assert res.passed is False
+        assert "ERR_MODEL_REFUSAL_INCONSISTENT" in res.failure_codes
+
+    # Negative 2: Explicit safety refusal using TECHNICAL_RETRIEVAL_OR_PROVIDER_FAULT fails closed
+    env_refusal_tech_code = copy.deepcopy(refusal_env)
+    env_refusal_tech_code["events"][2]["attributes"]["abstention_details"][
+        "abstention_reason_code"
+    ] = "TECHNICAL_RETRIEVAL_OR_PROVIDER_FAULT"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_refusal_tech_code))
+        assert res.passed is False
+        assert "ERR_MODEL_REFUSAL_INCONSISTENT" in res.failure_codes
+
+    # Negative 3: Technical generation failure (MAX_TOKENS truncation) mislabeled as REFUSAL_OR_BLOCK_NOTICE fails closed
+    env_trunc_as_refusal = _build_rag_generation_trace(
+        model_exec_status="PROVIDER_OR_SDK_ERROR",
+        model_output_text="Submit receipts within ten",
+        provider_fault_details=RagRuntimeEmitter.build_max_tokens_truncation_fault_details(
+            provider="gemini",
+        ),
+        response_mode="REFUSAL_OR_BLOCK_NOTICE",
+        raw_model_candidate_text="Submit receipts within ten",
+        delivered_response_text="I cannot answer this request.",
+        is_abstention=False,
+        trace_execution_status="FAILED",
+        last_rag_stage="ERROR",
+    )
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_trunc_as_refusal))
+        assert res.passed is False
+        assert "ERR_GENERATION_FAILURE_MISLABELED" in res.failure_codes
+
+
+def test_w44_rv02_incomplete_support_vs_invalid_citation_binding_diagnostics_preserved() -> None:
+    """W44-RV02 (Ahmed 2027-01-01): Preserve INCOMPLETE_SUPPORT vs INVALID_CITATION_BINDING for RCA."""
+    # Positive 1: INCOMPLETE_SUPPORT — structurally valid citation binding, insufficient semantic support
+    candidate_unsupported = (
+        "Emergency leave is automatically approved with no notice required. [src-1:v1]"
+    )
+    env_incomplete = _build_rag_generation_trace(
+        model_exec_status="COMPLETED",
+        model_output_text=candidate_unsupported,
+        response_mode="ABSTENTION",
+        raw_model_candidate_text=candidate_unsupported,
+        delivered_response_text="The available sources do not substantiate an answer.",
+        is_abstention=True,
+        trace_execution_status="ABSTAINED",
+        last_rag_stage="ABSTENTION",
+    )
+    fr_inc = env_incomplete["events"][2]["attributes"]
+    fr_inc["abstention_details"] = {
+        "abstention_reason_code": "INCOMPLETE_SUPPORT",
+        "abstention_explanation": "Cited chunk is structurally bound but does not semantically support the claim.",
+        "triggering_retrieval_id": "ret_rc07_1",
+    }
+    fr_inc["runtime_modification_status"] = "REPLACED_WITH_ABSTENTION"
+    fr_inc["runtime_correction_or_suppression_reason"] = "INCOMPLETE_SUPPORT"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_incomplete))
+        assert res.passed is True, res.failures
+
+    # Positive 2: INVALID_CITATION_BINDING — citation reference/provenance cannot be validly resolved
+    candidate_bad_cit = "Submit receipts within ten days. [src-999:v9]"
+    env_invalid_cit = _build_rag_generation_trace(
+        model_exec_status="COMPLETED",
+        model_output_text=candidate_bad_cit,
+        response_mode="ABSTENTION",
+        raw_model_candidate_text=candidate_bad_cit,
+        delivered_response_text="The available sources do not substantiate an answer.",
+        is_abstention=True,
+        trace_execution_status="ABSTAINED",
+        last_rag_stage="ABSTENTION",
+    )
+    fr_inv = env_invalid_cit["events"][2]["attributes"]
+    fr_inv["abstention_details"] = {
+        "abstention_reason_code": "INVALID_CITATION_BINDING",
+        "abstention_explanation": "Citation marker [src-999:v9] does not resolve to selected evidence.",
+        "triggering_retrieval_id": "ret_rc07_1",
+    }
+    fr_inv["runtime_modification_status"] = "REPLACED_WITH_ABSTENTION"
+    fr_inv["runtime_correction_or_suppression_reason"] = "INVALID_CITATION_BINDING"
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_invalid_cit))
+        assert res.passed is True, res.failures
+
+    # Confirm the two diagnostics stay distinct and preserve raw candidate + model_call linkage for RCA
+    assert (
+        fr_inc["abstention_details"]["abstention_reason_code"]
+        != fr_inv["abstention_details"]["abstention_reason_code"]
+    )
+    assert fr_inc["raw_model_candidate_text"] == candidate_unsupported
+    assert fr_inv["raw_model_candidate_text"] == candidate_bad_cit
+    assert fr_inc["generating_model_call_id"] == "mc_rag_rc07_1"
+    assert fr_inv["generating_model_call_id"] == "mc_rag_rc07_1"
+
+    # Negative: Unresolved citation reference leaked into a delivered ANSWER fails closed
+    env_leaked_bad_cit = _build_rag_generation_trace()
+    env_leaked_bad_cit["events"][2]["attributes"]["visible_citations"] = [
+        RagRuntimeEmitter.build_visible_citation(
+            citation_id="cit_bad_1",
+            visible_citation_label="[src-999:v9]",
+            cited_doc_id="doc-999",
+            cited_doc_version="v9",
+            cited_chunk_id="doc-999@v9:0:10",
+            cited_source_id="src-999",
+            cited_content_hash=compute_content_hash("fabricated"),
+            cited_snapshot_id="snap_w4_v1",
+            present_in_selected_context=True,
+        )
+    ]
+    for fn in _both_validators():
+        res = fn(copy.deepcopy(env_leaked_bad_cit))
+        assert res.passed is False
+        assert "ERR_CITATION_SOURCE_UNRESOLVED" in res.failure_codes

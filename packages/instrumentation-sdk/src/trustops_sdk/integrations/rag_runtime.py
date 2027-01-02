@@ -827,6 +827,14 @@ class RagRuntimeEmitter:
                 raise ValueError(
                     f"Offline provider {provider!r} cannot assert parameter_enforcement_mode='ENFORCED_BY_PROVIDER'."
                 )
+        if execution_status == "REFUSED":
+            if not isinstance(refusal_reason, str) or not refusal_reason.strip():
+                raise ValueError("execution_status='REFUSED' requires a non-empty refusal_reason.")
+            if provider_fault_details is not None:
+                raise ValueError(
+                    "execution_status='REFUSED' must keep provider_fault_details=None "
+                    "(explicit safety refusal is distinct from technical provider faults)."
+                )
         attrs: dict[str, Any] = {
             "model_call_id": model_call_id,
             "step_purpose": "rag_answer_generation",
@@ -848,14 +856,17 @@ class RagRuntimeEmitter:
         if extra_attributes:
             attrs.update(extra_attributes)
         if self._ctx.application_type == "rag":
-            self._ctx.last_rag_stage = (
-                "ERROR" if execution_status != "COMPLETED" else "GENERATION_COMPLETED"
-            )
+            if execution_status == "COMPLETED":
+                self._ctx.last_rag_stage = "GENERATION_COMPLETED"
+            elif execution_status == "REFUSED":
+                self._ctx.last_rag_stage = "ABSTENTION"
+            else:
+                self._ctx.last_rag_stage = "ERROR"
         return self._ctx.emit_model_call(
             event_id=event_id,
             step_name="rag_answer_generation",
             actor="llm_gateway",
-            status="OK" if execution_status == "COMPLETED" else "ERROR",
+            status="OK" if execution_status in {"COMPLETED", "REFUSED"} else "ERROR",
             latency_ms=latency_ms,
             span=span,
             attributes=attrs,
